@@ -27,6 +27,13 @@ COMMANDS = [
     ("dev /u3/mpic .properties", [r"big-endian", r"interrupt-parent"]),
     ("dev /pci@0,f0000000 .properties", [r"AAPL,U3", r"u3-agp",
                                          r"\A(?![\s\S]*available)"]),
+    ("dev /pci@0,f0000000/ATY,WhelkParent@10 .properties",
+     [r"ATY,RV360", r"pci1002,4152", r"ATY,DDParent", r"8000000"]),
+    ("dev /pci@0,f0000000/ATY,WhelkParent@10/ATY,Whelk_A@0 .properties",
+     [r"ATY,Whelk\b", r"display", r"linebytes", r"prim", r"EDID",
+      r"0+ ?ff ?ff ?ff ?ff ?ff ?ff ?00"]),
+    ("dev /pci@0,f0000000/ATY,WhelkParent@10/ATY,Whelk_B@1 .properties",
+     [r"secd", r"NONE"]),
     ("dev /ht/pci@3/mac-io .properties", [r"assigned-addresses\s+82"]),
     ("dev /chosen .properties", [r"uni-interrupt-controller", r"pmu +[1-9a-f]",
                                  r"cpu +[1-9a-f]"]),
@@ -136,6 +143,19 @@ def check_windows(run):
     return ok
 
 
+def check_radeon(run):
+    """memory, registers and ROM where the real machine has them"""
+    text = run("dev /pci@0,f0000000/ATY,WhelkParent@10 .properties")
+    prop = cells(text, "assigned-addresses")
+    got = {prop[i] & 0xFF: (prop[i + 2], prop[i + 4])
+           for i in range(0, len(prop) - 4, 5)}
+    ok = got == {0x10: (0xB0000000, 0x10000000), 0x18: (0xA0000000, 0x10000),
+                 0x30: (0xA0020000, 0x20000)}
+    print("%s regions of the Radeon: %s" % ("ok  " if ok else "FAIL",
+          " ".join("%x: %x+%x" % (r, *got[r]) for r in sorted(got))))
+    return ok
+
+
 def main():
     qemu, bios, datadir = sys.argv[1:4]
     p = subprocess.Popen(
@@ -165,7 +185,7 @@ def main():
     text = until_prompt()
     print(text)
     print("prompt after %.0f s" % (time.time() - start))
-    for bad in ("Warning: no calibration", "NULL phandle"):
+    for bad in ("Warning: no calibration", "NULL phandle", "no EDID"):
         if bad in text:
             print("FAIL '%s' in the output" % bad)
             ok = False
@@ -177,6 +197,7 @@ def main():
             print("%s %s: %s" % ("ok  " if found else "FAIL", cmd, want))
             ok &= found
     ok &= check_windows(run)
+    ok &= check_radeon(run)
     p.kill()
     sys.exit(not ok)
 

@@ -1,0 +1,62 @@
+From 2546d15d95245739fcea42983b9f7b7c6f7f1917 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:58:04 +0900
+Subject: [PATCH 28/29] hw/ppc/powermac7_3: Put the Radeon of the real machine
+ in the AGP slot
+
+Mac OS X and NetBSD know the ATY,RV360 that a PowerMac7,3 was sold with, and
+its firmware left it set up for them. The standard VGA only works with
+drivers that were written for QEMU.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |  1 +
+ hw/ppc/powermac7_3.c | 20 +++++++++++++++++---
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 1782519f..073ec20d 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -164,6 +164,7 @@ config POWERMAC7_3
+     select MAC_FCU
+     select MAX6690
+     select OHCI1394
++    select RV360
+     select TAS3004
+     select TMP105
+     select UNIN_PCI
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 879181b5..17d9a754 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -441,12 +441,26 @@ static void g5_init_gmac(PCIBus *bus)
+     pci_init_nic_in_slot(bus, "k2-gmac", "sungem", "f");
+ }
+ 
++/*
++ * The one AGP slot is where the display card has to go. The default is the
++ * card of the real machine; there is no name for it in -vga, so that it
++ * stands in for "std". The standard VGA is still there as -device VGA.
++ */
++static void g5_init_display(PCIBus *agp_bus)
++{
++    agp_bus->devfn_min = PCI_DEVFN(G5_AGP_SLOT, 0);
++    if (vga_interface_type == VGA_STD) {
++        vga_interface_created = true;
++        pci_create_simple(agp_bus, PCI_DEVFN(G5_AGP_SLOT, 0), "ati-rv360");
++    } else {
++        pci_vga_init(agp_bus);
++    }
++}
++
+ static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
+                                 PCIBus *buses[G5_NUM_BRIDGES])
+ {
+-    /* The one AGP slot is where the display card has to go */
+-    agp_bus->devfn_min = PCI_DEVFN(G5_AGP_SLOT, 0);
+-    pci_vga_init(agp_bus);
++    g5_init_display(agp_bus);
+ 
+     machine->usb |= defaults_enabled() && !machine->usb_disabled;
+     if (machine->usb) {

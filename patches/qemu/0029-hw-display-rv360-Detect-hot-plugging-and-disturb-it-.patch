@@ -1,0 +1,320 @@
+From e8b32ad75fedc1c4c6edcec38d139a7bb2e6130c Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:44:07 +0900
+Subject: [PATCH 29/29] hw/display/rv360: Detect hot plugging, and disturb it
+ with DDC
+
+The sense line of the DVI connector is in FP_GEN_CNTL and interrupts when it
+changes to the level that the driver asked for. The property "monitor" can be
+changed while the machine runs, to plug the monitor in or out.
+
+On the Radeon 9600 XT of a PowerMac7,3 a driver that reads the EDID gets such
+interrupts although nothing was plugged, as the sense line goes low with the
+DDC lines. Mac OS X answers with another look at the monitor, over DDC, and
+does not get out of that. Do the same here, so that a driver can be tested
+against it; ddc-disturbs-hpd=off makes a card without that.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/display/rv360.c      | 135 ++++++++++++++++++++++++++++++++++++++--
+ hw/display/rv360_regs.h |   9 ++-
+ hw/display/trace-events |   1 +
+ 3 files changed, 140 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/rv360.c b/hw/display/rv360.c
+index 1c53c368..c15ef9d9 100644
+--- a/hw/display/rv360.c
++++ b/hw/display/rv360.c
+@@ -10,7 +10,8 @@
+  * does nothing. That goes for the DACs, TMDS, LVDS and TV outputs, the sync
+  * positions, the clocks, the bus and memory controllers, the overlay, the
+  * tiling, HDP_APER_CNTL, and for all of the 3D engine and the command
+- * processor. The PLLs are only stored too; every mode runs at 60 Hz.
++ * processor. The PLLs are only stored too; every mode runs at 60 Hz. Of
++ * FP_GEN_CNTL and FP2_GEN_CNTL only the hot plug detection does something.
+  *
+  * What the registers mean was taken from NetBSD's radeonfb.c and
+  * radeonfbreg.h, Linux's radeonfb and xf86-video-ati, the IDs and the BARs
+@@ -54,6 +55,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RV360State, RV360)
+ #define RV360_MAX_WIDTH         0x3fff
+ #define RV360_CURSOR_SIZE       64
+ #define RV360_CURSOR_STRIDE     16
++/* 0.4 to 0.5 ms from the end of a DDC transfer to the interrupt */
++#define RV360_HPD_SETTLE_NS     (500 * SCALE_US)
+ 
+ typedef struct RV360Mode {
+     uint64_t offset;            /* in the video memory */
+@@ -86,6 +89,13 @@ struct RV360State {
+     bitbang_i2c_interface ddc;
+     qemu_edid_info edid_info;
+ 
++    /* There is a monitor on the DVI connector */
++    bool monitor;
++    bool ddc_disturbs_hpd;
++    /* DDC holds the sense line down, until hpd_settle */
++    bool hpd_disturbed;
++    QEMUTimer *hpd_settle;
++
+     /* What is on the screen now */
+     RV360Mode mode;
+     bool redraw;
+@@ -186,11 +196,13 @@ static uint32_t rv360_crtc_status(RV360State *s, unsigned int crtc)
+ 
+ static void rv360_update_irq(RV360State *s)
+ {
+-    uint32_t enabled = *rv360_reg(s, GEN_INT_CNTL) & (VSYNC_INT | VSYNC2_INT);
++    uint32_t enabled = *rv360_reg(s, GEN_INT_CNTL) &
++                       (VSYNC_INT | VSYNC2_INT | FP_DETECT_INT |
++                        FP2_DETECT_INT);
+ 
+     pci_set_irq(PCI_DEVICE(s),
+                 !!(*rv360_reg(s, GEN_INT_STATUS) & enabled));
+-    if (!enabled) {
++    if (!(enabled & (VSYNC_INT | VSYNC2_INT))) {
+         timer_del(s->vblank);
+     } else if (!timer_pending(s->vblank)) {
+         timer_mod(s->vblank, (rv360_frame() + 1) * RV360_FRAME_NS);
+@@ -672,6 +684,69 @@ static bool rv360_write_2d(RV360State *s, hwaddr addr, uint32_t val)
+     return true;
+ }
+ 
++/*
++ * Hot plug detection
++ *
++ * FP_GEN_CNTL is for the DVI connector, with the monitor, and FP2_GEN_CNTL
++ * for the other one, where nothing ever is. The polarity selects the level of
++ * the sense line to interrupt at; Linux's r100_hpd_set_polarity() always sets
++ * it to the one that the line does not have. That it takes a change of the
++ * line, and that writing the polarity is not enough, is a guess.
++ */
++
++static void rv360_update_hpd(RV360State *s)
++{
++    uint32_t *cntl = rv360_reg(s, FP_GEN_CNTL);
++    bool sense = s->monitor && !s->hpd_disturbed;
++
++    if (sense == !!(*cntl & FP_DETECT_SENSE)) {
++        return;
++    }
++    *cntl ^= FP_DETECT_SENSE;
++    if (sense == !!(*cntl & FP_DETECT_INT_POL)) {
++        *rv360_reg(s, GEN_INT_STATUS) |= FP_DETECT_INT;
++    }
++    trace_rv360_hpd(sense, *rv360_reg(s, GEN_INT_STATUS));
++    rv360_update_irq(s);
++}
++
++static void rv360_hpd_settle(void *opaque)
++{
++    RV360State *s = opaque;
++
++    s->hpd_disturbed = false;
++    rv360_update_hpd(s);
++}
++
++/*
++ * A quirk of the real card, a Radeon 9600 XT with an Apple Cinema Display, as
++ * seen in the registers under Mac OS X: the sense line goes low when a driver
++ * pulls at the DDC lines of the monitor, stays low for all of the transfer, and
++ * comes back about half a millisecond after it. Each of the two changes is a
++ * hot plug interrupt to a driver that sets the polarity for the next one,
++ * although nothing was plugged. Whether the lines disturb each other on the
++ * board or in the chip is not known.
++ *
++ * There is one status bit for that and one interrupt, so that a driver with an
++ * instance for each output gets it in both of them. In what was recorded, the
++ * lines of the other connector, GPIO_VGA_DDC, do not move the sense line, and
++ * neither FP2_DETECT_INT nor the sense line in FP2_GEN_CNTL is ever set.
++ */
++static void rv360_disturb_hpd(RV360State *s, bool low)
++{
++    if (!s->ddc_disturbs_hpd) {
++        return;
++    }
++    if (low) {
++        timer_del(s->hpd_settle);
++        s->hpd_disturbed = true;
++        rv360_update_hpd(s);
++    } else if (s->hpd_disturbed && !timer_pending(s->hpd_settle)) {
++        timer_mod(s->hpd_settle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                                 RV360_HPD_SETTLE_NS);
++    }
++}
++
+ /* DDC */
+ 
+ /* A line is only ever pulled down, or let go */
+@@ -686,7 +761,8 @@ static uint32_t rv360_write_gpio(RV360State *s, hwaddr addr, uint32_t val)
+     bool scl = rv360_gpio_level(val, GPIO_EN_1, GPIO_A_1);
+ 
+     /* The one monitor is on the DVI connector */
+-    if (addr == GPIO_DVI_DDC) {
++    if (addr == GPIO_DVI_DDC && s->monitor) {
++        rv360_disturb_hpd(s, !sda || !scl);
+         bitbang_i2c_set(&s->ddc, BITBANG_I2C_SCL, scl);
+         sda = bitbang_i2c_set(&s->ddc, BITBANG_I2C_SDA, sda);
+     }
+@@ -848,6 +924,11 @@ static void rv360_reg_write32(RV360State *s, hwaddr addr, uint32_t val)
+         *rv360_reg(s, addr) = val;
+         rv360_update_irq(s);
+         return;
++    case FP_GEN_CNTL:
++    case FP2_GEN_CNTL:
++        val &= ~FP_DETECT_SENSE;
++        val |= *rv360_reg(s, addr) & FP_DETECT_SENSE;
++        break;
+     case CRTC_STATUS:
+     case CRTC2_STATUS:
+         if (val & CRTC_VBLANK_SAVE) {
+@@ -1205,6 +1286,8 @@ static void rv360_reset(DeviceState *dev)
+     RV360State *s = RV360(dev);
+ 
+     timer_del(s->vblank);
++    timer_del(s->hpd_settle);
++    s->hpd_disturbed = false;
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->pll, 0, sizeof(s->pll));
+     s->host_left = 0;
+@@ -1219,6 +1302,7 @@ static void rv360_reset(DeviceState *dev)
+ 
+     *rv360_reg(s, MC_FB_LOCATION) = (RV360_VRAM_SIZE - 1) & 0xffff0000;
+     *rv360_reg(s, MC_STATUS) = MC_IDLE | R300_MC_IDLE;
++    *rv360_reg(s, FP_GEN_CNTL) = s->monitor ? FP_DETECT_SENSE : 0;
+     for (hwaddr addr = GPIO_VGA_DDC; addr <= GPIO_CRT2_DDC; addr += 4) {
+         *rv360_reg(s, addr) = rv360_write_gpio(s, addr, 0);
+     }
+@@ -1245,6 +1329,9 @@ static const VMStateDescription vmstate_rv360 = {
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(parent_obj, RV360State),
+         VMSTATE_TIMER_PTR(vblank, RV360State),
++        VMSTATE_TIMER_PTR(hpd_settle, RV360State),
++        VMSTATE_BOOL(hpd_disturbed, RV360State),
++        VMSTATE_BOOL(monitor, RV360State),
+         VMSTATE_UINT32_ARRAY(regs, RV360State, RV360_REGS_SIZE / 4),
+         VMSTATE_UINT32_ARRAY(pll, RV360State, RV360_NUM_PLLS),
+         VMSTATE_UINT32_2DARRAY(palette, RV360State, RV360_NUM_CRTCS,
+@@ -1338,6 +1425,7 @@ static void rv360_realize(PCIDevice *dev, Error **errp)
+     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
+ 
+     s->vblank = timer_new_ns(QEMU_CLOCK_VIRTUAL, rv360_vblank, s);
++    s->hpd_settle = timer_new_ns(QEMU_CLOCK_VIRTUAL, rv360_hpd_settle, s);
+     rv360_init_ddc(s);
+     s->con = qemu_graphic_console_create(DEVICE(s), 0, &rv360_gfx_ops, s);
+ }
+@@ -1347,9 +1435,42 @@ static void rv360_exit(PCIDevice *dev)
+     RV360State *s = RV360(dev);
+ 
+     timer_free(s->vblank);
++    timer_free(s->hpd_settle);
+     qemu_graphic_console_close(s->con);
+ }
+ 
++static bool rv360_get_monitor(Object *obj, Error **errp)
++{
++    return RV360(obj)->monitor;
++}
++
++/* The cable of the monitor; what is on the screen stays as it is */
++static void rv360_set_monitor(Object *obj, bool value, Error **errp)
++{
++    RV360State *s = RV360(obj);
++
++    if (s->monitor == value) {
++        return;
++    }
++    s->monitor = value;
++    if (!qdev_is_realized(DEVICE(obj))) {
++        return;
++    }
++    timer_del(s->hpd_settle);
++    s->hpd_disturbed = false;
++    /* Whatever was on the way ends here */
++    bitbang_i2c_set(&s->ddc, BITBANG_I2C_SCL, 1);
++    bitbang_i2c_set(&s->ddc, BITBANG_I2C_SDA, 1);
++    *rv360_reg(s, GPIO_DVI_DDC) =
++        rv360_write_gpio(s, GPIO_DVI_DDC, *rv360_reg(s, GPIO_DVI_DDC));
++    rv360_update_hpd(s);
++}
++
++static void rv360_instance_init(Object *obj)
++{
++    RV360(obj)->monitor = true;
++}
++
+ /* The size of the monitor that is on the real machine */
+ static const Property rv360_properties[] = {
+     DEFINE_PROP_UINT32("xres", RV360State, edid_info.prefx, 1680),
+@@ -1358,6 +1479,7 @@ static const Property rv360_properties[] = {
+     DEFINE_PROP_UINT32("ymax", RV360State, edid_info.maxy, 1050),
+     DEFINE_PROP_UINT32("refresh_rate", RV360State, edid_info.refresh_rate,
+                        60000),
++    DEFINE_PROP_BOOL("ddc-disturbs-hpd", RV360State, ddc_disturbs_hpd, true),
+ };
+ 
+ static void rv360_class_init(ObjectClass *oc, const void *data)
+@@ -1378,6 +1500,10 @@ static void rv360_class_init(ObjectClass *oc, const void *data)
+     dc->hotpluggable = false;
+     device_class_set_legacy_reset(dc, rv360_reset);
+     device_class_set_props(dc, rv360_properties);
++    object_class_property_add_bool(oc, "monitor", rv360_get_monitor,
++                                   rv360_set_monitor);
++    object_class_property_set_description(oc, "monitor",
++                                          "a monitor is on the DVI connector");
+     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+ }
+ 
+@@ -1386,6 +1512,7 @@ static const TypeInfo rv360_types[] = {
+         .name = TYPE_RV360,
+         .parent = TYPE_PCI_DEVICE,
+         .instance_size = sizeof(RV360State),
++        .instance_init = rv360_instance_init,
+         .class_init = rv360_class_init,
+         .interfaces = (const InterfaceInfo[]) {
+             { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+diff --git a/hw/display/rv360_regs.h b/hw/display/rv360_regs.h
+index ad3bc90c..6521518e 100644
+--- a/hw/display/rv360_regs.h
++++ b/hw/display/rv360_regs.h
+@@ -2,7 +2,8 @@
+  * Registers of the ATI RV360 (Radeon 9600)
+  *
+  * The offsets and bits are the ones in NetBSD's sys/dev/pci/radeonfbreg.h
+- * and in Linux's include/video/radeon.h.
++ * and in Linux's include/video/radeon.h. Those of the hot plug detection are
++ * in drivers/gpu/drm/radeon/radeon_reg.h.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -23,7 +24,9 @@
+ #define GEN_INT_CNTL                    0x0040
+ #define GEN_INT_STATUS                  0x0044
+ #define   VSYNC_INT                     BIT(2)
++#define   FP_DETECT_INT                 BIT(4)
+ #define   VSYNC2_INT                    BIT(6)
++#define   FP2_DETECT_INT                BIT(10)
+ #define CRTC_GEN_CNTL                   0x0050
+ #define   CRTC_PIX_WIDTH_SHIFT          8
+ #define   CRTC_PIX_WIDTH_LENGTH         4
+@@ -82,6 +85,10 @@
+ #define CUR_HORZ_VERT_OFF               0x0268
+ #define CUR_CLR0                        0x026c
+ #define CUR_CLR1                        0x0270
++#define FP_GEN_CNTL                     0x0284
++#define FP2_GEN_CNTL                    0x0288
++#define   FP_DETECT_SENSE               BIT(8)
++#define   FP_DETECT_INT_POL             BIT(9)
+ 
+ #define CRTC2_GEN_CNTL                  0x03f8
+ #define CRTC2_STATUS                    0x03fc
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 3f905e17..7fc626f7 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -201,6 +201,7 @@ dm163_refresh_rate(uint32_t rr) "refresh rate %d"
+ # rv360.c
+ rv360_mmio_read(uint64_t addr, unsigned int size, uint32_t val) "0x%"PRIx64" size %u -> 0x%x"
+ rv360_mmio_write(uint64_t addr, unsigned int size, uint64_t val) "0x%"PRIx64" size %u <- 0x%"PRIx64
++rv360_hpd(bool sense, uint32_t status) "sense line %d, GEN_INT_STATUS 0x%x"
+ rv360_mode(uint32_t crtc, uint32_t width, uint32_t height, uint32_t format, uint32_t stride, uint64_t offset) "crtc %u: %ux%u format %u stride %u at 0x%"PRIx64
+ rv360_blit(uint32_t gmc, int64_t dst, int32_t x, int32_t y, int32_t width, int32_t height) "gmc 0x%08x dst 0x%"PRIx64" %d,%d %dx%d"
+ 

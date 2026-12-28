@@ -1,0 +1,101 @@
+From 7707bf1d797b03ab685d8781640b2e04188ef5e1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:55:15 +0900
+Subject: [PATCH 19/19] pci: list the ROM of a device in the properties on the
+ G5
+
+"reg" and "assigned-addresses" of the Radeon in a PowerMac7,3 have three
+regions, and one of them is register 0x30. The ROM got an address here too,
+but no driver could learn it from the device tree.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/pci.c | 33 +++++++++++++++++++++++++--------
+ 1 file changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/pci.c b/drivers/pci.c
+index d4159d3..423c334 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -877,22 +877,39 @@ static void pci_set_AAPL_address(const pci_config_t *config)
+ 			     ncells * sizeof(cell));
+ }
+ 
++/* Open Firmware on a Power Mac G5 lists the ROM too, OpenBIOS did not */
++static int ob_pci_num_regions(int num_bars)
++{
++	return arch->is_g5 && num_bars == 6 ? 7 : num_bars;
++}
++
++static u32 ob_pci_region_register(int i)
++{
++	return i == 6 ? PCI_ROM_ADDRESS : PCI_BASE_ADDR_0 + i * 4;
++}
++
++/* The lowest bit of a ROM is its enable, and not I/O space */
++static u32 ob_pci_region_type(const uint32_t *regions, int i)
++{
++	return i == 6 ? regions[i] & ~0x0000000F : regions[i];
++}
++
+ static void pci_set_assigned_addresses(phandle_t phandle,
+                                        const pci_config_t *config, int num_bars)
+ {
+ 	phandle_t dev = phandle;
+-	u32 props[32];
++	u32 props[35];
+ 	int ncells;
+ 	int i;
+ 	uint32_t mask;
+ 	int flags, space_code;
+ 
+ 	ncells = 0;
+-	for (i = 0; i < num_bars; i++) {
++	for (i = 0; i < ob_pci_num_regions(num_bars); i++) {
+ 		/* consider only bars with non-zero region size */
+ 		if (!config->sizes[i])
+ 			continue;
+-		pci_decode_pci_addr(config->assigned[i],
++		pci_decode_pci_addr(ob_pci_region_type(config->assigned, i),
+ 				    &flags, &space_code, &mask);
+ 
+ 		/* PCI bus binding 2.2.1.1: with n set this is an address,
+@@ -902,7 +919,7 @@ static void pci_set_assigned_addresses(phandle_t phandle,
+ 
+ 		ncells += pci_encode_phys_addr(props + ncells,
+ 				     flags, space_code, config->dev,
+-				     PCI_BASE_ADDR_0 + (i * sizeof(uint32_t)),
++				     ob_pci_region_register(i),
+ 				     config->assigned[i] & ~mask);
+ 
+ 		props[ncells++] = 0x00000000;
+@@ -936,7 +953,7 @@ static void pci_set_reg(phandle_t phandle,
+                         pci_config_t *config, int num_bars)
+ {
+ 	phandle_t dev = phandle;
+-	u32 props[38];
++	u32 props[40];
+ 	int ncells;
+ 	int i;
+ 	uint32_t mask;
+@@ -950,17 +967,17 @@ static void pci_set_reg(phandle_t phandle,
+ 
+ 	ncells += pci_encode_size(props + ncells, 0);
+ 
+-	for (i = 0; i < num_bars; i++) {
++	for (i = 0; i < ob_pci_num_regions(num_bars); i++) {
+ 		/* consider only bars with non-zero region size */
+ 		if (!config->sizes[i])
+ 			continue;
+ 
+-		pci_decode_pci_addr(config->regions[i],
++		pci_decode_pci_addr(ob_pci_region_type(config->regions, i),
+ 				    &flags, &space_code, &mask);
+ 
+ 		ncells += pci_encode_phys_addr(props + ncells,
+ 				     flags, space_code, config->dev,
+-				     PCI_BASE_ADDR_0 + (i * sizeof(uint32_t)),
++				     ob_pci_region_register(i),
+ 				     config->regions[i] & ~mask);
+ 
+ 		/* set size */

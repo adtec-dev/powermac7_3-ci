@@ -1,0 +1,91 @@
+From 3fa9e187ef26a17faf7152a3c3e4474e3993ac5c Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:20:52 +0900
+Subject: [PATCH 18/19] pci: place the smallest region of a device first on the
+ G5
+
+The Radeon of a PowerMac7,3 has its registers at 0xa0000000, its ROM at
+0xa0020000 and its memory at 0xb0000000. Going by the numbers of the BARs
+put the memory first and the registers behind it. The K2-GMAC has its ROM
+before its registers, which the size explains as well, so that the ROM does
+not need a rule of its own.
+
+The AGP slot now goes through the same code as what is behind the bridges.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/pci.c | 41 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/pci.c b/drivers/pci.c
+index 7a65271..d4159d3 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -1490,13 +1490,14 @@ static char pci_xbox_ignore_device (int bus, int devnum, int fn)
+ #endif
+ 
+ /*
+- * Open Firmware on a Power Mac G5 gives out the memory behind a bridge in
+- * another order than that of the nodes, so there it is done beforehand, by
+- * ob_pci_place_bus().
++ * Open Firmware on a Power Mac G5 gives out the memory behind a bridge, and
++ * that of the AGP slot, in another order than that of the nodes, so there it
++ * is done beforehand, by ob_pci_place_bus().  Bus 0 of HyperTransport only has
++ * the host, which is not laid out like a PCI device, and the bridges.
+  */
+ static int ob_pci_bus_is_placed(int bus)
+ {
+-    return arch->is_g5 && bus > 0;
++    return arch->is_g5 && (bus > 0 || !arch->cfg_is_ht);
+ }
+ 
+ /* Without mem_base the region stays where it already is */
+@@ -1632,6 +1633,23 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
+         int *bus_num, unsigned long *mem_base, unsigned long *io_base,
+         int bus, int devnum, int fn, int *p_is_multi);
+ 
++/* The smallest region that is there, or -1 */
++static int ob_pci_smallest_region(const pci_config_t *config)
++{
++    int reg, min = -1;
++
++    for (reg = 0; reg < 7; reg++) {
++        if (config->sizes[reg] &&
++            (min < 0 || config->sizes[reg] < config->sizes[min]))
++            min = reg;
++    }
++    return min;
++}
++
++/*
++ * The smallest region goes first: with the K2-GMAC of a real machine that is
++ * the ROM, and with the Radeon the registers, the ROM and then the memory.
++ */
+ static void ob_pci_place_device(pci_addr addr, unsigned long *mem_base,
+                                 unsigned long *io_base)
+ {
+@@ -1644,13 +1662,20 @@ static void ob_pci_place_device(pci_addr addr, unsigned long *mem_base,
+         rom_bar = PCI_ROM_ADDRESS1;
+     }
+ 
+-    /* The ROM goes first, as with the K2-GMAC of a real machine */
+-    ob_pci_configure_bar(addr, &config, 6, rom_bar, &omask, mem_base, io_base);
+-
+-    omask = 0;
++    /* Only the sizes for now */
+     for (reg = 0; reg < num_bars; reg++) {
+         ob_pci_configure_bar(addr, &config, reg, PCI_BASE_ADDR_0 + reg * 4,
++                             &omask, NULL, NULL);
++    }
++    omask = 0;
++    ob_pci_configure_bar(addr, &config, 6, rom_bar, &omask, NULL, NULL);
++
++    while ((reg = ob_pci_smallest_region(&config)) >= 0) {
++        omask = 0;
++        ob_pci_configure_bar(addr, &config, reg,
++                             reg == 6 ? rom_bar : PCI_BASE_ADDR_0 + reg * 4,
+                              &omask, mem_base, io_base);
++        config.sizes[reg] = 0;
+     }
+ }
+ 
