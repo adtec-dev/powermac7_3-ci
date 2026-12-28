@@ -1,0 +1,68 @@
+name: hv970-v4 device-plug under ASan
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [hv970-v4]
+    paths:
+      - .github/workflows/hv970-v4-plug.yml
+
+concurrency:
+  group: hv970-v4-plug-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 90f510207ed9b3dbef2ac81bd89fcbe0e8b07093
+
+jobs:
+  plug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build pkg-config libglib2.0-dev \
+              libpixman-1-dev libfdt-dev libslirp-dev flex bison ccache python3-venv
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hv970v4-san-${{ github.run_id }}
+          restore-keys: ccache-hv970v4-san-
+      - name: build base
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git init -q qemu && cd qemu
+          git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
+          git checkout -q FETCH_HEAD
+          mkdir build && cd build
+          ../configure --target-list=ppc64-softmmu --cc='ccache gcc' \
+              --enable-werror --enable-asan --enable-ubsan \
+              --disable-docs --disable-tools --disable-user
+          ninja -j$(nproc) qemu-system-ppc64 tests/qtest/device-plug-test
+      - name: run on base and patched
+        run: |
+          run3() {
+            for i in 1 2 3; do
+              start=$(date +%s); rc=0
+              (cd qemu/build && QTEST_QEMU_BINARY=./qemu-system-ppc64 \
+                  timeout 300 ./tests/qtest/device-plug-test --tap -k) \
+                  > out.tap 2>&1 || rc=$?
+              echo "$1 run $i: rc=$rc $(( $(date +%s) - start ))s" \
+                  "$(grep -cE '^ok ' out.tap) ok"
+              grep -E '^(not ok|ok|Bail)|ERROR|runtime error|SUMMARY' out.tap \
+                  | sed "s/^/  /"
+            done
+          }
+          run3 base
+          (cd qemu && git am -q ../patches/hv/*.patch ../patches/sr/*.patch)
+          ninja -C qemu/build -j$(nproc) qemu-system-ppc64 tests/qtest/device-plug-test
+          run3 patched
