@@ -73,7 +73,9 @@ jobs:
           done
       - name: apply all
         if: matrix.name == 'san'
-        run: cd qemu && git am -q ../patches/hv/*.patch ../patches/sr/*.patch
+        run: |
+          cd qemu && git am -q ../patches/hv/*.patch ../patches/sr/*.patch
+          ninja -C build -j$(nproc)
       - name: qtest
         run: make -C qemu/build -j$(nproc) check-qtest-ppc64 check-qtest-ppc
       - name: ppc-hv-test verbose
@@ -89,10 +91,11 @@ jobs:
           ninja -C build -j$(nproc) qemu-system-ppc64
           cd build
           export QTEST_QEMU_BINARY=./qemu-system-ppc64
-          T=$(./tests/qtest/ppc-hv-test -l | grep 'hid4-lpes/970$')
-          test -n "$T"
-          if ./tests/qtest/ppc-hv-test -p "$T" --tap -k; then
-            echo "$T passed without the mask"; exit 1
+          ./tests/qtest/ppc-hv-test --tap -k > hv.tap || true
+          cat hv.tap
+          grep -q '^not ok .*/hid4-lpes/970$' hv.tap
+          if grep '^not ok' hv.tap | grep -v '/hid4-lpes/970$'; then
+            echo "other tests failed too"; exit 1
           fi
           echo "test fails without the mask, as it should"
       - uses: actions/cache/save@v4
