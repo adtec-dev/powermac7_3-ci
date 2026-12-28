@@ -747,15 +747,18 @@ def dart_ohci(q, name, f):
           q.quads(0x310080, 1)[0] & 0xFFFF != 0, True)
 
 
-def dart_ehci(q, f):
-    """Read the device descriptor of the mouse: EHCI specification 1.0, 3.5
-    and 3.6, for the queue head and the transfer descriptors"""
-    qh, setup, data = 0x320000, 0x320080, 0x3200C0
+def ehci_port(q, f):
     f.w(0x60, 1)
     f.w(0x64, 1 << 12 | 1 << 8)     # reset the port
     q.step(50000000)
     f.w(0x64, 1 << 12)
     check("EHCI: the port is enabled", f.r(0x64) & 5, 5)
+
+
+def ehci_descriptor(q, f):
+    """Read the device descriptor of the mouse: EHCI specification 1.0, 3.5
+    and 3.6, for the queue head and the transfer descriptors"""
+    qh, setup, data = 0x320000, 0x320080, 0x3200C0
     q.write_quads(qh, qh | 2, 64 << 16 | 1 << 15 | 1 << 14 | 2 << 12,
                   1 << 30, 0, setup, 1, *[0] * 6)
     q.write_quads(setup, data, 1, 8 << 16 | 3 << 10 | 2 << 8 | 0x80, 0x321000,
@@ -771,6 +774,58 @@ def dart_ehci(q, f):
     check("EHCI: the transfers are done",
           [q.quads(d + 8, 1)[0] & 0xFF for d in (setup, data)], [0, 0])
     check("EHCI: a device descriptor", q.read(0x321100, 2), bytes([18, 1]))
+
+
+def dart_ehci(q, f):
+    ehci_port(q, f)
+    ehci_descriptor(q, f)
+
+
+def test_ehci_errors(qemu):
+    """A schedule with an address without memory halts the controller with a
+    host system error, and it can be started again"""
+    print("== EHCI, addresses without memory")
+    q = QTest(qemu, "-device", "usb-mouse,usb_version=2,bus=usb-bus.2,port=1")
+    f = PCIFunc(q, 4, 11, 2).enable()
+    ehci_port(q, f)
+    qh, frames = 0x330000, 0x340000
+    ASYNC, PERIODIC = 1 << 5, 1 << 4
+    chars = 64 << 16 | 1 << 14 | 2 << 12
+    head = chars | 1 << 15
+    cases = [
+        # name, schedule, its address, frame list entry, queue head
+        ("asynchronous list", ASYNC, UNMAPPED, 1, None),
+        ("next queue head", ASYNC, qh, 1, (UNMAPPED | 2, head, 1)),
+        ("qTD", ASYNC, qh, 1, (qh | 2, head, UNMAPPED)),
+        ("no head, next queue head", ASYNC, qh, 1, (UNMAPPED | 2, chars, 1)),
+        ("frame list", PERIODIC, UNMAPPED, 1, None),
+        ("periodic queue head", PERIODIC, frames, UNMAPPED | 2, None),
+        ("periodic qTD", PERIODIC, frames, qh | 2, (1, chars, UNMAPPED)),
+        ("iTD", PERIODIC, frames, UNMAPPED, None),
+        ("siTD", PERIODIC, frames, UNMAPPED | 4, None),
+    ]
+    for name, sched, base, entry, queue in cases:
+        if queue:
+            q.write_quads(qh, queue[0], queue[1], 1 << 30 | 1, 0, queue[2], 1,
+                          *[0] * 6)
+        q.write_quads(frames, *[entry] * 1024)
+        f.w(0x24, 0x3F)
+        f.w(0x34 if sched == PERIODIC else 0x38, base)
+        f.w(0x20, sched | 1)
+        for _ in range(10):
+            q.step(1000000)
+        # host system error and halted; run is clear
+        check("EHCI: %s: halted" % name,
+              [f.r(0x24) & (1 << 12 | 1 << 4), f.r(0x20) & 1],
+              [1 << 12 | 1 << 4, 0])
+        f.w(0x20, 0)
+        f.w(0x24, 0x3F)
+        q.step(1000000)
+        ehci_descriptor(q, f)
+        f.w(0x20, 0)
+        for _ in range(3):
+            q.step(1000000)
+    q.close()
 
 
 def test_dart(qemu):
@@ -843,7 +898,7 @@ def test_random(qemu):
 
 def main():
     for test in (test_usb, test_registers, test_display, test_async,
-                 test_isoch, test_dart, test_random):
+                 test_isoch, test_dart, test_ehci_errors, test_random):
         test(sys.argv[1])
     sys.exit(not ok)
 

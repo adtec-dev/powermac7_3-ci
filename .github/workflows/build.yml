@@ -87,7 +87,7 @@ jobs:
               hw/misc/macio/gpio.c hw/misc/macio/pmu.c hw/net/sungem.c \
               hw/misc/macio/mac_dbdma.c hw/ide/macio.c \
               hw/pci-host/uninorth.c hw/intc/openpic.c \
-              hw/usb/hcd-ehci.c hw/usb/hcd-ehci.h hw/usb/hcd-ehci-pci.c \
+              hw/usb/hcd-ehci.h hw/usb/hcd-ehci-pci.c \
               hw/usb/hcd-ohci.c hw/usb/hcd-ohci.h hw/usb/hcd-ohci-pci.c \
               include/hw/ppc/mac_dbdma.h include/hw/misc/macio/macio.h \
               include/hw/misc/macio/gpio.h
