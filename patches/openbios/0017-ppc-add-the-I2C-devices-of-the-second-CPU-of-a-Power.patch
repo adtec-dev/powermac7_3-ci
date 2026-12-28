@@ -1,0 +1,229 @@
+From 2ee4b280a725f5917c42342a6daa4b906e87ae07 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:19:36 +0900
+Subject: [PATCH 17/18] ppc: add the I2C devices of the second CPU of a Power
+ Mac G5
+
+They are only there when the calibration data of that CPU can be read, for
+the machines with one.  The clock chip, the two chips that select the core
+voltages and "cereal" were missing because QEMU did not have them.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/u3.c | 160 +++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 130 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/u3.c b/drivers/u3.c
+index c4601f4..1ccce7a 100644
+--- a/drivers/u3.c
++++ b/drivers/u3.c
+@@ -71,6 +71,20 @@
+     INTS("#address-cells", 1), INTS("#size-cells", 0), FLAG("built-in")
+ 
+ static const u3_node_t u3_i2c_devices[] = {
++    {
++        "i2c-hwclock",
++        PROPS(INTS("reg", 0xd4), STRS("device_type", "i2c-hwclock"),
++              STRS("compatible", "pulsar-legacy-slewing\0pulsar\0"
++                   "i2c-hwclock\0hwclock"),
++              INTS("#address-cells", 1), INTS("#size-cells", 0),
++              INTS("vcore-latency", 100),
++              INTS("hwctrl-params-version", 1),
++              INTS("hwctrl-id", 0x10), INTS("hwctrl-zone", 0),
++              STRS("hwctrl-type", "slew"),
++              STRS("hwctrl-location", "CPU CLOCK"), FLAG("built-in")),
++        /* It has the properties of a fan */
++        NODES(FAN("clock", 0x19, "slew", "CPU CLOCK", 0x10, 0)),
++    },
+     {
+         "temp-monitor",
+         PROPS(DEVICE(0x94, "ds1775"),
+@@ -147,32 +161,73 @@ static const u3_node_t u3_i2c_devices[] = {
+               SENSOR("gpi1", 0x71, "gpi-sensor", "Air Deflector Signal",
+                      0x5900, 0, NOT_POLLED)),
+     },
++    { NULL, NULL, NULL },
++};
++
++/* What there is for each CPU: 0x30, 0x58 and 0xa0 are those of the first */
++#define CPU_DEVICES(n, cpu, id) \
++    { \
++        "i2c-cpu-voltage", \
++        PROPS(INTS("reg", 0x30 + (n) * 2), \
++              STRS("device_type", "i2c-cpu-voltage"), \
++              STRS("compatible", "pca9556\0i2c-cpu-voltage"), \
++              FLAG("built-in")), \
++        NULL, \
++    }, \
++    { \
++        "supply-monitor", \
++        PROPS(DEVICE(0x58 + (n) * 2, "ad7417"), \
++              INTS("hwsensor-params-version", 1), \
++              INTS("hwsensor-id", id, (id) + 1, (id) + 2, (id) + 3, \
++                   (id) + 4), \
++              INTS("hwsensor-zone", 0, 0, 0, 0, 0), \
++              STRS("hwsensor-type", "temperature\0adc\0adc\0adc\0adc"), \
++              STRS("hwsensor-location", cpu " AD7417 AMB\0" \
++                   cpu " AD7417 AD1\0" cpu " AD7417 AD2\0" \
++                   cpu " AD7417 AD3\0" cpu " AD7417 AD4"), \
++              INTS("hwsensor-polling-period", 10, 10, 10, 10, 10)), \
++        NODES(SENSOR("temperature", 0, "temperature", cpu " AD7417 AMB", \
++                     id, 0, POLLED), \
++              SENSOR("ain1", 1, "adc", cpu " DIODE TEMP", (id) + 1, 0, \
++                     POLLED), \
++              SENSOR("ain2", 2, "adc", cpu " 12V CURR", (id) + 2, 0, \
++                     POLLED), \
++              SENSOR("ain3", 3, "adc", cpu " VCORE", (id) + 3, 0, POLLED), \
++              SENSOR("ain4", 4, "adc", cpu " CORE CURR", (id) + 4, 0, \
++                     POLLED)), \
++    }, \
++    { NULL, NULL, NULL }
++
++#define U3_MAX_CPUS         2
++
++static const u3_node_t u3_cpu_devices[U3_MAX_CPUS][3] = {
++    { CPU_DEVICES(0, "CPU A", 10) },
++    { CPU_DEVICES(1, "CPU B", 15) },
++};
++
++static const u3_node_t u3_cpuid_nodes[U3_MAX_CPUS] = {
+     {
+-        "supply-monitor",
+-        PROPS(DEVICE(0x58, "ad7417"),
+-              INTS("hwsensor-params-version", 1),
+-              INTS("hwsensor-id", 10, 11, 12, 13, 14),
+-              INTS("hwsensor-zone", 0, 0, 0, 0, 0),
+-              STRS("hwsensor-type", "temperature\0adc\0adc\0adc\0adc"),
+-              STRS("hwsensor-location", "CPU A AD7417 AMB\0"
+-                   "CPU A AD7417 AD1\0CPU A AD7417 AD2\0"
+-                   "CPU A AD7417 AD3\0CPU A AD7417 AD4"),
+-              INTS("hwsensor-polling-period", 10, 10, 10, 10, 10)),
+-        NODES(SENSOR("temperature", 0, "temperature", "CPU A AD7417 AMB",
+-                     10, 0, POLLED),
+-              SENSOR("ain1", 1, "adc", "CPU A DIODE TEMP", 11, 0, POLLED),
+-              SENSOR("ain2", 2, "adc", "CPU A 12V CURR", 12, 0, POLLED),
+-              SENSOR("ain3", 3, "adc", "CPU A VCORE", 13, 0, POLLED),
+-              SENSOR("ain4", 4, "adc", "CPU A CORE CURR", 14, 0, POLLED)),
++        "cpuid",
++        PROPS(INTS("reg", 0xa0), STRS("device_type", "24256"),
++              STRS("compatible", "24256"), FLAG("built-in")),
++        NULL,
++    },
++    {
++        "cpuid",
++        PROPS(INTS("reg", 0xa2), STRS("device_type", "24256"),
++              STRS("compatible", "24256"), FLAG("built-in")),
++        NULL,
+     },
+-    { NULL, NULL, NULL },
+ };
+ 
+-static const u3_node_t u3_cpuid_node = {
+-    "cpuid",
+-    PROPS(INTS("reg", 0xa0), STRS("device_type", "24256"),
+-          STRS("compatible", "24256"), FLAG("built-in")),
+-    NULL,
++/* On the second bus. It is not known what it is */
++static const u3_node_t u3_last_i2c_devices[] = {
++    {
++        "cereal",
++        PROPS(INTS("reg", 0x1c0), STRS("device_type", "serial")),
++        NULL,
++    },
++    { NULL, NULL, NULL },
+ };
+ 
+ static const u3_node_t u3_i2c_node = {
+@@ -408,21 +463,63 @@ u3_i2c_read(uint8_t addr, uint8_t *buf, int len)
+     return u3_i2c_finish(1);
+ }
+ 
+-/* The calibration data of the processor, from the EEPROM on its card */
+-static void
+-u3_add_cpuid(void)
++/* The calibration data of a processor, from the EEPROM on its card */
++static int
++u3_read_cpuid(uint8_t eeprom, uint8_t *cpuid, int len)
+ {
+     static const uint8_t offset[2] = { 0, 0 };
+-    uint8_t eeprom = *(const u32 *)u3_cpuid_node.props[0].data;
++
++    return u3_i2c_write(eeprom, offset, sizeof(offset)) &&
++           u3_i2c_read(eeprom, cpuid, len);
++}
++
++/*
++ * Drives the pins of the PCA9556 that selects the core voltage.  The drivers
++ * of Mac OS X only write the output register, so the firmware has to do the
++ * rest.  The value is the one for the full speed in the device tree; that the
++ * other two registers are zero then is a guess, though it is what makes the
++ * input register read the same value, as the device tree says it does.
++ */
++static void
++u3_set_cpu_voltage(uint8_t addr)
++{
++    static const uint8_t regs[][2] = {
++        { 1, 0x51 },    /* output */
++        { 2, 0 },       /* polarity inversion */
++        { 3, 0 },       /* configuration: all outputs */
++    };
++    unsigned int i;
++
++    for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
++        if (!u3_i2c_write(addr, regs[i], sizeof(regs[i]))) {
++            printk("Warning: cannot set the voltage of the CPU\n");
++            return;
++        }
++    }
++}
++
++static void
++u3_add_cpu(int index, phandle_t intc)
++{
++    const u3_node_t *devices = u3_cpu_devices[index];
++    const u3_node_t *node = &u3_cpuid_nodes[index];
+     uint8_t cpuid[CPUID_SIZE];
+     phandle_t ph;
++    int ok;
++
++    ok = u3_read_cpuid(*(const u32 *)node->props[0].data, cpuid,
++                       sizeof(cpuid));
++    /* There are machines with one CPU */
++    if (!ok && index > 0)
++        return;
+ 
+-    if (!u3_i2c_write(eeprom, offset, sizeof(offset)) ||
+-        !u3_i2c_read(eeprom, cpuid, sizeof(cpuid))) {
++    u3_set_cpu_voltage(*(const u32 *)devices[0].props[0].data);
++    u3_add_devices(devices, intc);
++    if (!ok) {
+         printk("Warning: no calibration data for the CPU\n");
+         return;
+     }
+-    ph = u3_begin_node(&u3_cpuid_node);
++    ph = u3_begin_node(node);
+     set_property(ph, "cpuid", (char *)cpuid, sizeof(cpuid));
+     fword("finish-device");
+ }
+@@ -445,6 +542,7 @@ ob_u3_init(void)
+ {
+     phandle_t k2_mpic = u3_find_k2_mpic();
+     phandle_t ph, mpic;
++    int i;
+ 
+     ph = u3_begin_node(&u3_root_node);
+     BIND_NODE_METHODS(ph, ob_u3);
+@@ -462,7 +560,9 @@ ob_u3_init(void)
+     BIND_NODE_METHODS(ph, ob_u3);
+     set_int_property(ph, "interrupt-parent", mpic);
+     u3_add_devices(u3_i2c_devices, mpic);
+-    u3_add_cpuid();
++    for (i = 0; i < U3_MAX_CPUS; i++)
++        u3_add_cpu(i, mpic);
++    u3_add_devices(u3_last_i2c_devices, mpic);
+     fword("finish-device");
+ 
+     fword("finish-device");
+-- 
+2.54.0 (Apple Git-157)
+

@@ -8,6 +8,9 @@ on:
         description: make a root for the real machine, and keep it
         type: boolean
         default: false
+      branch:
+        description: the branch whose build of QEMU and OpenBIOS to boot
+        default: main
   workflow_run:
     workflows: [build, netbsd]
     types: [completed]
@@ -38,13 +41,16 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      BUILD_BRANCH: ${{ inputs.branch || 'main' }}
     steps:
       - uses: actions/checkout@v4
       - name: fetch the builds
         id: fetch
         run: |
           for w in build netbsd; do
-              id=$(gh run list -w $w.yml -b main -s success -L 1 \
+              b=main
+              [ $w = netbsd ] || b=$BUILD_BRANCH
+              id=$(gh run list -w $w.yml -b "$b" -s success -L 1 \
                   --json databaseId -q '.[].databaseId')
               if [ -z "$id" ]; then
                   echo "::notice::no good run of $w yet, nothing to boot"

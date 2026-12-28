@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
-"""openbios.py qemu openbios-ppc pc-bios: look at the device tree of OpenBIOS"""
+"""openbios.py qemu openbios-ppc pc-bios: look at the device tree of OpenBIOS
+
+And start the second CPU from its prompt, the way an OS does it.
+"""
 import re
 import select
 import subprocess
 import sys
 import time
 
-TIMEOUT = 240      # a QEMU with ASan is slow
+TIMEOUT = 480      # a QEMU with ASan needs up to 240
+I2C = r"/u3@0,f8000000/i2c@f8001000"
 COMMANDS = [
     ("show-devs", [r"/u3@0,f8000000/mpic@f8040000",
-                   r"/u3@0,f8000000/i2c@f8001000/fan@15e/rpm0@10",
-                   r"/u3@0,f8000000/i2c@f8001000/cpuid@a0",
-                   r"/u3@0,f8000000/i2c@f8001000/supply-monitor@58/ain1@1",
+                   I2C + r"/fan@15e/rpm0@10",
+                   I2C + r"/i2c-hwclock@d4/clock@19",
+                   I2C + r"/i2c-cpu-voltage@30",
+                   I2C + r"/supply-monitor@58/ain1@1",
+                   I2C + r"/cpuid@a0",
+                   I2C + r"/i2c-cpu-voltage@32",
+                   I2C + r"/supply-monitor@5a/ain4@4",
+                   I2C + r"/cpuid@a2",
+                   I2C + r"/cereal@1c0",
+                   r"/cpus/PowerPC,G5@0/l2-cache",
+                   r"/cpus/PowerPC,G5@1/l2-cache",
                    r"/ht@0,f2000000",
                    r"/mac-io@7/gpio@50/pmu-interrupt@9",
                    r"/mac-io@7/gpio@50/programmer-switch@11",
@@ -23,6 +35,13 @@ COMMANDS = [
                    r"/usb@b\b", r"/usb@b,1", r"/usb@b,2", r"/firewire@e",
                    r"\A(?![\s\S]*extint-gpio1)"]),
     ("dev /u3/i2c/cpuid .properties", [r"cpuid", r"6f ?a0 ?0f ?09"]),
+    ("dev /u3/i2c/cpuid@a2 .properties", [r"9d a1 f5 f8"]),
+    ("dev /cpus/@0 .properties", [r'"PowerPC,G5"', r'"running"',
+                                  r"soft-reset\s+71", r"cpuid-phandle",
+                                  r"translations"]),
+    ("dev /cpus/@1 .properties", [r'"PowerPC,G5"', r'"stopped"',
+                                  r"soft-reset\s+72", r"cpuid-phandle",
+                                  r"altivec", r"\A(?![\s\S]*translations)"]),
     ("dev /u3/i2c .properties", [r"keywest-i2c", r"f8001003"]),
     ("dev /u3/mpic .properties", [r"big-endian", r"interrupt-parent"]),
     ("dev /pci@0,f0000000 .properties", [r"AAPL,U3", r"u3-agp",
@@ -32,6 +51,7 @@ COMMANDS = [
                                  r"cpu +[1-9a-f]"]),
     ("dev /openprom .properties", [r"OpenFirmware 4"]),
     ("dev /aliases .properties", [
+        r'cpu0\s+"/cpus/@0"', r'cpu1\s+"/cpus/@1"',
         r'uni-n +"/u3"', r'usb0 +"/ht/pci@3/@8"', r'pci7 +"/ht/pci@7"',
         r'usb-2c +"/ht/pci@4/@b,2"', r'k2-fw +"/ht/pci@5/firewire"',
         r'ki2c +"/ht/pci@3/mac-io/i2c"', r'sata +"/ht/pci@7/k2-sata-root"',
@@ -78,6 +98,23 @@ COMMANDS = [
       r"82037010\s+0+\s+80200000\s+0+\s+00001000"]),
 ]
 
+# At the reset vector: put PIR + 0x5a00 at 0xc00000, and then keep on
+# storing the time base after it
+CODE = [0x7C9FFAA6,     # mfspr r4,PIR
+        0x3C6000C0,     # lis   r3,0xc0
+        0x38845A00,     # addi  r4,r4,0x5a00
+        0x90830000,     # stw   r4,0(r3)
+        0x7CAC42E6,     # mftb  r5
+        0x90A30004,     # stw   r5,4(r3)
+        0x4BFFFFF8]     # b     .-8
+
+# There, too: count the resets at 0x1f4 and go on
+COUNT = [0x906001F0,    # stw   r3,0x1f0(0)
+         0x806001F4,    # lwz   r3,0x1f4(0)
+         0x38630001,    # addi  r3,r3,1
+         0x906001F4,    # stw   r3,0x1f4(0)
+         0x806001F0,    # lwz   r3,0x1f0(0)
+         0x4C000024]    # rfid
 
 # In the order their windows are given out in
 BRIDGES = [3, 4, 5, 6, 7, 1, 2]
@@ -136,48 +173,144 @@ def check_windows(run):
     return ok
 
 
-def main():
-    qemu, bios, datadir = sys.argv[1:4]
-    p = subprocess.Popen(
-        [qemu, "-M", "powermac7_3", "-L", datadir, "-bios", bios,
-         "-nographic", "-monitor", "none", "-serial", "stdio",
-         "-nic", "user,model=sungem", "-prom-env", "auto-boot?=false"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT)
+class OpenBIOS:
+    def __init__(self, *args):
+        qemu, bios, datadir = sys.argv[1:4]
+        self.proc = subprocess.Popen(
+            [qemu, "-M", "powermac7_3", "-L", datadir, "-bios", bios,
+             "-nographic", "-monitor", "none", "-serial", "stdio",
+             "-nic", "user,model=sungem", "-prom-env", "auto-boot?=false",
+             *args],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+        self.ok = True
+        start = time.time()
+        text = self.until_prompt()
+        print("prompt after %.0f s" % (time.time() - start))
+        for bad in ("Warning:", "NULL phandle"):
+            self.check("no '%s' in the output" % bad, bad not in text)
 
-    def until_prompt():
+    def until_prompt(self):
         out, end = b"", time.time() + TIMEOUT
         while time.time() < end and not re.search(rb"\n\d+ > $", out):
-            if select.select([p.stdout], [], [], 0.5)[0]:
-                data = p.stdout.read1(65536)
+            if select.select([self.proc.stdout], [], [], 0.5)[0]:
+                data = self.proc.stdout.read1(65536)
                 if not data:
                     break
                 out += data.replace(b"\r", b"")
-        return out.decode("latin1")
-
-    def run(cmd):
-        p.stdin.write(cmd.encode() + b"\r")
-        p.stdin.flush()
-        return until_prompt()
-
-    ok = True
-    start = time.time()
-    text = until_prompt()
-    print(text)
-    print("prompt after %.0f s" % (time.time() - start))
-    for bad in ("Warning: no calibration", "NULL phandle"):
-        if bad in text:
-            print("FAIL '%s' in the output" % bad)
-            ok = False
-    for cmd, wants in COMMANDS:
-        text = run(cmd)
+        text = out.decode("latin1")
         print(text)
+        return text
+
+    def run(self, cmd):
+        self.proc.stdin.write(cmd.encode() + b"\r")
+        self.proc.stdin.flush()
+        return self.until_prompt()
+
+    def value(self, expr):
+        """The number an expression leaves"""
+        found = re.search(r"<<\s*([0-9a-f]+)\s*>>",
+                          self.run('." <" ." <" %s u. ." >" ." >"' % expr))
+        return int(found.group(1), 16) if found else None
+
+    def check(self, name, good):
+        print("%s %s" % ("ok  " if good else "FAIL", name))
+        self.ok &= bool(good)
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+        return self.ok
+
+
+def test_tree(ob):
+    for cmd, wants in COMMANDS:
+        text = ob.run(cmd)
         for want in wants:
-            found = re.search(want, text, re.I) is not None
-            print("%s %s: %s" % ("ok  " if found else "FAIL", cmd, want))
-            ok &= found
-    ok &= check_windows(run)
-    p.kill()
+            ob.check("%s: %s" % (cmd, want), re.search(want, text, re.I))
+
+
+def find_macio(ob):
+    text = ob.run("dev /ht/pci@3/mac-io .properties")
+    found = re.search(r"assigned-addresses\s+82\S+ \S+ (\S+)", text)
+    ob.check("mac-io has an address", found)
+    return int(found.group(1), 16) if found else 0x80000000
+
+
+def at_reset(ob, code):
+    for i, insn in enumerate(code):
+        ob.run("%x %x l!" % (insn, 0x100 + i * 4))
+
+
+def test_second_cpu(ob, macio):
+    ob.run("0 c00000 l! 0 c00004 l!")
+    at_reset(ob, CODE)
+    ob.check("CPU 1 waits", ob.value("c00000 l@") == 0)
+    ob.run("4 %x c! 0 %x c!" % (macio + 0x72, macio + 0x72))
+    ob.check("CPU 1 started, PIR 1", ob.value("c00000 l@") == 0x5A01)
+    ob.check("its time base runs", time_base_runs(ob))
+
+
+def time_base_runs(ob):
+    ob.run("10 ms")
+    first = ob.value("c00004 l@")
+    ob.run("10 ms")
+    second = ob.value("c00004 l@")
+    return None not in (first, second) and first != second
+
+
+def set_time_bases(ob, val):
+    """Register 0x2e of the clock chip"""
+    ob.run("f 3 kw! 0 4 kw! 4 0 kw! 0 2 kw! d4 5 kw! 2 1 kw! 10 ms")
+    ob.run("2 3 kw! 2e 7 kw! 10 ms 1 3 kw! %x 7 kw! 10 ms" % val)
+    ob.run("4 1 kw! 10 ms f 3 kw!")
+
+
+def test_time_base(ob):
+    ob.run(": kw! 10 * f8001003 + c! ;")
+    # only that of CPU 1: the firmware needs the other one
+    set_time_bases(ob, 0x12)
+    ob.check("time base of CPU 1 stops", not time_base_runs(ob))
+    set_time_bases(ob, 0x22)
+    ob.check("and goes on", time_base_runs(ob))
+
+
+def test_ipi(ob, macio):
+    """The registers of the controller in K2 are little-endian"""
+    mpic = macio + 0x40000
+    ob.run("40000a00 %x l!" % (mpic + 0x10A0))      # IPI 0: priority 10, 0x40
+    ob.run("0 %x l!" % (mpic + 0x21080))            # task priority of CPU 1
+    ob.run("2000000 %x l!" % (mpic + 0x20040))      # from CPU 0 to CPU 1
+    ob.check("IPI gets to CPU 1",
+             ob.value("%x l@" % (mpic + 0x210A0)) == 0x40000000)
+
+
+def test_first_cpu(ob, macio):
+    ob.run("0 1f4 l!")
+    at_reset(ob, COUNT)
+    ob.run("5 %x c! 4 %x c!" % (macio + 0x71, macio + 0x72))
+    ob.check("CPU 0 not reset yet", ob.value("1f4 l@") == 0)
+    ob.run("4 %x c! 0 %x c!" % (macio + 0x71, macio + 0x71))
+    ob.check("CPU 0 reset once", ob.value("1f4 l@") == 1)
+
+
+def main():
+    ob = OpenBIOS()
+    test_tree(ob)
+    ob.ok &= check_windows(ob.run)
+    macio = find_macio(ob)
+    test_second_cpu(ob, macio)
+    test_time_base(ob)
+    test_ipi(ob, macio)
+    ok = ob.close()
+
+    ob = OpenBIOS("-smp", "1")
+    text = ob.run("show-devs")
+    ob.check("-smp 1: CPU 0", "/cpus/PowerPC,G5@0" in text)
+    for name in ("/cpus/PowerPC,G5@1", "supply-monitor@5a", "cpuid@a2"):
+        ob.check("-smp 1: no " + name, name not in text)
+    test_first_cpu(ob, find_macio(ob))
+    ok &= ob.close()
     sys.exit(not ok)
 
 

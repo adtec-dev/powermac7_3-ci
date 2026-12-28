@@ -39,7 +39,7 @@ jobs:
           cd openbios
           CROSS_COMPILE=powerpc-linux-gnu- ./config/scripts/switch-arch qemu-ppc
           make V=1 build-verbose > ../build.log 2>&1 || { tail -40 ../build.log; exit 1; }
-          grep -nE '(u3|k2|g5_pci)\.[ch].*(warning|error)' ../build.log || echo "no warnings in our files"
+          grep -nE '(u3|k2|g5_pci|init)\.[ch].*(warning|error)' ../build.log || echo "no warnings in our files"
       - uses: actions/upload-artifact@v4
         with:
           name: openbios
@@ -137,7 +137,7 @@ jobs:
         qemu: [qemu, qemu-san]
     name: firmware on ${{ matrix.qemu }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: |
