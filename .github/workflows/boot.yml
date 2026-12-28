@@ -61,6 +61,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy hfsutils libglib2.0-0t64 libpixman-1-0 \
               libfdt1 libslirp0 libasan8 libubsan1
+          # the libc from before the fix
+          rm -r in/userland
+          gh run download 52377279998 -n userland -D in/userland
           mkdir u && tar -x --zstd -f in/userland/userland.tar.zst -C u
           /home/runner/w/tools/bin/powerpc64--netbsd-gcc \
               --sysroot=$PWD/u/destdir -O2 -Wall -o u/jmp tests/jmp.c
