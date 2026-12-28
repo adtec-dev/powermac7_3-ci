@@ -18,7 +18,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/misc/macio/k2_macio.h
 
 diff --git a/hw/misc/macio/Kconfig b/hw/misc/macio/Kconfig
-index c6caeb672..002632a7f 100644
+index c6caeb67..002632a7 100644
 --- a/hw/misc/macio/Kconfig
 +++ b/hw/misc/macio/Kconfig
 @@ -9,3 +9,12 @@ config MAC_DBDMA
@@ -36,7 +36,7 @@ index c6caeb672..002632a7f 100644
 +    select MAC_PMU
 diff --git a/hw/misc/macio/k2_macio.c b/hw/misc/macio/k2_macio.c
 new file mode 100644
-index 000000000..b394ed931
+index 00000000..b394ed93
 --- /dev/null
 +++ b/hw/misc/macio/k2_macio.c
 @@ -0,0 +1,243 @@
@@ -284,7 +284,7 @@ index 000000000..b394ed931
 +
 +DEFINE_TYPES(k2_macio_types)
 diff --git a/hw/misc/macio/meson.build b/hw/misc/macio/meson.build
-index 8984b818b..378d43ea1 100644
+index 8984b818..378d43ea 100644
 --- a/hw/misc/macio/meson.build
 +++ b/hw/misc/macio/meson.build
 @@ -1,6 +1,7 @@
@@ -297,7 +297,7 @@ index 8984b818b..378d43ea1 100644
  macio_ss.add(when: 'CONFIG_MAC_PMU', if_true: files('pmu.c'))
 diff --git a/include/hw/misc/macio/k2_macio.h b/include/hw/misc/macio/k2_macio.h
 new file mode 100644
-index 000000000..d42a4dcac
+index 00000000..d42a4dca
 --- /dev/null
 +++ b/include/hw/misc/macio/k2_macio.h
 @@ -0,0 +1,37 @@

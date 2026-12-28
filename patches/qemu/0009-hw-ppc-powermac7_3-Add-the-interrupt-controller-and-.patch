@@ -1,4 +1,4 @@
-From 9ca04ea79f662881c2ec67dd62c260cce4023b9a Mon Sep 17 00:00:00 2001
+From 084eb030c2f7e0d3b744463b26f94532e5cc8aa6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
 Subject: [PATCH 9/9] hw/ppc/powermac7_3: Add the interrupt controller and the
@@ -14,7 +14,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 136 insertions(+), 5 deletions(-)
 
 diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
-index 98f002cfe..445b1fcca 100644
+index 98f002cf..445b1fcc 100644
 --- a/hw/ppc/Kconfig
 +++ b/hw/ppc/Kconfig
 @@ -156,8 +156,15 @@ config POWERMAC7_3
@@ -34,15 +34,16 @@ index 98f002cfe..445b1fcca 100644
      select U3_HT
      select FW_CFG_PPC
 diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
-index ff3160518..3970527b5 100644
+index 62d35c47..19a1508d 100644
 --- a/hw/ppc/powermac7_3.c
 +++ b/hw/ppc/powermac7_3.c
-@@ -19,8 +19,12 @@
+@@ -19,9 +19,13 @@
  #include "hw/core/loader.h"
  #include "hw/core/qdev-properties.h"
  #include "hw/core/sysbus.h"
 +#include "hw/i2c/i2c.h"
 +#include "hw/i2c/keywest_i2c.h"
+ #include "hw/ide/ide-dev.h"
  #include "hw/ide/k2.h"
 +#include "hw/intc/g5_mpic.h"
  #include "hw/misc/macio/k2_macio.h"
@@ -50,7 +51,7 @@ index ff3160518..3970527b5 100644
  #include "hw/nvram/fw_cfg.h"
  #include "hw/nvram/mac_nvram.h"
  #include "hw/pci-host/u3_ht.h"
-@@ -29,6 +33,7 @@
+@@ -30,6 +34,7 @@
  #include "hw/pci/pci_bus.h"
  #include "hw/pci/pci_ids.h"
  #include "hw/ppc/ppc.h"
@@ -58,7 +59,7 @@ index ff3160518..3970527b5 100644
  #include "hw/usb/usb.h"
  #include "net/net.h"
  #include "system/reset.h"
-@@ -59,6 +64,13 @@
+@@ -60,6 +65,13 @@
  #define G5_HT_SELF_BASE     0xf8070000
  
  #define G5_U3_BASE          0xf8000000
@@ -72,7 +73,7 @@ index ff3160518..3970527b5 100644
  #define G5_NVRAM_BASE       0xfff04000
  #define G5_PROM_BASE        0xfff00000
  #define G5_PROM_SIZE        (1 * MiB)
-@@ -463,12 +475,115 @@ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
+@@ -464,12 +476,115 @@ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
      qemu_register_boot_set(g5_boot_set, fw_cfg);
  }
  
@@ -189,7 +190,7 @@ index ff3160518..3970527b5 100644
      PCIBus *agp_bus;
      PowerPCCPU *cpu;
  
-@@ -485,13 +600,10 @@ static void powermac7_3_init(MachineState *machine)
+@@ -486,13 +601,10 @@ static void powermac7_3_init(MachineState *machine)
          g5_find_boot_device(machine, &info);
      }
  
@@ -204,7 +205,7 @@ index ff3160518..3970527b5 100644
      g5_connect_irqs(agp, ht, pic);
      g5_init_disks(buses, pic);
      g5_init_pci_devices(machine, agp_bus, buses);
-@@ -500,12 +612,24 @@ static void powermac7_3_init(MachineState *machine)
+@@ -501,12 +613,24 @@ static void powermac7_3_init(MachineState *machine)
      g5_init_fw_cfg(machine, &info);
  }
  

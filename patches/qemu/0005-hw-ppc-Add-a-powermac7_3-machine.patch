@@ -1,4 +1,4 @@
-From 63e8483d802d06a359b3915d9ac78448d33dee6b Mon Sep 17 00:00:00 2001
+From 785a56a1f002f0678d8e4d0320cfa5eb5c4ea0ac Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 05:36:56 +0900
 Subject: [PATCH 5/9] hw/ppc: Add a powermac7_3 machine
@@ -16,13 +16,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  hw/ppc/Kconfig       |  14 ++
  hw/ppc/meson.build   |   1 +
- hw/ppc/powermac7_3.c | 529 +++++++++++++++++++++++++++++++++++++++++++
+ hw/ppc/powermac7_3.c | 530 +++++++++++++++++++++++++++++++++++++++++++
  include/hw/ppc/ppc.h |   1 +
- 4 files changed, 545 insertions(+)
+ 4 files changed, 546 insertions(+)
  create mode 100644 hw/ppc/powermac7_3.c
 
 diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
-index 347dcce69..98f002cfe 100644
+index 347dcce6..98f002cf 100644
 --- a/hw/ppc/Kconfig
 +++ b/hw/ppc/Kconfig
 @@ -148,6 +148,20 @@ config MAC_NEWWORLD
@@ -47,7 +47,7 @@ index 347dcce69..98f002cfe 100644
      bool
      imply AT24C
 diff --git a/hw/ppc/meson.build b/hw/ppc/meson.build
-index 37aa535db..e13e5b334 100644
+index 37aa535d..e13e5b33 100644
 --- a/hw/ppc/meson.build
 +++ b/hw/ppc/meson.build
 @@ -77,6 +77,7 @@ ppc_ss.add(when: 'CONFIG_RS6000_MC', if_true: files('rs6000_mc.c'))
@@ -60,10 +60,10 @@ index 37aa535db..e13e5b334 100644
  ppc_ss.add(when: 'CONFIG_MPC8544DS', if_true: files('mpc8544ds.c'))
 diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
 new file mode 100644
-index 000000000..ff3160518
+index 00000000..62d35c47
 --- /dev/null
 +++ b/hw/ppc/powermac7_3.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,530 @@
 +/*
 + * Power Mac G5 (PowerMac7,3)
 + *
@@ -85,6 +85,7 @@ index 000000000..ff3160518
 +#include "hw/core/loader.h"
 +#include "hw/core/qdev-properties.h"
 +#include "hw/core/sysbus.h"
++#include "hw/ide/ide-dev.h"
 +#include "hw/ide/k2.h"
 +#include "hw/misc/macio/k2_macio.h"
 +#include "hw/nvram/fw_cfg.h"
@@ -594,7 +595,7 @@ index 000000000..ff3160518
 +
 +DEFINE_TYPES(powermac7_3_types)
 diff --git a/include/hw/ppc/ppc.h b/include/hw/ppc/ppc.h
-index cb51d704c..dae5428b4 100644
+index cb51d704..dae5428b 100644
 --- a/include/hw/ppc/ppc.h
 +++ b/include/hw/ppc/ppc.h
 @@ -100,6 +100,7 @@ enum {

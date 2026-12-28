@@ -23,7 +23,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/pci-host/u3_ht.h
 
 diff --git a/hw/pci-host/Kconfig b/hw/pci-host/Kconfig
-index bda6e161f..c07cdd373 100644
+index bda6e161..c07cdd37 100644
 --- a/hw/pci-host/Kconfig
 +++ b/hw/pci-host/Kconfig
 @@ -29,6 +29,10 @@ config UNIN_PCI
@@ -38,7 +38,7 @@ index bda6e161f..c07cdd373 100644
      select PCI
      bool
 diff --git a/hw/pci-host/meson.build b/hw/pci-host/meson.build
-index 3217e7e91..2adddf957 100644
+index 3217e7e9..2adddf95 100644
 --- a/hw/pci-host/meson.build
 +++ b/hw/pci-host/meson.build
 @@ -21,6 +21,7 @@ pci_ss.add(when: 'CONFIG_RAVEN_PCI', if_true: files('raven.c'))
@@ -51,7 +51,7 @@ index 3217e7e91..2adddf957 100644
  # AmigaOne
 diff --git a/hw/pci-host/u3_ht.c b/hw/pci-host/u3_ht.c
 new file mode 100644
-index 000000000..c1f5a389e
+index 00000000..c1f5a389
 --- /dev/null
 +++ b/hw/pci-host/u3_ht.c
 @@ -0,0 +1,303 @@
@@ -360,7 +360,7 @@ index 000000000..c1f5a389e
 +DEFINE_TYPES(u3_ht_types)
 diff --git a/include/hw/pci-host/u3_ht.h b/include/hw/pci-host/u3_ht.h
 new file mode 100644
-index 000000000..4b753ad96
+index 00000000..4b753ad9
 --- /dev/null
 +++ b/include/hw/pci-host/u3_ht.h
 @@ -0,0 +1,61 @@
@@ -426,7 +426,7 @@ index 000000000..4b753ad96
 +
 +#endif
 diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
-index 477609ed6..3e212b9de 100644
+index 477609ed..3e212b9d 100644
 --- a/include/hw/pci/pci_ids.h
 +++ b/include/hw/pci/pci_ids.h
 @@ -183,6 +183,7 @@

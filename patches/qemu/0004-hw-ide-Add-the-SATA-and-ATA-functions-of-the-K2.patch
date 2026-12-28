@@ -20,7 +20,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/ide/k2.h
 
 diff --git a/hw/ide/Kconfig b/hw/ide/Kconfig
-index b55507b83..7fa4e461e 100644
+index b55507b8..7fa4e461 100644
 --- a/hw/ide/Kconfig
 +++ b/hw/ide/Kconfig
 @@ -58,6 +58,12 @@ config AHCI_SYSBUS
@@ -38,7 +38,7 @@ index b55507b83..7fa4e461e 100644
      select IDE_PCI
 diff --git a/hw/ide/k2_sata.c b/hw/ide/k2_sata.c
 new file mode 100644
-index 000000000..ba57f33bc
+index 00000000..ba57f33b
 --- /dev/null
 +++ b/hw/ide/k2_sata.c
 @@ -0,0 +1,328 @@
@@ -372,7 +372,7 @@ index 000000000..ba57f33bc
 +DEFINE_TYPES(k2_sata_types)
 diff --git a/hw/ide/k2_uata.c b/hw/ide/k2_uata.c
 new file mode 100644
-index 000000000..8dcccf58b
+index 00000000..8dcccf58
 --- /dev/null
 +++ b/hw/ide/k2_uata.c
 @@ -0,0 +1,172 @@
@@ -549,7 +549,7 @@ index 000000000..8dcccf58b
 +
 +DEFINE_TYPES(k2_uata_types)
 diff --git a/hw/ide/meson.build b/hw/ide/meson.build
-index be82ee897..f0058d26a 100644
+index be82ee89..f0058d26 100644
 --- a/hw/ide/meson.build
 +++ b/hw/ide/meson.build
 @@ -8,6 +8,7 @@ system_ss.add(when: 'CONFIG_IDE_CMD646', if_true: files('cmd646.c'))
@@ -562,7 +562,7 @@ index be82ee897..f0058d26a 100644
  system_ss.add(when: 'CONFIG_IDE_PCI', if_true: files('pci.c'))
 diff --git a/include/hw/ide/k2.h b/include/hw/ide/k2.h
 new file mode 100644
-index 000000000..eef93fb06
+index 00000000..eef93fb0
 --- /dev/null
 +++ b/include/hw/ide/k2.h
 @@ -0,0 +1,24 @@

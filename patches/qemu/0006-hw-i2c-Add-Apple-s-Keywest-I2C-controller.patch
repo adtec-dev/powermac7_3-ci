@@ -1,4 +1,4 @@
-From c9acd046fda4589b94aafc3de24c4cece0413f23 Mon Sep 17 00:00:00 2001
+From 72b85989dc1d894a91bcdedf7fa9912408032a25 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:37:13 +0900
 Subject: [PATCH 6/9] hw/i2c: Add Apple's Keywest I2C controller
@@ -22,7 +22,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/i2c/keywest_i2c.h
 
 diff --git a/hw/i2c/Kconfig b/hw/i2c/Kconfig
-index 0766130b5..9beeb4b75 100644
+index 0766130b..9beeb4b7 100644
 --- a/hw/i2c/Kconfig
 +++ b/hw/i2c/Kconfig
 @@ -54,3 +54,7 @@ config PMBUS
@@ -35,7 +35,7 @@ index 0766130b5..9beeb4b75 100644
 +    select I2C
 diff --git a/hw/i2c/keywest_i2c.c b/hw/i2c/keywest_i2c.c
 new file mode 100644
-index 000000000..33c9380b3
+index 00000000..33c9380b
 --- /dev/null
 +++ b/hw/i2c/keywest_i2c.c
 @@ -0,0 +1,477 @@
@@ -517,7 +517,7 @@ index 000000000..33c9380b3
 +
 +DEFINE_TYPES(keywest_i2c_types)
 diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
-index 88aea3566..82ecd4968 100644
+index 88aea356..82ecd496 100644
 --- a/hw/i2c/meson.build
 +++ b/hw/i2c/meson.build
 @@ -19,4 +19,5 @@ i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
@@ -527,7 +527,7 @@ index 88aea3566..82ecd4968 100644
 +i2c_ss.add(when: 'CONFIG_KEYWEST_I2C', if_true: files('keywest_i2c.c'))
  system_ss.add_all(when: 'CONFIG_I2C', if_true: i2c_ss)
 diff --git a/hw/i2c/trace-events b/hw/i2c/trace-events
-index 1ad0e95c0..044459654 100644
+index 1ad0e95c..04445965 100644
 --- a/hw/i2c/trace-events
 +++ b/hw/i2c/trace-events
 @@ -61,3 +61,8 @@ pca954x_read_data(uint8_t value) "PCA954X read data: 0x%02x"
@@ -541,7 +541,7 @@ index 1ad0e95c0..044459654 100644
 +keywest_i2c_write(unsigned int reg, uint8_t val) "reg %u <- 0x%02x"
 diff --git a/include/hw/i2c/keywest_i2c.h b/include/hw/i2c/keywest_i2c.h
 new file mode 100644
-index 000000000..de4f000d2
+index 00000000..de4f000d
 --- /dev/null
 +++ b/include/hw/i2c/keywest_i2c.h
 @@ -0,0 +1,41 @@

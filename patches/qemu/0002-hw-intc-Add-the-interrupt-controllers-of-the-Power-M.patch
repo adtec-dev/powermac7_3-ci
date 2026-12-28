@@ -22,7 +22,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/intc/g5_mpic.h
 
 diff --git a/hw/intc/Kconfig b/hw/intc/Kconfig
-index 98dba7efb..ca96301fb 100644
+index 98dba7ef..ca96301f 100644
 --- a/hw/intc/Kconfig
 +++ b/hw/intc/Kconfig
 @@ -21,6 +21,9 @@ config IOAPIC
@@ -37,7 +37,7 @@ index 98dba7efb..ca96301fb 100644
      select MSI_NONBROKEN
 diff --git a/hw/intc/g5_mpic.c b/hw/intc/g5_mpic.c
 new file mode 100644
-index 000000000..f947379f5
+index 00000000..f947379f
 --- /dev/null
 +++ b/hw/intc/g5_mpic.c
 @@ -0,0 +1,647 @@
@@ -689,7 +689,7 @@ index 000000000..f947379f5
 +
 +DEFINE_TYPES(g5_mpic_types)
 diff --git a/hw/intc/meson.build b/hw/intc/meson.build
-index 2ac575095..d82bbc7ff 100644
+index 2ac57509..d82bbc7f 100644
 --- a/hw/intc/meson.build
 +++ b/hw/intc/meson.build
 @@ -28,6 +28,7 @@ system_ss.add(when: 'CONFIG_IMX_GPCV2', if_true: files('imx_gpcv2.c'))
@@ -702,7 +702,7 @@ index 2ac575095..d82bbc7ff 100644
  system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview_gic.c'))
 diff --git a/include/hw/intc/g5_mpic.h b/include/hw/intc/g5_mpic.h
 new file mode 100644
-index 000000000..3fbe45e45
+index 00000000..3fbe45e4
 --- /dev/null
 +++ b/include/hw/intc/g5_mpic.h
 @@ -0,0 +1,65 @@
