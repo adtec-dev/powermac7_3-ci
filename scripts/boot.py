@@ -32,11 +32,13 @@ def boot(args, limit):
     while time.time() - start < limit:
         if select.select([fd], [], [], 0.5)[0]:
             try:
-                data = os.read(fd, 65536).decode('latin1').replace('\r', '')
+                data = os.read(fd, 65536)
             except OSError:
                 break
             if not data:
                 break
+            # may leave nothing, which is not the end
+            data = data.decode('latin1').replace('\r', '')
             sys.stdout.write(data)
             sys.stdout.flush()
             buf += data
