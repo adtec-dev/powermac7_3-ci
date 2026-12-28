@@ -133,3 +133,8 @@ jobs:
           python3 -u tests/openbios.py \
               ${{ matrix.qemu }}/build/qemu-system-ppc64 \
               openbios/openbios-qemu.elf ${{ matrix.qemu }}/pc-bios
+      - name: whole tree
+        if: matrix.qemu == 'qemu'
+        run: |
+          python3 -u tests/tree.py qemu/build/qemu-system-ppc64 \
+              openbios/openbios-qemu.elf qemu/pc-bios
