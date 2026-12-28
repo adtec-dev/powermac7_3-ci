@@ -59,7 +59,7 @@ jobs:
         if: steps.fetch.outputs.ready == 'yes'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy hfsutils libglib2.0-0t64 libpixman-1-0 \
+          sudo apt-get install -qy --no-upgrade --no-install-recommends hfsutils libglib2.0-0t64 libpixman-1-0 \
               libfdt1 libslirp0 libasan8 libubsan1
           mkdir u && tar -x --zstd -f in/userland/userland.tar.zst -C u
           /home/runner/w/tools/bin/powerpc64--netbsd-gcc \
