@@ -1,0 +1,776 @@
+From 9fdd5d1bc2c5b117d5ada931f5fe38dc46f7df97 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:36:45 +0900
+Subject: [PATCH 2/9] hw/intc: Add the interrupt controllers of the Power Mac
+ G5
+
+There are two: the one in the K2 I/O chip has the processors on its
+outputs, and the one in the U3 bridge is big endian and has its output
+on a source of the first.
+
+This is a model of its own, and not one more in openpic.c, so that the
+32-bit machines are not affected by what a G5 needs.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/intc/Kconfig           |   3 +
+ hw/intc/g5_mpic.c         | 647 ++++++++++++++++++++++++++++++++++++++
+ hw/intc/meson.build       |   1 +
+ include/hw/intc/g5_mpic.h |  65 ++++
+ 4 files changed, 716 insertions(+)
+ create mode 100644 hw/intc/g5_mpic.c
+ create mode 100644 include/hw/intc/g5_mpic.h
+
+diff --git a/hw/intc/Kconfig b/hw/intc/Kconfig
+index 98dba7efb..ca96301fb 100644
+--- a/hw/intc/Kconfig
++++ b/hw/intc/Kconfig
+@@ -21,6 +21,9 @@ config IOAPIC
+     bool
+     select I8259
+ 
++config G5_MPIC
++    bool
++
+ config OPENPIC
+     bool
+     select MSI_NONBROKEN
+diff --git a/hw/intc/g5_mpic.c b/hw/intc/g5_mpic.c
+new file mode 100644
+index 000000000..f947379f5
+--- /dev/null
++++ b/hw/intc/g5_mpic.c
+@@ -0,0 +1,647 @@
++/*
++ * The interrupt controllers of a Power Mac G5
++ *
++ * There are two MPICs in it. The one in K2 has the CPUs on its outputs, and is
++ * little endian. The one in U3 is big endian and has its output on a source of
++ * the other.
++ *
++ * The registers are as in the openpicreg.h of NetBSD and the mpic.h of Linux.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/cpu.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/intc/g5_mpic.h"
++#include "migration/vmstate.h"
++
++#define MPIC_SIZE               0x40000
++
++#define MPIC_FEATURE            0x1000
++#define  MPIC_FEATURE_SOURCES_SHIFT 16
++#define  MPIC_FEATURE_CPUS_SHIFT    8
++#define  MPIC_FEATURE_VERSION       2   /* OpenPIC 1.2 */
++#define MPIC_CONFIG             0x1020
++#define  MPIC_CONFIG_RESET          0x80000000
++#define  MPIC_CONFIG_NO_8259        0x20000000
++#define MPIC_VENDOR_ID          0x1080
++#define MPIC_PROC_INIT          0x1090
++#define MPIC_IPI_VPR            0x10a0
++#define MPIC_SPURIOUS           0x10e0
++#define MPIC_TIMER_FREQ         0x10f0
++
++#define MPIC_TIMER_BASE         0x1100
++#define MPIC_TIMER_STRIDE       0x40
++#define MPIC_TIMER_END          (MPIC_TIMER_BASE + \
++                                 G5_MPIC_NUM_TIMERS * MPIC_TIMER_STRIDE)
++#define  MPIC_TIMER_CURRENT         0x00
++#define  MPIC_TIMER_COUNT           0x10
++#define   MPIC_TIMER_INHIBIT            0x80000000
++#define  MPIC_TIMER_VPR             0x20
++#define  MPIC_TIMER_DEST            0x30
++
++#define MPIC_SOURCE_BASE        0x10000
++#define MPIC_SOURCE_STRIDE      0x20
++#define  MPIC_SOURCE_VPR            0x00
++#define  MPIC_SOURCE_DEST           0x10
++
++#define MPIC_CPU_BASE           0x20000
++#define MPIC_CPU_STRIDE         0x1000
++#define  MPIC_CPU_IPI               0x40
++#define  MPIC_CPU_PRIORITY          0x80
++#define  MPIC_CPU_WHOAMI            0x90
++#define  MPIC_CPU_IACK              0xa0
++#define  MPIC_CPU_EOI               0xb0
++/* The CPU that makes the access has its own registers at 0, too */
++#define MPIC_THIS_CPU_END       0x1000
++
++#define VPR_MASKED              0x80000000
++#define VPR_ACTIVE              0x40000000
++#define VPR_POSITIVE            0x00800000
++#define VPR_LEVEL               0x00400000
++#define VPR_PRIORITY(vpr)       extract32(vpr, 16, 4)
++#define VPR_VECTOR              0x000000ff
++#define VPR_IPI_BITS            (VPR_MASKED | 0x000f0000 | VPR_VECTOR)
++#define VPR_SOURCE_BITS         (VPR_IPI_BITS | VPR_POSITIVE | VPR_LEVEL)
++
++#define PRIORITY_MAX            15
++#define NOTHING                 (-1)
++
++static bool g5_mpic_is_ipi(int n)
++{
++    return n >= G5_MPIC_MAX_SOURCES;
++}
++
++static uint32_t g5_mpic_vpr(G5MPICState *s, int n)
++{
++    return g5_mpic_is_ipi(n) ? s->ipi_vpr[n - G5_MPIC_MAX_SOURCES]
++                             : s->source[n].vpr;
++}
++
++static bool g5_mpic_source_pending(const G5MPICSource *src)
++{
++    return src->vpr & VPR_LEVEL ? src->line : src->latched;
++}
++
++static bool g5_mpic_source_in_service(G5MPICState *s, int n)
++{
++    int i;
++
++    for (i = 0; i < s->num_cpus; i++) {
++        if (s->cpu[i].in_service[n]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* The priority of what a CPU is busy with */
++static int g5_mpic_service_priority(G5MPICState *s, G5MPICCPU *cpu, int *which)
++{
++    int best = NOTHING;
++    int priority = 0;
++    int n;
++
++    for (n = 0; n < G5_MPIC_MAX_VECTORS; n++) {
++        int p = VPR_PRIORITY(g5_mpic_vpr(s, n));
++
++        if (cpu->in_service[n] && (best == NOTHING || p > priority)) {
++            best = n;
++            priority = p;
++        }
++    }
++    if (which) {
++        *which = best;
++    }
++    return priority;
++}
++
++/* What a CPU is to be interrupted by: a source, an IPI or NOTHING */
++static int g5_mpic_next(G5MPICState *s, int cpu_index)
++{
++    G5MPICCPU *cpu = &s->cpu[cpu_index];
++    int priority = MAX(cpu->priority, g5_mpic_service_priority(s, cpu, NULL));
++    int best = NOTHING;
++    int i;
++
++    for (i = 0; i < s->num_sources; i++) {
++        G5MPICSource *src = &s->source[i];
++
++        if (src->cpu == cpu_index && !(src->vpr & VPR_MASKED) &&
++            VPR_PRIORITY(src->vpr) > priority &&
++            g5_mpic_source_pending(src) && !g5_mpic_source_in_service(s, i)) {
++            best = i;
++            priority = VPR_PRIORITY(src->vpr);
++        }
++    }
++    for (i = 0; i < G5_MPIC_NUM_IPIS; i++) {
++        uint32_t vpr = s->ipi_vpr[i];
++
++        if ((cpu->ipi_pending & BIT(i)) && !(vpr & VPR_MASKED) &&
++            VPR_PRIORITY(vpr) > priority) {
++            best = G5_MPIC_MAX_SOURCES + i;
++            priority = VPR_PRIORITY(vpr);
++        }
++    }
++    return best;
++}
++
++static void g5_mpic_update(G5MPICState *s)
++{
++    int i;
++
++    for (i = 0; i < s->num_cpus; i++) {
++        qemu_set_irq(s->cpu[i].irq, g5_mpic_next(s, i) != NOTHING);
++    }
++}
++
++/* With more than one CPU to choose from, they take turns */
++static void g5_mpic_route(G5MPICState *s, G5MPICSource *src)
++{
++    int i;
++
++    if (!src->dest) {
++        src->cpu = NOTHING;
++        return;
++    }
++    for (i = 1; i <= s->num_cpus; i++) {
++        int cpu = (src->cpu + i) % s->num_cpus;
++
++        if (src->dest & BIT(cpu)) {
++            src->cpu = cpu;
++            return;
++        }
++    }
++}
++
++static void g5_mpic_set_irq(void *opaque, int n, int level)
++{
++    G5MPICState *s = opaque;
++    G5MPICSource *src = &s->source[n];
++    bool rising = level && !src->line;
++
++    src->line = level;
++    if (rising) {
++        if (!(src->vpr & VPR_LEVEL)) {
++            src->latched = true;
++        }
++        g5_mpic_route(s, src);
++    }
++    g5_mpic_update(s);
++}
++
++static uint32_t g5_mpic_iack(G5MPICState *s, int cpu_index)
++{
++    G5MPICCPU *cpu = &s->cpu[cpu_index];
++    int n = g5_mpic_next(s, cpu_index);
++
++    if (n == NOTHING) {
++        return s->spurious;
++    }
++    if (g5_mpic_is_ipi(n)) {
++        cpu->ipi_pending &= ~BIT(n - G5_MPIC_MAX_SOURCES);
++    } else {
++        s->source[n].latched = false;
++    }
++    cpu->in_service[n] = true;
++    g5_mpic_update(s);
++    return g5_mpic_vpr(s, n) & VPR_VECTOR;
++}
++
++static void g5_mpic_eoi(G5MPICState *s, int cpu_index)
++{
++    G5MPICCPU *cpu = &s->cpu[cpu_index];
++    int n;
++
++    g5_mpic_service_priority(s, cpu, &n);
++    if (n != NOTHING) {
++        cpu->in_service[n] = false;
++        g5_mpic_update(s);
++    }
++}
++
++static void g5_mpic_send_ipi(G5MPICState *s, int ipi, uint32_t cpus)
++{
++    int i;
++
++    for (i = 0; i < s->num_cpus; i++) {
++        if (cpus & BIT(i)) {
++            s->cpu[i].ipi_pending |= BIT(ipi);
++        }
++    }
++    g5_mpic_update(s);
++}
++
++static uint32_t g5_mpic_cpu_read(G5MPICState *s, int cpu, hwaddr reg)
++{
++    switch (reg) {
++    case MPIC_CPU_PRIORITY:
++        return s->cpu[cpu].priority;
++    case MPIC_CPU_WHOAMI:
++        return cpu;
++    case MPIC_CPU_IACK:
++        return g5_mpic_iack(s, cpu);
++    default:
++        return 0;
++    }
++}
++
++static void g5_mpic_cpu_write(G5MPICState *s, int cpu, hwaddr reg,
++                              uint32_t val)
++{
++    switch (reg) {
++    case MPIC_CPU_IPI ... MPIC_CPU_IPI + 0x30:
++        g5_mpic_send_ipi(s, (reg - MPIC_CPU_IPI) >> 4, val);
++        break;
++    case MPIC_CPU_PRIORITY:
++        s->cpu[cpu].priority = val & PRIORITY_MAX;
++        g5_mpic_update(s);
++        break;
++    case MPIC_CPU_EOI:
++        g5_mpic_eoi(s, cpu);
++        break;
++    }
++}
++
++static uint32_t g5_mpic_ipi_vpr_read(G5MPICState *s, int ipi)
++{
++    uint32_t val = s->ipi_vpr[ipi];
++    int i;
++
++    for (i = 0; i < s->num_cpus; i++) {
++        if ((s->cpu[i].ipi_pending & BIT(ipi)) ||
++            s->cpu[i].in_service[G5_MPIC_MAX_SOURCES + ipi]) {
++            val |= VPR_ACTIVE;
++        }
++    }
++    return val;
++}
++
++/*
++ * The timers do not count: NetBSD and Linux start none on these, and the
++ * frequency they would have is not known.
++ */
++static uint32_t g5_mpic_timer_read(G5MPICState *s, hwaddr addr)
++{
++    G5MPICTimer *t = &s->timer[addr / MPIC_TIMER_STRIDE];
++
++    switch (addr % MPIC_TIMER_STRIDE) {
++    case MPIC_TIMER_COUNT:
++        return t->base_count;
++    case MPIC_TIMER_VPR:
++        return t->vpr;
++    case MPIC_TIMER_DEST:
++        return t->dest;
++    default:
++        return 0;
++    }
++}
++
++static void g5_mpic_timer_write(G5MPICState *s, hwaddr addr, uint32_t val)
++{
++    G5MPICTimer *t = &s->timer[addr / MPIC_TIMER_STRIDE];
++
++    switch (addr % MPIC_TIMER_STRIDE) {
++    case MPIC_TIMER_COUNT:
++        t->base_count = val;
++        if (!(val & MPIC_TIMER_INHIBIT)) {
++            qemu_log_mask(LOG_UNIMP, "g5-mpic: a timer was started\n");
++        }
++        break;
++    case MPIC_TIMER_VPR:
++        t->vpr = val & VPR_IPI_BITS;
++        break;
++    case MPIC_TIMER_DEST:
++        t->dest = val & MAKE_64BIT_MASK(0, s->num_cpus);
++        break;
++    }
++}
++
++static uint32_t g5_mpic_global_read(G5MPICState *s, hwaddr addr)
++{
++    switch (addr) {
++    case MPIC_FEATURE:
++        return (s->num_sources - 1) << MPIC_FEATURE_SOURCES_SHIFT |
++               (s->num_cpus - 1) << MPIC_FEATURE_CPUS_SHIFT |
++               MPIC_FEATURE_VERSION;
++    case MPIC_CONFIG:
++        return s->config;
++    case MPIC_PROC_INIT:
++        return s->proc_init;
++    case MPIC_IPI_VPR ... MPIC_IPI_VPR + 0x30:
++        return g5_mpic_ipi_vpr_read(s, (addr - MPIC_IPI_VPR) >> 4);
++    case MPIC_SPURIOUS:
++        return s->spurious;
++    case MPIC_TIMER_FREQ:
++        return s->timer_freq;
++    case MPIC_TIMER_BASE ... MPIC_TIMER_END - 1:
++        return g5_mpic_timer_read(s, addr - MPIC_TIMER_BASE);
++    case MPIC_VENDOR_ID:
++    default:
++        return 0;
++    }
++}
++
++static void g5_mpic_do_reset(G5MPICState *s)
++{
++    int i;
++
++    s->config = 0;
++    s->proc_init = 0;
++    s->spurious = VPR_VECTOR;
++    s->timer_freq = 0;
++    for (i = 0; i < G5_MPIC_NUM_IPIS; i++) {
++        s->ipi_vpr[i] = VPR_MASKED;
++    }
++    for (i = 0; i < G5_MPIC_NUM_TIMERS; i++) {
++        s->timer[i].base_count = MPIC_TIMER_INHIBIT;
++        s->timer[i].vpr = VPR_MASKED;
++        s->timer[i].dest = 0;
++    }
++    /* The inputs are those of other devices, and stay as they are */
++    for (i = 0; i < G5_MPIC_MAX_SOURCES; i++) {
++        s->source[i].vpr = VPR_MASKED;
++        s->source[i].dest = 0;
++        s->source[i].cpu = NOTHING;
++        s->source[i].latched = false;
++    }
++    for (i = 0; i < G5_MPIC_MAX_CPUS; i++) {
++        s->cpu[i].priority = PRIORITY_MAX;
++        s->cpu[i].ipi_pending = 0;
++        memset(s->cpu[i].in_service, 0, sizeof(s->cpu[i].in_service));
++    }
++}
++
++static void g5_mpic_global_write(G5MPICState *s, hwaddr addr, uint32_t val)
++{
++    switch (addr) {
++    case MPIC_CONFIG:
++        if (val & MPIC_CONFIG_RESET) {
++            g5_mpic_do_reset(s);
++            g5_mpic_update(s);
++        } else {
++            s->config = val & MPIC_CONFIG_NO_8259;
++        }
++        break;
++    case MPIC_PROC_INIT:
++        /* The CPUs are reset by GPIOs of K2, and not by this */
++        s->proc_init = val & MAKE_64BIT_MASK(0, s->num_cpus);
++        break;
++    case MPIC_IPI_VPR ... MPIC_IPI_VPR + 0x30:
++        s->ipi_vpr[(addr - MPIC_IPI_VPR) >> 4] = val & VPR_IPI_BITS;
++        g5_mpic_update(s);
++        break;
++    case MPIC_SPURIOUS:
++        s->spurious = val & VPR_VECTOR;
++        break;
++    case MPIC_TIMER_FREQ:
++        s->timer_freq = val;
++        break;
++    case MPIC_TIMER_BASE ... MPIC_TIMER_END - 1:
++        g5_mpic_timer_write(s, addr - MPIC_TIMER_BASE, val);
++        break;
++    }
++}
++
++static uint32_t g5_mpic_source_read(G5MPICState *s, int n, hwaddr reg)
++{
++    G5MPICSource *src = &s->source[n];
++
++    if (reg == MPIC_SOURCE_VPR) {
++        bool active = g5_mpic_source_pending(src) ||
++                      g5_mpic_source_in_service(s, n);
++
++        return src->vpr | (active ? VPR_ACTIVE : 0);
++    }
++    return reg == MPIC_SOURCE_DEST ? src->dest : 0;
++}
++
++static void g5_mpic_source_write(G5MPICState *s, int n, hwaddr reg,
++                                 uint32_t val)
++{
++    G5MPICSource *src = &s->source[n];
++
++    if (reg == MPIC_SOURCE_VPR) {
++        src->vpr = val & VPR_SOURCE_BITS;
++        if (src->vpr & VPR_LEVEL) {
++            src->latched = false;
++        }
++    } else if (reg == MPIC_SOURCE_DEST) {
++        src->dest = val & MAKE_64BIT_MASK(0, s->num_cpus);
++        if (src->cpu == NOTHING || !(src->dest & BIT(src->cpu))) {
++            g5_mpic_route(s, src);
++        }
++    }
++    g5_mpic_update(s);
++}
++
++/* The CPU whose registers are at an address in either of the two places */
++static int g5_mpic_cpu_at(G5MPICState *s, hwaddr addr)
++{
++    int cpu;
++
++    if (addr < MPIC_THIS_CPU_END) {
++        cpu = current_cpu ? current_cpu->cpu_index : 0;
++    } else {
++        cpu = (addr - MPIC_CPU_BASE) / MPIC_CPU_STRIDE;
++    }
++    return cpu < s->num_cpus ? cpu : NOTHING;
++}
++
++static uint64_t g5_mpic_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    G5MPICState *s = opaque;
++    int n;
++
++    if (addr >= MPIC_THIS_CPU_END && addr < MPIC_SOURCE_BASE) {
++        return g5_mpic_global_read(s, addr);
++    }
++    if (addr >= MPIC_SOURCE_BASE && addr < MPIC_CPU_BASE) {
++        n = (addr - MPIC_SOURCE_BASE) / MPIC_SOURCE_STRIDE;
++        return n < s->num_sources ?
++               g5_mpic_source_read(s, n, addr % MPIC_SOURCE_STRIDE) : 0;
++    }
++    n = g5_mpic_cpu_at(s, addr);
++    return n != NOTHING ? g5_mpic_cpu_read(s, n, addr % MPIC_CPU_STRIDE) : 0;
++}
++
++static void g5_mpic_write(void *opaque, hwaddr addr, uint64_t val,
++                          unsigned int size)
++{
++    G5MPICState *s = opaque;
++    int n;
++
++    if (addr >= MPIC_THIS_CPU_END && addr < MPIC_SOURCE_BASE) {
++        g5_mpic_global_write(s, addr, val);
++        return;
++    }
++    if (addr >= MPIC_SOURCE_BASE && addr < MPIC_CPU_BASE) {
++        n = (addr - MPIC_SOURCE_BASE) / MPIC_SOURCE_STRIDE;
++        if (n < s->num_sources) {
++            g5_mpic_source_write(s, n, addr % MPIC_SOURCE_STRIDE, val);
++        }
++        return;
++    }
++    n = g5_mpic_cpu_at(s, addr);
++    if (n != NOTHING) {
++        g5_mpic_cpu_write(s, n, addr % MPIC_CPU_STRIDE, val);
++    }
++}
++
++#define G5_MPIC_OPS(order) {            \
++    .read = g5_mpic_read,               \
++    .write = g5_mpic_write,             \
++    .endianness = order,                \
++    .impl.min_access_size = 4,          \
++    .impl.max_access_size = 4,          \
++}
++
++static const MemoryRegionOps g5_mpic_ops_le =
++    G5_MPIC_OPS(DEVICE_LITTLE_ENDIAN);
++static const MemoryRegionOps g5_mpic_ops_be =
++    G5_MPIC_OPS(DEVICE_BIG_ENDIAN);
++
++static void g5_mpic_reset(DeviceState *dev)
++{
++    G5MPICState *s = G5_MPIC(dev);
++
++    g5_mpic_do_reset(s);
++    g5_mpic_update(s);
++}
++
++static void g5_mpic_realize(DeviceState *dev, Error **errp)
++{
++    G5MPICState *s = G5_MPIC(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    int i;
++
++    if (s->num_cpus < 1 || s->num_cpus > G5_MPIC_MAX_CPUS) {
++        error_setg(errp, "num-cpus must be from 1 to %d", G5_MPIC_MAX_CPUS);
++        return;
++    }
++    if (s->num_sources < 1 || s->num_sources > G5_MPIC_MAX_SOURCES) {
++        error_setg(errp, "num-sources must be from 1 to %d",
++                   G5_MPIC_MAX_SOURCES);
++        return;
++    }
++
++    memory_region_init_io(&s->mem, OBJECT(s),
++                          s->big_endian ? &g5_mpic_ops_be : &g5_mpic_ops_le,
++                          s, TYPE_G5_MPIC, MPIC_SIZE);
++    sysbus_init_mmio(sbd, &s->mem);
++    for (i = 0; i < s->num_cpus; i++) {
++        sysbus_init_irq(sbd, &s->cpu[i].irq);
++    }
++    qdev_init_gpio_in(dev, g5_mpic_set_irq, s->num_sources);
++}
++
++static const VMStateDescription vmstate_g5_mpic_source = {
++    .name = "g5-mpic-source",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(vpr, G5MPICSource),
++        VMSTATE_UINT32(dest, G5MPICSource),
++        VMSTATE_INT32(cpu, G5MPICSource),
++        VMSTATE_BOOL(line, G5MPICSource),
++        VMSTATE_BOOL(latched, G5MPICSource),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_g5_mpic_cpu = {
++    .name = "g5-mpic-cpu",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(priority, G5MPICCPU),
++        VMSTATE_UINT32(ipi_pending, G5MPICCPU),
++        VMSTATE_BOOL_ARRAY(in_service, G5MPICCPU, G5_MPIC_MAX_VECTORS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_g5_mpic_timer = {
++    .name = "g5-mpic-timer",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(base_count, G5MPICTimer),
++        VMSTATE_UINT32(vpr, G5MPICTimer),
++        VMSTATE_UINT32(dest, G5MPICTimer),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++/* The number of a CPU is an index */
++static int g5_mpic_post_load(void *opaque, int version_id)
++{
++    G5MPICState *s = opaque;
++    int i;
++
++    for (i = 0; i < G5_MPIC_MAX_SOURCES; i++) {
++        int32_t cpu = s->source[i].cpu;
++
++        if (cpu < NOTHING || cpu >= (int32_t)s->num_cpus) {
++            return -EINVAL;
++        }
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_g5_mpic = {
++    .name = TYPE_G5_MPIC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = g5_mpic_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(config, G5MPICState),
++        VMSTATE_UINT32(proc_init, G5MPICState),
++        VMSTATE_UINT32(spurious, G5MPICState),
++        VMSTATE_UINT32(timer_freq, G5MPICState),
++        VMSTATE_UINT32_ARRAY(ipi_vpr, G5MPICState, G5_MPIC_NUM_IPIS),
++        VMSTATE_STRUCT_ARRAY(timer, G5MPICState, G5_MPIC_NUM_TIMERS, 1,
++                             vmstate_g5_mpic_timer, G5MPICTimer),
++        VMSTATE_STRUCT_ARRAY(source, G5MPICState, G5_MPIC_MAX_SOURCES, 1,
++                             vmstate_g5_mpic_source, G5MPICSource),
++        VMSTATE_STRUCT_ARRAY(cpu, G5MPICState, G5_MPIC_MAX_CPUS, 1,
++                             vmstate_g5_mpic_cpu, G5MPICCPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property g5_mpic_properties[] = {
++    DEFINE_PROP_UINT32("num-cpus", G5MPICState, num_cpus, 1),
++    DEFINE_PROP_UINT32("num-sources", G5MPICState, num_sources,
++                       G5_MPIC_MAX_SOURCES),
++    DEFINE_PROP_BOOL("big-endian", G5MPICState, big_endian, false),
++};
++
++static void g5_mpic_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->desc = "Interrupt controller of a Power Mac G5";
++    dc->realize = g5_mpic_realize;
++    dc->vmsd = &vmstate_g5_mpic;
++    device_class_set_props(dc, g5_mpic_properties);
++    device_class_set_legacy_reset(dc, g5_mpic_reset);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo g5_mpic_types[] = {
++    {
++        .name = TYPE_G5_MPIC,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(G5MPICState),
++        .class_init = g5_mpic_class_init,
++    },
++};
++
++DEFINE_TYPES(g5_mpic_types)
+diff --git a/hw/intc/meson.build b/hw/intc/meson.build
+index 2ac575095..d82bbc7ff 100644
+--- a/hw/intc/meson.build
++++ b/hw/intc/meson.build
+@@ -28,6 +28,7 @@ system_ss.add(when: 'CONFIG_IMX_GPCV2', if_true: files('imx_gpcv2.c'))
+ system_ss.add(when: 'CONFIG_IOAPIC', if_true: files('ioapic_common.c'), if_false: files('ioapic-stub.c'))
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_intc.c'))
+ system_ss.add(when: 'CONFIG_OPENPIC', if_true: files('openpic.c'))
++system_ss.add(when: 'CONFIG_G5_MPIC', if_true: files('g5_mpic.c'))
+ system_ss.add(when: 'CONFIG_PL190', if_true: files('pl190.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_ic.c', 'bcm2836_control.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview_gic.c'))
+diff --git a/include/hw/intc/g5_mpic.h b/include/hw/intc/g5_mpic.h
+new file mode 100644
+index 000000000..3fbe45e45
+--- /dev/null
++++ b/include/hw/intc/g5_mpic.h
+@@ -0,0 +1,65 @@
++/*
++ * The interrupt controllers of a Power Mac G5
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_INTC_G5_MPIC_H
++#define HW_INTC_G5_MPIC_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_G5_MPIC "g5-mpic"
++OBJECT_DECLARE_SIMPLE_TYPE(G5MPICState, G5_MPIC)
++
++#define G5_MPIC_MAX_CPUS        2
++/* As many as Linux finds on the one in K2; U3 has fewer */
++#define G5_MPIC_MAX_SOURCES     120
++#define G5_MPIC_NUM_IPIS        4
++#define G5_MPIC_NUM_TIMERS      4
++#define G5_MPIC_MAX_VECTORS     (G5_MPIC_MAX_SOURCES + G5_MPIC_NUM_IPIS)
++
++typedef struct G5MPICSource {
++    uint32_t vpr;               /* vector and priority; no activity bit */
++    uint32_t dest;              /* a bit for each CPU */
++    int32_t cpu;                /* the one that gets it while pending */
++    bool line;                  /* the input */
++    bool latched;               /* an edge not acknowledged yet */
++} G5MPICSource;
++
++typedef struct G5MPICCPU {
++    uint32_t priority;
++    uint32_t ipi_pending;
++    /* The sources, and after the last possible one the IPIs */
++    bool in_service[G5_MPIC_MAX_VECTORS];
++    qemu_irq irq;
++} G5MPICCPU;
++
++typedef struct G5MPICTimer {
++    uint32_t base_count;
++    uint32_t vpr;
++    uint32_t dest;
++} G5MPICTimer;
++
++struct G5MPICState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem;
++
++    /* Properties */
++    uint32_t num_cpus;
++    uint32_t num_sources;
++    bool big_endian;
++
++    uint32_t config;
++    uint32_t proc_init;
++    uint32_t spurious;
++    uint32_t timer_freq;
++    uint32_t ipi_vpr[G5_MPIC_NUM_IPIS];
++    G5MPICTimer timer[G5_MPIC_NUM_TIMERS];
++    G5MPICSource source[G5_MPIC_MAX_SOURCES];
++    G5MPICCPU cpu[G5_MPIC_MAX_CPUS];
++};
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

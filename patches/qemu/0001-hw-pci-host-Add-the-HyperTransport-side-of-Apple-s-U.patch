@@ -1,7 +1,7 @@
 From dd1c98adae4b16d14f2dc8b857578a45cd3abc4f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 10:55:38 +0000
-Subject: [PATCH 01/11] hw/pci-host: Add the HyperTransport side of Apple's U3
+Subject: [PATCH 1/9] hw/pci-host: Add the HyperTransport side of Apple's U3
 
 A Power Mac G5 has its I/O on a HyperTransport bus behind U3, with the
 PCI buses of K2 and of an AMD-8131 as bridges on it.  The mac99 machine
@@ -23,7 +23,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/pci-host/u3_ht.h
 
 diff --git a/hw/pci-host/Kconfig b/hw/pci-host/Kconfig
-index bda6e16..c07cdd3 100644
+index bda6e161f..c07cdd373 100644
 --- a/hw/pci-host/Kconfig
 +++ b/hw/pci-host/Kconfig
 @@ -29,6 +29,10 @@ config UNIN_PCI
@@ -38,7 +38,7 @@ index bda6e16..c07cdd3 100644
      select PCI
      bool
 diff --git a/hw/pci-host/meson.build b/hw/pci-host/meson.build
-index 3217e7e..2adddf9 100644
+index 3217e7e91..2adddf957 100644
 --- a/hw/pci-host/meson.build
 +++ b/hw/pci-host/meson.build
 @@ -21,6 +21,7 @@ pci_ss.add(when: 'CONFIG_RAVEN_PCI', if_true: files('raven.c'))
@@ -51,7 +51,7 @@ index 3217e7e..2adddf9 100644
  # AmigaOne
 diff --git a/hw/pci-host/u3_ht.c b/hw/pci-host/u3_ht.c
 new file mode 100644
-index 0000000..c1f5a38
+index 000000000..c1f5a389e
 --- /dev/null
 +++ b/hw/pci-host/u3_ht.c
 @@ -0,0 +1,303 @@
@@ -360,7 +360,7 @@ index 0000000..c1f5a38
 +DEFINE_TYPES(u3_ht_types)
 diff --git a/include/hw/pci-host/u3_ht.h b/include/hw/pci-host/u3_ht.h
 new file mode 100644
-index 0000000..4b753ad
+index 000000000..4b753ad96
 --- /dev/null
 +++ b/include/hw/pci-host/u3_ht.h
 @@ -0,0 +1,61 @@
@@ -426,7 +426,7 @@ index 0000000..4b753ad
 +
 +#endif
 diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
-index 477609e..3e212b9 100644
+index 477609ed6..3e212b9de 100644
 --- a/include/hw/pci/pci_ids.h
 +++ b/include/hw/pci/pci_ids.h
 @@ -183,6 +183,7 @@

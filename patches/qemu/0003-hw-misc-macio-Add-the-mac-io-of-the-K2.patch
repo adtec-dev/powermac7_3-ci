@@ -1,0 +1,343 @@
+From dee8025ffc2b22d8dfb4584ab9ca21e57f9bfa13 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:36:46 +0900
+Subject: [PATCH 3/9] hw/misc/macio: Add the mac-io of the K2
+
+It has no ATA cells, its serial ports use interrupts 0x16 and 0x17, and
+the registers of their legacy interface are in another order than those
+of the KeyLargo.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/Kconfig            |   9 ++
+ hw/misc/macio/k2_macio.c         | 243 +++++++++++++++++++++++++++++++
+ hw/misc/macio/meson.build        |   1 +
+ include/hw/misc/macio/k2_macio.h |  37 +++++
+ 4 files changed, 290 insertions(+)
+ create mode 100644 hw/misc/macio/k2_macio.c
+ create mode 100644 include/hw/misc/macio/k2_macio.h
+
+diff --git a/hw/misc/macio/Kconfig b/hw/misc/macio/Kconfig
+index c6caeb672..002632a7f 100644
+--- a/hw/misc/macio/Kconfig
++++ b/hw/misc/macio/Kconfig
+@@ -9,3 +9,12 @@ config MAC_DBDMA
+ 
+ config MACIO_GPIO
+     bool
++
++config K2_MACIO
++    bool
++    select ESCC
++    select G5_MPIC
++    select MAC_DBDMA
++    select MACIO
++    select MACIO_GPIO
++    select MAC_PMU
+diff --git a/hw/misc/macio/k2_macio.c b/hw/misc/macio/k2_macio.c
+new file mode 100644
+index 000000000..b394ed931
+--- /dev/null
++++ b/hw/misc/macio/k2_macio.c
+@@ -0,0 +1,243 @@
++/*
++ * The mac-io of Apple's K2, in the Power Mac G5
++ *
++ * The addresses and interrupt sources are the ones in the device tree of a
++ * PowerMac7,3. The disks are PCI devices next to this one, see hw/ide/k2_*.c.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/host-utils.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/macio/k2_macio.h"
++#include "hw/pci/pci.h"
++#include "migration/vmstate.h"
++
++#define K2_MACIO_DEVICE_ID      0x0041
++#define K2_MACIO_REVISION       0x60
++
++#define K2_MACIO_SIZE           0x80000
++#define K2_GPIO_BASE            0x00050
++#define K2_DBDMA_BASE           0x08000
++#define K2_ESCC_LEGACY_BASE     0x12000
++#define K2_ESCC_BASE            0x13000
++#define K2_TIMER_BASE           0x15000
++#define K2_PMU_BASE             0x16000
++#define K2_MPIC_BASE            0x40000
++
++#define K2_ESCCA_IRQ            0x16
++#define K2_ESCCB_IRQ            0x17
++#define K2_PMU_IRQ              0x19
++#define K2_GPIO1_IRQ            0x2f    /* "extint-gpio1", of the PMU */
++#define K2_GPIO9_IRQ            0x37    /* the programmer switch */
++
++#define K2_ESCC_CLOCK           3686400
++
++#define K2_TIMER_SIZE           0x1000
++#define K2_TIMER_COUNT_LOW      0x38
++#define K2_TIMER_COUNT_HIGH     0x3c
++#define K2_TIMER_FREQ           18432000
++
++/*
++ * "escc-legacy" is the same device with its registers closer together. The
++ * device tree has the command, data and enhancement registers of port A at 4,
++ * 6 and 0xa, and those of B at 0, 2 and 8.
++ */
++static const struct {
++    uint8_t legacy;
++    uint8_t reg;
++} k2_escc_legacy_map[] = {
++    { 0x00, 0x00 },     /* Command B */
++    { 0x02, 0x10 },     /* Data B */
++    { 0x04, 0x20 },     /* Command A */
++    { 0x06, 0x30 },     /* Data A */
++    { 0x08, 0x40 },     /* Enhancement B */
++    { 0x0a, 0x50 },     /* Enhancement A */
++    { 0x80, 0x80 },     /* Recovery count */
++    { 0x90, 0x90 },     /* Start A */
++    { 0xa0, 0xa0 },     /* Start B */
++    { 0xb0, 0xb0 },     /* Detect AB */
++};
++
++static uint64_t k2_timer_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    uint64_t count = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++                              K2_TIMER_FREQ, NANOSECONDS_PER_SECOND);
++
++    switch (addr) {
++    case K2_TIMER_COUNT_LOW:
++        return (uint32_t)count;
++    case K2_TIMER_COUNT_HIGH:
++        return count >> 32;
++    default:
++        return 0;
++    }
++}
++
++static void k2_timer_write(void *opaque, hwaddr addr, uint64_t val,
++                           unsigned int size)
++{
++}
++
++static const MemoryRegionOps k2_timer_ops = {
++    .read = k2_timer_read,
++    .write = k2_timer_write,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* Realize a part of the mac-io and put its registers where they belong */
++static bool k2_macio_add(K2MacIOState *s, void *part, hwaddr addr,
++                         Error **errp)
++{
++    SysBusDevice *sbd = SYS_BUS_DEVICE(part);
++
++    if (!sysbus_realize(sbd, errp)) {
++        return false;
++    }
++    memory_region_add_subregion(&s->bar, addr, sysbus_mmio_get_region(sbd, 0));
++    return true;
++}
++
++static void k2_macio_connect(K2MacIOState *s, void *part, int n, int source)
++{
++    sysbus_connect_irq(SYS_BUS_DEVICE(part), n,
++                       qdev_get_gpio_in(DEVICE(&s->pic), source));
++}
++
++static void k2_macio_init_escc_legacy(K2MacIOState *s)
++{
++    MemoryRegion *escc = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->escc), 0);
++    int i;
++
++    QEMU_BUILD_BUG_ON(ARRAY_SIZE(k2_escc_legacy_map) !=
++                      ARRAY_SIZE(s->escc_legacy_port));
++
++    memory_region_init(&s->escc_legacy, OBJECT(s), "k2-escc-legacy", 0x100);
++    for (i = 0; i < ARRAY_SIZE(k2_escc_legacy_map); i++) {
++        memory_region_init_alias(&s->escc_legacy_port[i], OBJECT(s),
++                                 "k2-escc-legacy-port", escc,
++                                 k2_escc_legacy_map[i].reg, 2);
++        memory_region_add_subregion(&s->escc_legacy,
++                                    k2_escc_legacy_map[i].legacy,
++                                    &s->escc_legacy_port[i]);
++    }
++    memory_region_add_subregion(&s->bar, K2_ESCC_LEGACY_BASE, &s->escc_legacy);
++}
++
++static bool k2_macio_add_escc(K2MacIOState *s, Error **errp)
++{
++    DeviceState *dev = DEVICE(&s->escc);
++
++    qdev_prop_set_uint32(dev, "disabled", 0);
++    qdev_prop_set_uint32(dev, "frequency", K2_ESCC_CLOCK);
++    qdev_prop_set_uint32(dev, "it_shift", 4);
++    qdev_prop_set_uint32(dev, "chnBtype", escc_serial);
++    qdev_prop_set_uint32(dev, "chnAtype", escc_serial);
++    if (!k2_macio_add(s, dev, K2_ESCC_BASE, errp)) {
++        return false;
++    }
++    k2_macio_connect(s, dev, 0, K2_ESCCB_IRQ);
++    k2_macio_connect(s, dev, 1, K2_ESCCA_IRQ);
++    k2_macio_init_escc_legacy(s);
++    return true;
++}
++
++static bool k2_macio_add_pmu(K2MacIOState *s, Error **errp)
++{
++    if (!k2_macio_add(s, &s->gpio, K2_GPIO_BASE, errp)) {
++        return false;
++    }
++    k2_macio_connect(s, &s->gpio, 1, K2_GPIO1_IRQ);
++    k2_macio_connect(s, &s->gpio, 9, K2_GPIO9_IRQ);
++
++    object_property_set_link(OBJECT(&s->pmu), "gpio", OBJECT(&s->gpio),
++                             &error_abort);
++    /* The keyboard and the mouse of a G5 are on the USB */
++    qdev_prop_set_bit(DEVICE(&s->pmu), "has-adb", false);
++    if (!k2_macio_add(s, &s->pmu, K2_PMU_BASE, errp)) {
++        return false;
++    }
++    k2_macio_connect(s, &s->pmu, 0, K2_PMU_IRQ);
++    return true;
++}
++
++static void k2_macio_realize(PCIDevice *pci, Error **errp)
++{
++    K2MacIOState *s = K2_MACIO(pci);
++
++    if (!k2_macio_add(s, &s->pic, K2_MPIC_BASE, errp) ||
++        !k2_macio_add(s, &s->dbdma, K2_DBDMA_BASE, errp) ||
++        !k2_macio_add_escc(s, errp) ||
++        !k2_macio_add_pmu(s, errp)) {
++        return;
++    }
++
++    memory_region_init_io(&s->timer, OBJECT(s), &k2_timer_ops, s, "k2-timer",
++                          K2_TIMER_SIZE);
++    memory_region_add_subregion(&s->bar, K2_TIMER_BASE, &s->timer);
++
++    pci_register_bar(pci, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
++}
++
++static void k2_macio_init(Object *obj)
++{
++    K2MacIOState *s = K2_MACIO(obj);
++
++    memory_region_init(&s->bar, obj, TYPE_K2_MACIO, K2_MACIO_SIZE);
++
++    object_initialize_child(obj, "pic", &s->pic, TYPE_G5_MPIC);
++    object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
++    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
++    object_initialize_child(obj, "gpio", &s->gpio, TYPE_MACIO_GPIO);
++    object_initialize_child(obj, "pmu", &s->pmu, TYPE_VIA_PMU);
++}
++
++static const VMStateDescription vmstate_k2_macio = {
++    .name = TYPE_K2_MACIO,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, K2MacIOState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void k2_macio_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
++
++    pc->vendor_id = PCI_VENDOR_ID_APPLE;
++    pc->device_id = K2_MACIO_DEVICE_ID;
++    pc->revision = K2_MACIO_REVISION;
++    pc->class_id = PCI_CLASS_OTHERS << 8;
++    pc->realize = k2_macio_realize;
++    dc->desc = "mac-io of Apple's K2";
++    dc->vmsd = &vmstate_k2_macio;
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++    /* Reason: the CPUs and the serial ports are wired up by the machine */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo k2_macio_types[] = {
++    {
++        .name = TYPE_K2_MACIO,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(K2MacIOState),
++        .instance_init = k2_macio_init,
++        .class_init = k2_macio_class_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    },
++};
++
++DEFINE_TYPES(k2_macio_types)
+diff --git a/hw/misc/macio/meson.build b/hw/misc/macio/meson.build
+index 8984b818b..378d43ea1 100644
+--- a/hw/misc/macio/meson.build
++++ b/hw/misc/macio/meson.build
+@@ -1,6 +1,7 @@
+ macio_ss = ss.source_set()
+ macio_ss.add(files('macio.c'))
+ macio_ss.add(when: 'CONFIG_CUDA', if_true: files('cuda.c'))
++macio_ss.add(when: 'CONFIG_K2_MACIO', if_true: files('k2_macio.c'))
+ macio_ss.add(when: 'CONFIG_MACIO_GPIO', if_true: files('gpio.c'))
+ macio_ss.add(when: 'CONFIG_MAC_DBDMA', if_true: files('mac_dbdma.c'))
+ macio_ss.add(when: 'CONFIG_MAC_PMU', if_true: files('pmu.c'))
+diff --git a/include/hw/misc/macio/k2_macio.h b/include/hw/misc/macio/k2_macio.h
+new file mode 100644
+index 000000000..d42a4dcac
+--- /dev/null
++++ b/include/hw/misc/macio/k2_macio.h
+@@ -0,0 +1,37 @@
++/*
++ * The mac-io of Apple's K2, in the Power Mac G5
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_MACIO_K2_MACIO_H
++#define HW_MISC_MACIO_K2_MACIO_H
++
++#include "hw/char/escc.h"
++#include "hw/intc/g5_mpic.h"
++#include "hw/misc/macio/gpio.h"
++#include "hw/misc/macio/pmu.h"
++#include "hw/pci/pci_device.h"
++#include "hw/ppc/mac_dbdma.h"
++#include "qom/object.h"
++
++#define TYPE_K2_MACIO "k2-macio"
++OBJECT_DECLARE_SIMPLE_TYPE(K2MacIOState, K2_MACIO)
++
++struct K2MacIOState {
++    PCIDevice parent_obj;
++
++    MemoryRegion bar;
++    MemoryRegion escc_legacy;
++    MemoryRegion escc_legacy_port[10];
++    MemoryRegion timer;
++
++    /* The children "pic" and "escc" are for the machine to connect */
++    G5MPICState pic;
++    ESCCState escc;
++    DBDMAState dbdma;
++    MacIOGPIOState gpio;
++    PMUState pmu;
++};
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

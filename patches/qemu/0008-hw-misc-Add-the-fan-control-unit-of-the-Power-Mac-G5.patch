@@ -1,7 +1,7 @@
-From fb96aa91f18b550da1384d6c046736c1a47302c2 Mon Sep 17 00:00:00 2001
+From 0c58483905fc6b7d87353207988944342a8ce0df Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
-Subject: [PATCH 09/11] hw/misc: Add the fan control unit of the Power Mac G5
+Subject: [PATCH 8/9] hw/misc: Add the fan control unit of the Power Mac G5
 
 It has no public documentation. What is here is what the Linux and NetBSD
 drivers use.
@@ -16,7 +16,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 hw/misc/mac_fcu.c
 
 diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
-index 685b7ff..1dcb162 100644
+index 685b7ff1e..1dcb162d9 100644
 --- a/hw/misc/Kconfig
 +++ b/hw/misc/Kconfig
 @@ -64,6 +64,10 @@ config MAX78000_ICC
@@ -32,7 +32,7 @@ index 685b7ff..1dcb162 100644
  
 diff --git a/hw/misc/mac_fcu.c b/hw/misc/mac_fcu.c
 new file mode 100644
-index 0000000..f07f60f
+index 000000000..f07f60fdf
 --- /dev/null
 +++ b/hw/misc/mac_fcu.c
 @@ -0,0 +1,238 @@
@@ -275,7 +275,7 @@ index 0000000..f07f60f
 +
 +DEFINE_TYPES(mac_fcu_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 7a071af..f156943 100644
+index 7a071af82..f15694364 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -20,6 +20,7 @@ system_ss.add(when: 'CONFIG_ARM11SCU', if_true: files('arm11scu.c'))
@@ -287,7 +287,7 @@ index 7a071af..f156943 100644
  stub_ss.add(files('mos6522-stub.c'))
  system_ss.add(when: 'CONFIG_DJMEMC', if_true: files('djmemc.c'))
 diff --git a/hw/misc/trace-events b/hw/misc/trace-events
-index 6c425ce..924b375 100644
+index 6c425ce8d..924b375fc 100644
 --- a/hw/misc/trace-events
 +++ b/hw/misc/trace-events
 @@ -474,3 +474,7 @@ restore_host_x86_igvm(void) ""

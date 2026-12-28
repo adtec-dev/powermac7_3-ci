@@ -1,23 +1,23 @@
-From e5f83f640b0472975f6ce147f76d8865f6fc7edd Mon Sep 17 00:00:00 2001
+From 9ca04ea79f662881c2ec67dd62c260cce4023b9a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
-Subject: [PATCH 11/11] hw/ppc/powermac7_3: Add the interrupt controller and
- the I2C bus of U3
+Subject: [PATCH 9/9] hw/ppc/powermac7_3: Add the interrupt controller and the
+ I2C bus of U3
 
 With the temperature sensors, the calibration data of the processor and the
 fan control unit that are on the bus.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- hw/ppc/Kconfig       |   8 +++
- hw/ppc/powermac7_3.c | 131 +++++++++++++++++++++++++++++++++++++++++--
- 2 files changed, 134 insertions(+), 5 deletions(-)
+ hw/ppc/Kconfig       |   7 +++
+ hw/ppc/powermac7_3.c | 134 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 136 insertions(+), 5 deletions(-)
 
 diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
-index cc76c94..b744b68 100644
+index 98f002cfe..445b1fcca 100644
 --- a/hw/ppc/Kconfig
 +++ b/hw/ppc/Kconfig
-@@ -156,11 +156,19 @@ config POWERMAC7_3
+@@ -156,8 +156,15 @@ config POWERMAC7_3
      imply SUNGEM
      imply TEST_DEVICES
      imply USB_OHCI_PCI
@@ -25,56 +25,54 @@ index cc76c94..b744b68 100644
 +    select AT24C
 +    select DS1631
      select IDE_K2
+     select K2_MACIO
 +    select KEYWEST_I2C
 +    select MAC_FCU
-     select MACIO
-     select MACIO_GPIO
-     select MAC_PMU
-     select UNIN_PCI
 +    select MAX6690
-+    select OPENPIC
 +    select TMP105
+     select UNIN_PCI
      select U3_HT
      select FW_CFG_PPC
- 
 diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
-index d79c111..953e0ab 100644
+index ff3160518..3970527b5 100644
 --- a/hw/ppc/powermac7_3.c
 +++ b/hw/ppc/powermac7_3.c
-@@ -19,8 +19,11 @@
+@@ -19,8 +19,12 @@
  #include "hw/core/loader.h"
  #include "hw/core/qdev-properties.h"
  #include "hw/core/sysbus.h"
 +#include "hw/i2c/i2c.h"
 +#include "hw/i2c/keywest_i2c.h"
  #include "hw/ide/k2.h"
- #include "hw/misc/macio/macio.h"
++#include "hw/intc/g5_mpic.h"
+ #include "hw/misc/macio/k2_macio.h"
 +#include "hw/nvram/eeprom_at24c.h"
  #include "hw/nvram/fw_cfg.h"
  #include "hw/nvram/mac_nvram.h"
  #include "hw/pci-host/u3_ht.h"
-@@ -30,6 +33,7 @@
+@@ -29,6 +33,7 @@
+ #include "hw/pci/pci_bus.h"
  #include "hw/pci/pci_ids.h"
- #include "hw/ppc/openpic.h"
  #include "hw/ppc/ppc.h"
 +#include "hw/sensor/tmp105.h"
  #include "hw/usb/usb.h"
  #include "net/net.h"
  #include "system/reset.h"
-@@ -60,6 +64,12 @@
+@@ -59,6 +64,13 @@
  #define G5_HT_SELF_BASE     0xf8070000
  
  #define G5_U3_BASE          0xf8000000
 +#define G5_U3_I2C_BASE      0xf8001000
 +#define G5_U3_MPIC_BASE     0xf8040000
-+/* Of the interrupt controller in U3 */
++/* The interrupt controller in U3; how many sources it has is not known */
++#define G5_U3_MPIC_NUM_SOURCES 64
 +#define G5_U3_I2C_IRQ       0
 +/* And its output, to the one in K2 */
 +#define G5_U3_MPIC_IRQ      0x38
  #define G5_NVRAM_BASE       0xfff04000
  #define G5_PROM_BASE        0xfff00000
  #define G5_PROM_SIZE        (1 * MiB)
-@@ -481,12 +491,114 @@ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
+@@ -463,12 +475,115 @@ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
      qemu_register_boot_set(g5_boot_set, fw_cfg);
  }
  
@@ -155,7 +153,7 @@ index d79c111..953e0ab 100644
 +
 +static void g5_init_u3(DeviceState *k2_pic)
 +{
-+    DeviceState *mpic = qdev_new(TYPE_OPENPIC);
++    DeviceState *mpic = qdev_new(TYPE_G5_MPIC);
 +    SysBusDevice *sbd;
 +    KeywestI2CState *i2c;
 +
@@ -163,11 +161,12 @@ index d79c111..953e0ab 100644
 +    sysbus_realize_and_unref(sbd, &error_fatal);
 +    sysbus_mmio_map(sbd, 0, G5_U3_BASE);
 +
-+    qdev_prop_set_uint32(mpic, "model", OPENPIC_MODEL_U3);
++    qdev_prop_set_uint32(mpic, "num-sources", G5_U3_MPIC_NUM_SOURCES);
++    qdev_prop_set_bit(mpic, "big-endian", true);
 +    sbd = SYS_BUS_DEVICE(mpic);
 +    sysbus_realize_and_unref(sbd, &error_fatal);
 +    sysbus_mmio_map(sbd, 0, G5_U3_MPIC_BASE);
-+    sysbus_connect_irq(sbd, OPENPIC_OUTPUT_INT,
++    sysbus_connect_irq(sbd, 0,
 +                       qdev_get_gpio_in(k2_pic, G5_U3_MPIC_IRQ));
 +
 +    i2c = KEYWEST_I2C(qdev_new(TYPE_KEYWEST_I2C));
@@ -190,7 +189,7 @@ index d79c111..953e0ab 100644
      PCIBus *agp_bus;
      PowerPCCPU *cpu;
  
-@@ -503,13 +615,10 @@ static void powermac7_3_init(MachineState *machine)
+@@ -485,13 +600,10 @@ static void powermac7_3_init(MachineState *machine)
          g5_find_boot_device(machine, &info);
      }
  
@@ -205,7 +204,7 @@ index d79c111..953e0ab 100644
      g5_connect_irqs(agp, ht, pic);
      g5_init_disks(buses, pic);
      g5_init_pci_devices(machine, agp_bus, buses);
-@@ -518,12 +627,24 @@ static void powermac7_3_init(MachineState *machine)
+@@ -500,12 +612,24 @@ static void powermac7_3_init(MachineState *machine)
      g5_init_fw_cfg(machine, &info);
  }
  

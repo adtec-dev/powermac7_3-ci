@@ -1,7 +1,7 @@
-From 4d8d8c4ba95a61d0de2cd1827297a2bfc29c158a Mon Sep 17 00:00:00 2001
+From 371abd64ea029bd7947ba00accf4259c0e4db056 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
-Subject: [PATCH 08/11] hw/sensor: Add AD7417, MAX6690 and DS1631
+Subject: [PATCH 7/9] hw/sensor: Add AD7417, MAX6690 and DS1631
 
 These watch the temperatures, and the supply of the processors, of a Power
 Mac G5. The registers are from the data sheets. The alarm outputs of the
@@ -20,7 +20,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 hw/sensor/max6690.c
 
 diff --git a/hw/sensor/Kconfig b/hw/sensor/Kconfig
-index b459ac2..ec2549a 100644
+index b459ac224..ec2549a03 100644
 --- a/hw/sensor/Kconfig
 +++ b/hw/sensor/Kconfig
 @@ -47,3 +47,18 @@ config ISL_PMBUS_VR
@@ -44,7 +44,7 @@ index b459ac2..ec2549a 100644
 +    default y if I2C_DEVICES
 diff --git a/hw/sensor/ad7417.c b/hw/sensor/ad7417.c
 new file mode 100644
-index 0000000..2869e38
+index 000000000..2869e385e
 --- /dev/null
 +++ b/hw/sensor/ad7417.c
 @@ -0,0 +1,284 @@
@@ -334,7 +334,7 @@ index 0000000..2869e38
 +DEFINE_TYPES(ad7417_types)
 diff --git a/hw/sensor/ds1631.c b/hw/sensor/ds1631.c
 new file mode 100644
-index 0000000..6e1372f
+index 000000000..6e1372fab
 --- /dev/null
 +++ b/hw/sensor/ds1631.c
 @@ -0,0 +1,281 @@
@@ -621,7 +621,7 @@ index 0000000..6e1372f
 +DEFINE_TYPES(ds1631_types)
 diff --git a/hw/sensor/max6690.c b/hw/sensor/max6690.c
 new file mode 100644
-index 0000000..ea3a86f
+index 000000000..ea3a86fcf
 --- /dev/null
 +++ b/hw/sensor/max6690.c
 @@ -0,0 +1,296 @@
@@ -922,7 +922,7 @@ index 0000000..ea3a86f
 +
 +DEFINE_TYPES(max6690_types)
 diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
-index fe36c9e..99d7684 100644
+index fe36c9ef9..99d7684c0 100644
 --- a/hw/sensor/meson.build
 +++ b/hw/sensor/meson.build
 @@ -9,3 +9,6 @@ system_ss.add(when: 'CONFIG_MAX34451', if_true: files('max34451.c'))
