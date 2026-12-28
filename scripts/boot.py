@@ -19,7 +19,9 @@ STEPS = [
     (r'file system[^\n]*: $', '\r'),
     (r'init path[^\n]*: $', '\r'),
 ]
-END = r'login: |panic: |Enter pathname of shell'
+# rc prints "ddb.onpanic: 1 -> 0"
+PANIC = r'(?<!on)panic: |\ndb(\{\d+\})?> '
+END = r'login: |Enter pathname of shell|' + PANIC
 
 
 def boot(args, limit):
@@ -75,7 +77,7 @@ def main():
     env = env.group(1) if env else ''
     checks = [
         ('reached the login prompt', 'login: ' in buf),
-        ('no panic', 'panic: ' not in buf),
+        ('no panic', not re.search(PANIC, buf)),
         ('a temperature', re.search(r'\d+\.\d+.*degC', env)),
         ('a fan', re.search(r'\d+.*RPM', env)),
     ]
