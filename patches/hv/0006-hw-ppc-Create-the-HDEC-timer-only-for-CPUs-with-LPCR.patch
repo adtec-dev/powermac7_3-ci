@@ -1,0 +1,54 @@
+From 96c7846ba04160c54e49de91ae1d07bf5b01e4a8 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 11 Dec 2026 23:24:53 +0900
+Subject: [PATCH 06/10] hw/ppc: Create the HDEC timer only for CPUs with
+ LPCR[HDICE]
+
+cpu_ppc_tb_init() creates an HDEC timer for every CPU with hypervisor
+state outside a virtual hypervisor.  So far that has meant POWER8 and
+later, which have LPCR[HDICE].  The 970 is about to get MSR[HV], and
+it enables the HDEC interrupt with HID0[23] (970FX User's Manual
+Table 2-7, hdice_en) and reads it as SPR 310, neither of which QEMU
+models.  On mac99, the one machine that would give it the timer,
+nothing arms it: the 970 has no HDEC SPR to write, and mac99 does not
+call cpu_ppc_tb_reset().  Were it armed, the interrupt could not be
+delivered, as LPCR[HDICE] cannot be set on the 970.
+
+Create the timer only when LPCR[HDICE] is in the CPU's lpcr_mask, so
+that a CPU gets one only if it can take the interrupt.  The POWER5+
+and every later server CPU have it.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/ppc.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/hw/ppc/ppc.c b/hw/ppc/ppc.c
+index 6f99b61a28..fd8c371613 100644
+--- a/hw/ppc/ppc.c
++++ b/hw/ppc/ppc.c
+@@ -1097,6 +1097,7 @@ const VMStateDescription vmstate_ppc_timebase = {
+ void cpu_ppc_tb_init(CPUPPCState *env, uint32_t freq)
+ {
+     PowerPCCPU *cpu = env_archcpu(env);
++    PowerPCCPUClass *pcc = POWERPC_CPU_GET_CLASS(cpu);
+     ppc_tb_t *tb_env;
+ 
+     tb_env = g_new0(ppc_tb_t, 1);
+@@ -1115,7 +1116,12 @@ void cpu_ppc_tb_init(CPUPPCState *env, uint32_t freq)
+     /* Create new timer */
+     tb_env->decr_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                       &cpu_ppc_decr_cb, cpu);
+-    if (env->has_hv_mode && !cpu->vhyp) {
++    /*
++     * Only a CPU with LPCR[HDICE] can take an HDEC interrupt.  The 970
++     * has its enable in HID0 and its HDEC as SPR 310, and QEMU models
++     * neither, so it gets no timer.
++     */
++    if (env->has_hv_mode && !cpu->vhyp && (pcc->lpcr_mask & LPCR_HDICE)) {
+         tb_env->hdecr_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            &cpu_ppc_hdecr_cb, cpu);
+     } else {
+-- 
+2.56.1
+

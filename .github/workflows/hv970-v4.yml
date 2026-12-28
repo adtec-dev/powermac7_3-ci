@@ -1,0 +1,161 @@
+name: hv970-v4
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [hv970-v4]
+    paths:
+      - patches/**
+      - .github/workflows/hv970-v4.yml
+
+concurrency:
+  group: hv970-v4-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BASE: 90f510207ed9b3dbef2ac81bd89fcbe0e8b07093
+
+jobs:
+  checkpatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch qemu
+        run: |
+          git init -q qemu && cd qemu
+          git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
+          git checkout -q FETCH_HEAD
+      - name: checkpatch
+        run: |
+          git -C qemu config user.name ci
+          git -C qemu config user.email ci@example.invalid
+          cd qemu
+          for p in ../patches/hv/*.patch ../patches/sr/*.patch; do
+            echo "=== $(basename $p) ==="
+            git am -q "$p"
+            ./scripts/checkpatch.pl HEAD~1..HEAD --strict
+          done
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build meson pkg-config libglib2.0-dev \
+              libpixman-1-dev libfdt-dev libslirp-dev flex bison ccache python3-venv
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hv970v4-${{ github.run_id }}
+          restore-keys: ccache-hv970v4-
+      - name: patch and build each commit
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git init -q qemu && cd qemu
+          git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
+          git checkout -q FETCH_HEAD
+          mkdir build && cd build
+          ../configure --target-list=ppc64-softmmu,ppc-softmmu --cc='ccache gcc' \
+              --enable-werror --disable-docs --disable-tools --disable-user
+          ninja -j$(nproc) qemu-system-ppc64 qemu-system-ppc
+          echo "=== base built ==="
+          cd ..
+          i=0
+          for p in ../patches/hv/*.patch ../patches/sr/*.patch; do
+            i=$((i+1))
+            echo "=== [$i] $(basename $p) ==="
+            git am -q "$p"
+            cd build
+            ninja -j$(nproc) qemu-system-ppc64 qemu-system-ppc
+            echo "=== [$i] build OK ==="
+            cd ..
+          done
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hv970v4-${{ github.run_id }}
+
+  qtest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build meson pkg-config libglib2.0-dev \
+              libpixman-1-dev libfdt-dev libslirp-dev flex bison ccache python3-venv
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hv970v4-
+      - name: base qtests
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git init -q qemu && cd qemu
+          git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
+          git checkout -q FETCH_HEAD
+          mkdir build && cd build
+          ../configure --target-list=ppc64-softmmu,ppc-softmmu --cc='ccache gcc' \
+              --enable-werror --disable-docs --disable-tools --disable-user
+          ninja -j$(nproc) qemu-system-ppc64 qemu-system-ppc
+          echo "=== base qtest-ppc64 ==="
+          meson test -C . --suite qtest-ppc64 --print-errorlogs -t 3 2>&1 | tail -40 || true
+          echo "=== base qtest-ppc ==="
+          meson test -C . --suite qtest-ppc --print-errorlogs -t 3 2>&1 | tail -40 || true
+      - name: patched qtests
+        run: |
+          cd qemu
+          git am -q ../patches/hv/*.patch ../patches/sr/*.patch
+          cd build
+          ninja -j$(nproc) qemu-system-ppc64 qemu-system-ppc
+          echo "=== patched qtest-ppc64 ==="
+          meson test -C . --suite qtest-ppc64 --print-errorlogs -t 3 2>&1 | tail -60
+          echo "=== patched qtest-ppc ==="
+          meson test -C . --suite qtest-ppc --print-errorlogs -t 3 2>&1 | tail -60
+
+  san:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build meson pkg-config libglib2.0-dev \
+              libpixman-1-dev libfdt-dev libslirp-dev flex bison ccache python3-venv
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hv970v4-
+      - name: build with sanitizers and run qtests
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git init -q qemu && cd qemu
+          git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
+          git checkout -q FETCH_HEAD
+          git am -q ../patches/hv/*.patch ../patches/sr/*.patch
+          mkdir build && cd build
+          ../configure --target-list=ppc64-softmmu,ppc-softmmu --cc='ccache gcc' \
+              --enable-werror --enable-asan --enable-ubsan \
+              --disable-docs --disable-tools --disable-user
+          ninja -j$(nproc) qemu-system-ppc64 qemu-system-ppc
+          echo "=== san qtest-ppc64 ==="
+          meson test -C . --suite qtest-ppc64 --print-errorlogs -t 5 2>&1 | tail -60
+          echo "=== san qtest-ppc ==="
+          meson test -C . --suite qtest-ppc --print-errorlogs -t 5 2>&1 | tail -60
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.cache/ccache
+          key: ccache-hv970v4-san-${{ github.run_id }}

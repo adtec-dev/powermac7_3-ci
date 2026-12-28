@@ -1,0 +1,101 @@
+From c8ed9fb8b0c04888c8ab4769dc07856891b417be Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 11 Dec 2026 23:29:17 +0900
+Subject: [PATCH 2/3] target/ppc: Read the 64-bit bridge's segment registers
+ with mfsr
+
+On a CPU with an SLB, helper_load_sr() returns 0 under an "XXX"
+comment, so mfsr and mfsrin always read 0.  Power ISA 2.02 Book III 9.1
+has them return the low 27 bits of the VSID in RT37:63 and Ks, Kp, N
+and L of the SLB entry in RT33:36, with RT32 set to 0: the inverse of
+what mtsr and mtsrin store.
+
+NetBSD and OpenBSD/macppc on a 970 save Open Firmware's segment
+registers with mfsrin and load them back with mtsrin around every
+firmware call, so they loaded VSID 0 into all sixteen segments and the
+first fetch after turning translation back on took an ISI that nothing
+could satisfy; the kernels hang right after the boot loader hands over.
+
+Return what mtsr stored.  The test sets segment 3 with Ks, Kp and N
+and a VSID with mtsr in 32-bit mode on a 970 and reads it back with
+mfsr.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ target/ppc/mmu_helper.c          | 11 +++++++++--
+ tests/qtest/ppc-bridge-sr-test.c | 24 ++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index b7f7a4ed02..54e815740b 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -332,8 +332,15 @@ target_ulong HELPER(load_sr)(CPUPPCState *env, target_ulong sr_num)
+ {
+ #if defined(TARGET_PPC64)
+     if (mmu_is_64bit(env->mmu_model)) {
+-        /* XXX */
+-        return 0;
++        /*
++         * Power ISA 2.02 Book III 9.1: RT37:63 gets the low 27 bits of
++         * the VSID and RT33:36 Ks, Kp, N and L of SLB entry sr_num, the
++         * inverse of what mtsr stores; RT32 is 0.
++         */
++        ppc_slb_t *slb = &env->slb[sr_num & 0xf];
++
++        return ((slb->vsid >> SLB_VSID_SHIFT) & 0x7ffffff) |
++               (((slb->vsid >> 8) & 0xf) << 27);
+     }
+ #endif
+     return env->sr[sr_num];
+diff --git a/tests/qtest/ppc-bridge-sr-test.c b/tests/qtest/ppc-bridge-sr-test.c
+index 7e84a27d98..e4aae4fbd8 100644
+--- a/tests/qtest/ppc-bridge-sr-test.c
++++ b/tests/qtest/ppc-bridge-sr-test.c
+@@ -59,6 +59,20 @@ static const uint32_t prog_mtsr[] = {
+     0xf9801000,     /* std r12,0x1000(0) */
+ };
+ 
++/* Segment 3 gets Ks, Kp, N and VSID 0xabcdef; mfsr reads it back */
++#define MFSR_VALUE  (SR_KS | SR_KP | SR_N | 0xabcdef)
++
++static const uint32_t prog_mfsr[] = {
++    0x3dc070ab,     /* lis r14,0x70ab */
++    0x61cecdef,     /* ori r14,r14,0xcdef */
++    0x38000000,     /* li r0,0 */
++    0x7c000164,     /* mtmsrd r0 */
++    0x4c00012c,     /* isync */
++    0x7dc301a4,     /* mtsr 3,r14 */
++    0x7de304a6,     /* mfsr r15,3 */
++    0x91e01000,     /* stw r15,0x1000(0) */
++};
++
+ static void put_insns(uint8_t *mem, uint32_t addr, const uint32_t *insns,
+                       size_t n)
+ {
+@@ -107,12 +121,22 @@ static void test_mtsr(void)
+     qtest_quit(qts);
+ }
+ 
++static void test_mfsr(void)
++{
++    g_autofree uint8_t *mem = g_malloc0(PROG_SIZE);
++    QTestState *qts = run_prog(mem, prog_mfsr, ARRAY_SIZE(prog_mfsr));
++
++    g_assert_cmphex(qtest_readl(qts, RESULT), ==, MFSR_VALUE);
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+ 
+     if (qtest_has_accel("tcg") && qtest_has_cpu_model("970")) {
+         qtest_add_func("/ppc/bridge/mtsr", test_mtsr);
++        qtest_add_func("/ppc/bridge/mfsr", test_mfsr);
+     }
+ 
+     return g_test_run();
+-- 
+2.56.1
+

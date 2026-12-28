@@ -1,0 +1,121 @@
+From f395f75eaac3b5ac3305a7eedfd0d47ae939083e Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 11 Dec 2026 23:23:19 +0900
+Subject: [PATCH 05/10] target/ppc: Give the 970 and POWER5+ HSRR0/1, HSPRG0/1
+ and hrfid
+
+Power ISA 2.02 Book III defines HSRR0 and HSRR1 (2.2.2), HSPRG0 and
+HSPRG1 (3.3.3) and hrfid (2.3.1) for hypervisor state, and the 970FX
+User's Manual has all of them (2.1.4.7, 2.1.4.8).  QEMU provides them
+from POWER7 on only.
+
+Move the registration of the four SPRs out of register_book3s_ids_sprs()
+into a function of their own, call it for the 970 and the POWER5+ as
+well, and decode hrfid on both.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ target/ppc/cpu_init.c | 52 +++++++++++++++++++++++++------------------
+ 1 file changed, 30 insertions(+), 22 deletions(-)
+
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 15c4e49397..7fe2a997cd 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -5408,6 +5408,31 @@ static void register_power5p_tb_sprs(CPUPPCState *env)
+                     0x00000000);
+ }
+ 
++/* Power ISA 2.02 Book III 2.2.2, 3.3.3; 970FX User's Manual 2.1.4.7-8 */
++static void register_book3s_hv_save_sprs(CPUPPCState *env)
++{
++    spr_register_hv(env, SPR_HSPRG0, "HSPRG0",
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
++                 0x00000000);
++    spr_register_hv(env, SPR_HSPRG1, "HSPRG1",
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
++                 0x00000000);
++    spr_register_hv(env, SPR_HSRR0, "HSRR0",
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
++                 0x00000000);
++    spr_register_hv(env, SPR_HSRR1, "HSRR1",
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_generic,
++                 0x00000000);
++}
++
+ static void register_970_lpar_sprs(CPUPPCState *env)
+ {
+ #if !defined(CONFIG_USER_ONLY)
+@@ -5422,6 +5447,7 @@ static void register_970_lpar_sprs(CPUPPCState *env)
+                  SPR_NOACCESS, SPR_NOACCESS,
+                  &spr_read_generic, &spr_write_970_hid4,
+                  0x00000000);
++    register_book3s_hv_save_sprs(env);
+ #endif
+ }
+ 
+@@ -5471,26 +5497,7 @@ static void register_book3s_ids_sprs(CPUPPCState *env)
+                  SPR_NOACCESS, SPR_NOACCESS,
+                  &spr_read_generic, &spr_write_generic,
+                  0x00000000);
+-    spr_register_hv(env, SPR_HSPRG0, "HSPRG0",
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, &spr_write_generic,
+-                 0x00000000);
+-    spr_register_hv(env, SPR_HSPRG1, "HSPRG1",
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, &spr_write_generic,
+-                 0x00000000);
+-    spr_register_hv(env, SPR_HSRR0, "HSRR0",
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, &spr_write_generic,
+-                 0x00000000);
+-    spr_register_hv(env, SPR_HSRR1, "HSRR1",
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, &spr_write_generic,
+-                 0x00000000);
++    register_book3s_hv_save_sprs(env);
+     spr_register_hv(env, SPR_HDAR, "HDAR",
+                  SPR_NOACCESS, SPR_NOACCESS,
+                  SPR_NOACCESS, SPR_NOACCESS,
+@@ -5996,7 +6003,7 @@ POWERPC_FAMILY(970)(ObjectClass *oc, const void *data)
+                        PPC_CACHE | PPC_CACHE_ICBI | PPC_CACHE_DCBZ |
+                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
+                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
+-                       PPC_64B | PPC_ALTIVEC |
++                       PPC_64B | PPC_64H | PPC_ALTIVEC |
+                        PPC_SEGMENT_64B | PPC_SLBI;
+     pcc->insns_flags2 = PPC2_FP_CVT_S64 | PPC2_MEM_LWSYNC;
+     pcc->msr_mask = (1ull << MSR_SF) |
+@@ -6044,6 +6051,7 @@ static void init_proc_power5plus(CPUPPCState *env)
+     register_970_pmu_user_sprs(env);
+     register_power5p_common_sprs(env);
+     register_power5p_lpar_sprs(env);
++    register_book3s_hv_save_sprs(env);
+     register_power5p_ear_sprs(env);
+     register_power5p_tb_sprs(env);
+ 
+@@ -6074,7 +6082,7 @@ POWERPC_FAMILY(POWER5P)(ObjectClass *oc, const void *data)
+                        PPC_CACHE | PPC_CACHE_ICBI | PPC_CACHE_DCBZ |
+                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
+                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
+-                       PPC_64B |
++                       PPC_64B | PPC_64H |
+                        PPC_POPCNTB |
+                        PPC_SEGMENT_64B | PPC_SLBI;
+     pcc->insns_flags2 = PPC2_FP_CVT_S64 | PPC2_MEM_LWSYNC;
+-- 
+2.56.1
+

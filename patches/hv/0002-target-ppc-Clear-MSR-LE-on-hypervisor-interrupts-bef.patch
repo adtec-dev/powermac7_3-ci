@@ -1,0 +1,48 @@
+From 9a295485ca9d43b2fe0afdea8815ab95f5fab66d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 2 Nov 2026 20:02:42 +0900
+Subject: [PATCH 02/10] target/ppc: Clear MSR[LE] on hypervisor interrupts
+ before POWER8
+
+ppc_interrupts_little_endian() takes the endianness of an interrupt
+that sets MSR[HV] from HID0_HILE on every CPU before ISA v3.0, but that
+bit is a POWER8 one.  Power ISA 2.02 Book III 5.5 (Figure 35) has such
+an interrupt clear MSR[LE].  2.06 copies LE from a HILE bit whose
+location it leaves to the implementation, and no POWER7 document at
+hand says where it is.  On the 970, HID0 bit 19 is ext_tb_en (970FX
+User's Manual 2.1.3.2).
+
+Only POWER8 and later have reached this path so far, being the only
+server CPUs with MSR[HV] in their msr_mask.  Use HILE from ISA 2.07 on
+and clear LE before it, ahead of giving the older CPUs their HV bit.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ target/ppc/cpu.h | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 0f44096bad..762879910e 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -3059,8 +3059,16 @@ static inline bool ppc_interrupts_little_endian(const PowerPCCPU *cpu, bool hv)
+     if (hv && env->has_hv_mode) {
+         if (is_isa300(pcc)) {
+             ile = !!(env->spr[SPR_HID0] & HID0_POWER9_HILE);
+-        } else {
++        } else if (pcc->insns_flags2 & PPC2_ISA207) {
+             ile = !!(env->spr[SPR_HID0] & HID0_HILE);
++        } else {
++            /*
++             * Power ISA 2.02 Book III 5.5 has an interrupt that sets
++             * MSR[HV] clear MSR[LE].  2.06 copies LE from HILE, whose
++             * location is implementation-dependent and not documented
++             * for POWER7; HID0 bit 19 is something else on the 970.
++             */
++            ile = false;
+         }
+ 
+     } else if (pcc->lpcr_mask & LPCR_ILE) {
+-- 
+2.56.1
+

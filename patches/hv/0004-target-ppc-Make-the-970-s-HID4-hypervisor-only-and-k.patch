@@ -1,0 +1,155 @@
+From 5b451bb992576cc3f88d32112361900822ba61da Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 11 Dec 2026 23:22:59 +0900
+Subject: [PATCH 04/10] target/ppc: Make the 970's HID4 hypervisor-only and
+ keep LPES at 0
+
+The 970 has no LPCR.  Its LPES0 and LPES1, which decide which
+interrupts set MSR[HV], are HID4 bits 0 and 57 (970MP User's Manual
+2.1.2.2, HID4 Bit Functions).  Linux agrees: reg.h has HID4_LPES0 as
+bit 0 and HID4_LPES1 as bit 57.  The 970FX User's Manual contradicts
+itself here: its Table 2-9 names bit 0 lpes1 and bit 57 lpes0, while
+the description of bit 0 calls it "LPAR environment selector bit [0]".
+
+Of the machines QEMU runs a 970 on, mac99 is the only one without a
+virtual hypervisor, and on Apple's machines LPES0 and LPES1 always
+read 0.  Linux 969391c58a4e ("powerpc, KVM: Split HVMODE_206 cpu
+feature bit into separate HV and architecture bits") relies on that,
+and tells such a 970 apart from one that can run partitions by whether
+LPES1 can be set.  How the hardware holds the bits at 0 is not
+described in the 970FX or 970MP User's Manual.  Mask them out when
+HID4 is written, so the 970 always runs with LPES = 00, and leave
+making them writable to a machine that needs it.
+
+HID4 becomes a hypervisor resource, as Power ISA 2.02 Book III 1.7.5 has
+every implementation-specific register.  pseries does not rely on HID4:
+give the 970 an lpcr_mask of LPES0 and LPES1, so that spapr can set them
+through ppc_store_lpcr() as it does for later CPUs.  Nothing else writes
+the 970's LPCR, so elsewhere it stays 0.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ target/ppc/cpu.h         |  4 ++++
+ target/ppc/cpu_init.c    | 13 +++++++------
+ target/ppc/helper.h      |  1 +
+ target/ppc/misc_helper.c | 14 ++++++++++++++
+ target/ppc/spr_common.h  |  1 +
+ target/ppc/translate.c   |  5 +++++
+ 6 files changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 762879910e..0223df9da3 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -2406,6 +2406,10 @@ void ppc_compat_add_property(Object *obj, const char *name,
+ #define HID0_ENABLE_ATTN    PPC_BIT(31) /* POWER8 */
+ #define HID0_POWER9_ENABLE_ATTN PPC_BIT(3)
+ 
++/* 970 HID4 bits, 970MP User's Manual 2.1.2.2 */
++#define HID4_970_LPES0      PPC_BIT(0)
++#define HID4_970_LPES1      PPC_BIT(57)
++
+ /*****************************************************************************/
+ /* PowerPC Instructions types definitions                                    */
+ enum {
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 20847679b5..15c4e49397 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -5413,14 +5413,14 @@ static void register_970_lpar_sprs(CPUPPCState *env)
+ #if !defined(CONFIG_USER_ONLY)
+     /*
+      * PPC970: HID4 covers things later controlled by the LPCR and
+-     * RMOR in later CPUs, but with a different encoding.  We only
+-     * support the 970 in "Apple mode" which has all hypervisor
+-     * facilities disabled by strapping, so we can basically just
+-     * ignore it
++     * RMOR in later CPUs, but with a different encoding.  LPES is
++     * held at 0 as on Apple's machines, see HELPER(store_970_hid4);
++     * RMLR, RMOR and LPID are not modelled.
+      */
+-    spr_register(env, SPR_970_HID4, "HID4",
++    spr_register_hv(env, SPR_970_HID4, "HID4",
+                  SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, &spr_write_generic,
++                 SPR_NOACCESS, SPR_NOACCESS,
++                 &spr_read_generic, &spr_write_970_hid4,
+                  0x00000000);
+ #endif
+ }
+@@ -6014,6 +6014,7 @@ POWERPC_FAMILY(970)(ObjectClass *oc, const void *data)
+                     (1ull << MSR_DR) |
+                     (1ull << MSR_PMM) |
+                     (1ull << MSR_RI);
++    pcc->lpcr_mask = LPCR_LPES0 | LPCR_LPES1;
+     pcc->mmu_model = POWERPC_MMU_64B;
+ #if !defined(CONFIG_USER_ONLY)
+     pcc->hash64_opts = &ppc_hash64_opts_basic;
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 80d6616bab..761280405d 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -24,6 +24,7 @@ DEF_HELPER_1(RFSCV, void, env)
+ DEF_HELPER_1(HRFID, void, env)
+ DEF_HELPER_2(rfebb, void, env, tl)
+ DEF_HELPER_2(store_lpcr, void, env, tl)
++DEF_HELPER_2(store_970_hid4, void, env, tl)
+ DEF_HELPER_2(store_pcr, void, env, tl)
+ DEF_HELPER_2(store_ciabr, void, env, tl)
+ DEF_HELPER_2(store_dawr0, void, env, tl)
+diff --git a/target/ppc/misc_helper.c b/target/ppc/misc_helper.c
+index 59e6573c86..0bb54bec50 100644
+--- a/target/ppc/misc_helper.c
++++ b/target/ppc/misc_helper.c
+@@ -218,6 +218,20 @@ void HELPER(store_pcr)(CPUPPCState *env, target_ulong value)
+     env->spr[SPR_PCR] = value & pcc->pcr_mask;
+ }
+ 
++void HELPER(store_970_hid4)(CPUPPCState *env, target_ulong val)
++{
++    /*
++     * HID4 holds the 970's LPES0 and LPES1.  On Apple's machines, the
++     * only ones QEMU runs a 970 on without a virtual hypervisor, they
++     * always read 0, and Linux takes LPES1 that cannot be set to mean
++     * that hypervisor mode is not usable (969391c58a4e).  How the
++     * hardware holds them at 0 is not documented.  Keep them at 0
++     * here; make this configurable if a machine ever needs them
++     * writable.
++     */
++    env->spr[SPR_970_HID4] = val & ~(HID4_970_LPES0 | HID4_970_LPES1);
++}
++
+ void HELPER(store_ciabr)(CPUPPCState *env, target_ulong value)
+ {
+     ppc_store_ciabr(env, value);
+diff --git a/target/ppc/spr_common.h b/target/ppc/spr_common.h
+index 84c910c440..50745193b8 100644
+--- a/target/ppc/spr_common.h
++++ b/target/ppc/spr_common.h
+@@ -206,6 +206,7 @@ void spr_write_hmer(DisasContext *ctx, int sprn, int gprn);
+ void spr_read_tfmr(DisasContext *ctx, int gprn, int sprn);
+ void spr_write_tfmr(DisasContext *ctx, int sprn, int gprn);
+ void spr_write_lpcr(DisasContext *ctx, int sprn, int gprn);
++void spr_write_970_hid4(DisasContext *ctx, int sprn, int gprn);
+ void spr_read_pmsr(DisasContext *ctx, int gprn, int sprn);
+ void spr_write_pmcr(DisasContext *ctx, int sprn, int gprn);
+ void spr_read_dexcr_ureg(DisasContext *ctx, int gprn, int sprn);
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index dccae25bb4..204ad36a63 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -1355,6 +1355,11 @@ void spr_write_lpcr(DisasContext *ctx, int sprn, int gprn)
+     gen_helper_store_lpcr(tcg_env, cpu_gpr[gprn]);
+ }
+ 
++void spr_write_970_hid4(DisasContext *ctx, int sprn, int gprn)
++{
++    gen_helper_store_970_hid4(tcg_env, cpu_gpr[gprn]);
++}
++
+ void spr_read_pmsr(DisasContext *ctx, int gprn, int sprn)
+ {
+     translator_io_start(&ctx->base);
+-- 
+2.56.1
+

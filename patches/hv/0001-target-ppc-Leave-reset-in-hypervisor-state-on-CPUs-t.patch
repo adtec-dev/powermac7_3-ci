@@ -1,0 +1,51 @@
+From 8d495c51e054350f934e3494e1dec6eb6c5be927 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 01:06:37 +0900
+Subject: [PATCH 01/10] target/ppc: Leave reset in hypervisor state on CPUs
+ that have it
+
+A System Reset interrupt sets MSR[HV] (Power ISA 2.02 Book III 5.5,
+Figure 35), and ppc_cpu_reset_hold() asks for it.  But it stores the
+MSR with hreg_store_msr(), which keeps HV from the old MSR unless that
+already has it.  A CPU coming out of its first reset is therefore
+outside hypervisor state, while one reset from hypervisor state stays
+in it, and pnv_core_cpu_reset() has to set the bit itself.
+
+Set HV in the old MSR first when the CPU has the bit, so that reset
+gives the same state every time.  A CPU under a virtual hypervisor has
+HV cleared from its msr_mask and is unaffected, as are the CPUs
+without the bit.  -M none resets its CPU only through a generic
+loader that sets the PC; a POWER8 or later started that way is now in
+hypervisor state.  Do it for TCG only, as the TLB flush below: under
+KVM the host decides whether the guest is in hypervisor state.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ target/ppc/cpu_init.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 7f3036d903..20847679b5 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7276,6 +7276,17 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+         }
+ #endif
+     }
++#if !defined(CONFIG_USER_ONLY)
++    /*
++     * A System Reset interrupt sets MSR[HV] (Power ISA 2.02 Book III 5.5,
++     * Figure 35), but hreg_store_msr() sets HV only from a state that
++     * already has it.  Only for TCG: under KVM the host decides
++     * whether the guest is ever in hypervisor state.
++     */
++    if (tcg_enabled()) {
++        env->msr |= msr & env->msr_mask & MSR_HVB;
++    }
++#endif
+     hreg_store_msr(env, msr, 1);
+ 
+ #if !defined(CONFIG_USER_ONLY)
+-- 
+2.56.1
+
