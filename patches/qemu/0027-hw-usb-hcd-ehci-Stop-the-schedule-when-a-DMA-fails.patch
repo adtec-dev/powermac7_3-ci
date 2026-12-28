@@ -1,0 +1,47 @@
+From 0e84b96929a49ae1beed4f5ef8df7a44024dc2ae Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:57:14 +0900
+Subject: [PATCH] hw/usb/hcd-ehci: Stop the schedule when a DMA fails
+
+When a descriptor cannot be read the controller raises the host system
+error and stops, but the state of the schedule was left where the read
+was made.  The next pass of ehci_advance_async_state() or
+ehci_advance_periodic_state() expects it to be active or inactive, and
+aborted QEMU.  A guest gets there by putting an address without memory
+in a schedule.  For an iTD the controller was reset instead, which lost
+the error.
+
+Drop the schedule and make it inactive, so that the controller reports
+that it has halted and the guest can start it again.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/usb/hcd-ehci.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/hw/usb/hcd-ehci.c b/hw/usb/hcd-ehci.c
+index f371e567..d547a485 100644
+--- a/hw/usb/hcd-ehci.c
++++ b/hw/usb/hcd-ehci.c
+@@ -2194,6 +2194,18 @@ static void ehci_advance_state(EHCIState *ehci, int async)
+             g_assert_not_reached();
+         }
+ 
++        if (!ehci_enabled(ehci)) {
++            /*
++             * get_dwords() or put_dwords() met an address without memory and
++             * stopped the controller, with the schedule in the middle of a
++             * step that nothing can resume from.  Drop it, as is done when
++             * the guest stops a schedule.
++             */
++            ehci_queues_rip_all(ehci, async);
++            ehci_set_state(ehci, async, EST_INACTIVE);
++            break;
++        }
++
+         if (again < 0 || itd_count > 16) {
+             /* TODO: notify guest (raise HSE irq?) */
+             qemu_log_mask(LOG_GUEST_ERROR,
+-- 
+2.54.0 (Apple Git-157)
+
