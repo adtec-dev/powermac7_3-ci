@@ -1,0 +1,170 @@
+From 282eab4286c5e9f5632f8824880a634e1c7530be Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 13:17:44 +0000
+Subject: [PATCH 6/6] hw/ppc/powermac7_3: Use the K2
+
+Replace the KeyLargo mac-io with the K2 one, put the first two drives in
+the SATA bays and the next two, the optical drive among them, on the ATA
+bus, and give the USB and Ethernet functions their K2 ids.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |  1 +
+ hw/ppc/powermac7_3.c | 71 +++++++++++++++++++++++++++++++++-----------
+ 2 files changed, 55 insertions(+), 17 deletions(-)
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index b4a64416fe..cc76c94f04 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -156,6 +156,7 @@ config POWERMAC7_3
+     imply SUNGEM
+     imply TEST_DEVICES
+     imply USB_OHCI_PCI
++    select IDE_K2
+     select MACIO
+     select MACIO_GPIO
+     select MAC_PMU
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index e322f0ff2d..d79c111d6c 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -19,6 +19,7 @@
+ #include "hw/core/loader.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
++#include "hw/ide/k2.h"
+ #include "hw/misc/macio/macio.h"
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/nvram/mac_nvram.h"
+@@ -73,7 +74,15 @@
+ #define KERNEL_LOAD_ADDR    0x01000000
+ #define KERNEL_GAP          0x00100000
+ 
+-#define G5_MAX_IDE_BUS      2
++/* IDs of what is in K2 */
++#define G5_USB_DEVICE_ID    0x0040
++#define G5_GMAC_DEVICE_ID   0x004c
++
++#define G5_ATA_DMA_IRQ      0x26
++
++/* Two bays for disks, and then the two places on the cable of the ATA one */
++#define G5_NUM_SATA_BAYS    2
++#define G5_NUM_DRIVES       (G5_NUM_SATA_BAYS + MAX_IDE_DEVS)
+ 
+ /* A PCI bridge on the HT bus */
+ typedef struct G5Bridge {
+@@ -305,15 +314,12 @@ static DeviceState *g5_init_macio(PowerPCCPU *cpu, PCIBus *bus)
+         { OPENPIC_OUTPUT_MCK, PPC970_INPUT_MCP },
+         { OPENPIC_OUTPUT_RESET, PPC970_INPUT_HRESET },
+     };
+-    DriveInfo *hd[G5_MAX_IDE_BUS * MAX_IDE_DEVS];
+-    Object *macio = OBJECT(pci_new(PCI_DEVFN(7, 0), TYPE_NEWWORLD_MACIO));
++    Object *macio = OBJECT(pci_new(PCI_DEVFN(7, 0), TYPE_K2_MACIO));
+     DeviceState *dev = DEVICE(macio);
+     DeviceState *pic;
+     int i;
+ 
+     qdev_prop_set_uint64(dev, "frequency", G5_TBFREQ);
+-    qdev_prop_set_bit(dev, "has-pmu", true);
+-    qdev_prop_set_bit(dev, "has-adb", false);
+ 
+     dev = DEVICE(object_resolve_path_component(macio, "escc"));
+     qdev_prop_set_chr(dev, "chrA", serial_hd(0));
+@@ -325,16 +331,29 @@ static DeviceState *g5_init_macio(PowerPCCPU *cpu, PCIBus *bus)
+         sysbus_connect_irq(SYS_BUS_DEVICE(pic), cpu_irqs[i].output,
+                            qdev_get_gpio_in(DEVICE(cpu), cpu_irqs[i].input));
+     }
++    return pic;
++}
+ 
+-    ide_drive_get(hd, ARRAY_SIZE(hd));
+-    for (i = 0; i < G5_MAX_IDE_BUS; i++) {
+-        g_autofree char *name = g_strdup_printf("ide[%d]", i);
++static void g5_init_disks(PCIBus *buses[G5_NUM_BRIDGES], DeviceState *pic)
++{
++    DriveInfo *drives[G5_NUM_DRIVES];
++    PCIDevice *sata, *ata;
++    int i;
+ 
+-        macio_ide_init_drives(MACIO_IDE(object_resolve_path_component(macio,
+-                                                                      name)),
+-                              &hd[i * MAX_IDE_DEVS]);
++    sata = pci_create_simple(buses[G5_BRIDGE_SATA], PCI_DEVFN(12, 0),
++                             TYPE_K2_SATA);
++    ata = pci_create_simple(buses[G5_BRIDGE_ATA], PCI_DEVFN(13, 0),
++                            TYPE_K2_UATA);
++    qdev_connect_gpio_out_named(DEVICE(ata), K2_UATA_DMA_IRQ, 0,
++                                qdev_get_gpio_in(pic, G5_ATA_DMA_IRQ));
++
++    ide_drive_get(drives, ARRAY_SIZE(drives));
++    for (i = 0; i < G5_NUM_SATA_BAYS; i++) {
++        if (drives[i]) {
++            k2_sata_create_drive(sata, i, drives[i]);
++        }
+     }
+-    return pic;
++    k2_uata_init_drives(ata, &drives[G5_NUM_SATA_BAYS]);
+ }
+ 
+ static void g5_connect_irqs(DeviceState *agp, DeviceState *ht,
+@@ -350,6 +369,25 @@ static void g5_connect_irqs(DeviceState *agp, DeviceState *ht,
+                           qdev_get_gpio_in(pic, G5_AGP_IRQ));
+ }
+ 
++static PCIDevice *g5_init_usb(PCIBus *bus, int slot)
++{
++    PCIDevice *ohci = pci_create_simple(bus, PCI_DEVFN(slot, 0), "pci-ohci");
++
++    pci_config_set_device_id(ohci->config, G5_USB_DEVICE_ID);
++    return ohci;
++}
++
++static void g5_init_gmac(PCIBus *bus)
++{
++    PCIDevice *gmac;
++
++    pci_init_nic_in_slot(bus, "sungem", NULL, "f");
++    gmac = pci_find_device(bus, pci_bus_num(bus), PCI_DEVFN(15, 0));
++    if (gmac) {
++        pci_config_set_device_id(gmac->config, G5_GMAC_DEVICE_ID);
++    }
++}
++
+ static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
+                                 PCIBus *buses[G5_NUM_BRIDGES])
+ {
+@@ -359,19 +397,17 @@ static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
+ 
+     machine->usb |= defaults_enabled() && !machine->usb_disabled;
+     if (machine->usb) {
+-        PCIDevice *ohci;
++        PCIDevice *ohci = g5_init_usb(buses[G5_BRIDGE_MACIO], 8);
+         USBBus *usb;
+ 
+-        ohci = pci_create_simple(buses[G5_BRIDGE_MACIO], PCI_DEVFN(8, 0),
+-                                 "pci-ohci");
+-        pci_create_simple(buses[G5_BRIDGE_MACIO], PCI_DEVFN(9, 0), "pci-ohci");
++        g5_init_usb(buses[G5_BRIDGE_MACIO], 9);
+ 
+         usb = USB_BUS(QLIST_FIRST(&DEVICE(ohci)->child_bus));
+         usb_create_simple(usb, "usb-kbd");
+         usb_create_simple(usb, "usb-mouse");
+     }
+ 
+-    pci_init_nic_in_slot(buses[G5_BRIDGE_GMAC], "sungem", NULL, "f");
++    g5_init_gmac(buses[G5_BRIDGE_GMAC]);
+     pci_init_nic_devices(buses[G5_BRIDGE_PCIX_A],
+                          MACHINE_GET_CLASS(machine)->default_nic);
+ }
+@@ -475,6 +511,7 @@ static void powermac7_3_init(MachineState *machine)
+     g5_init_ht(&ht, buses);
+     pic = g5_init_macio(cpu, buses[G5_BRIDGE_MACIO]);
+     g5_connect_irqs(agp, ht, pic);
++    g5_init_disks(buses, pic);
+     g5_init_pci_devices(machine, agp_bus, buses);
+ 
+     g5_init_nvram();
+-- 
+2.55.0
+

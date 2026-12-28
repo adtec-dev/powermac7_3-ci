@@ -1,0 +1,592 @@
+From 132c297e79c4b4355f1fc2566ffca9c5be20aa48 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 10:55:42 +0000
+Subject: [PATCH 2/6] hw/ppc: Add a powermac7_3 machine
+
+mac99 with a 970 calls itself a PowerMac3,1 and matches no machine that
+was ever sold.  This one follows the device tree of a dual 2.5GHz
+PowerMac7,3: the two buses of U3, the seven bridges on the
+HyperTransport one, and their slots and interrupt sources.
+
+mac-io, USB and Ethernet are still the KeyLargo and UniNorth ones, there
+is one CPU, and the K2 ATA and Serial ATA controllers, FireWire and the
+sensors are missing.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |  15 ++
+ hw/ppc/meson.build   |   1 +
+ hw/ppc/powermac7_3.c | 510 +++++++++++++++++++++++++++++++++++++++++++
+ include/hw/ppc/ppc.h |   1 +
+ 4 files changed, 527 insertions(+)
+ create mode 100644 hw/ppc/powermac7_3.c
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 347dcce690..b4a64416fe 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -148,6 +148,21 @@ config MAC_NEWWORLD
+     select UNIN_PCI
+     select FW_CFG_PPC
+ 
++config POWERMAC7_3
++    bool
++    default y
++    depends on PPC64
++    imply PCI_DEVICES
++    imply SUNGEM
++    imply TEST_DEVICES
++    imply USB_OHCI_PCI
++    select MACIO
++    select MACIO_GPIO
++    select MAC_PMU
++    select UNIN_PCI
++    select U3_HT
++    select FW_CFG_PPC
++
+ config E500
+     bool
+     imply AT24C
+diff --git a/hw/ppc/meson.build b/hw/ppc/meson.build
+index 37aa535db2..e13e5b3343 100644
+--- a/hw/ppc/meson.build
++++ b/hw/ppc/meson.build
+@@ -77,6 +77,7 @@ ppc_ss.add(when: 'CONFIG_RS6000_MC', if_true: files('rs6000_mc.c'))
+ ppc_ss.add(when: 'CONFIG_MAC_OLDWORLD', if_true: files('mac_oldworld.c'))
+ # NewWorld PowerMac
+ ppc_ss.add(when: 'CONFIG_MAC_NEWWORLD', if_true: files('mac_newworld.c'))
++ppc_ss.add(when: 'CONFIG_POWERMAC7_3', if_true: files('powermac7_3.c'))
+ # e500
+ ppc_ss.add(when: 'CONFIG_E500PLAT', if_true: files('e500plat.c'))
+ ppc_ss.add(when: 'CONFIG_MPC8544DS', if_true: files('mpc8544ds.c'))
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+new file mode 100644
+index 0000000000..e322f0ff2d
+--- /dev/null
++++ b/hw/ppc/powermac7_3.c
+@@ -0,0 +1,510 @@
++/*
++ * Power Mac G5 (PowerMac7,3)
++ *
++ * The addresses, slots and interrupt sources below are the ones in the device
++ * tree that the Open Firmware (5.1.8f7) of a dual 2.5GHz machine built.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/datadir.h"
++#include "qemu/error-report.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "elf.h"
++#include "exec/target_page.h"
++#include "hw/char/escc.h"
++#include "hw/core/boards.h"
++#include "hw/core/loader.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/misc/macio/macio.h"
++#include "hw/nvram/fw_cfg.h"
++#include "hw/nvram/mac_nvram.h"
++#include "hw/pci-host/u3_ht.h"
++#include "hw/pci-host/uninorth.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_bus.h"
++#include "hw/pci/pci_ids.h"
++#include "hw/ppc/openpic.h"
++#include "hw/ppc/ppc.h"
++#include "hw/usb/usb.h"
++#include "net/net.h"
++#include "system/reset.h"
++#include "system/system.h"
++#include "target/ppc/cpu.h"
++
++#define TYPE_POWERMAC7_3_MACHINE MACHINE_TYPE_NAME("powermac7_3")
++
++/* /cpus/PowerPC,G5@0 */
++#define G5_TBFREQ           0x01fc963c
++#define G5_CLOCKFREQ        0x9502f900
++#define G5_BUSFREQ          0x4a817c80
++
++/* /pci@0,f0000000 */
++#define G5_AGP_IO_BASE      0xf0000000
++#define G5_AGP_CFG_ADDR     0xf0800000
++#define G5_AGP_CFG_DATA     0xf0c00000
++#define G5_AGP_MEM0_BASE    0xa0000000
++#define G5_AGP_MEM0_SIZE    0x20000000
++#define G5_AGP_MEM1_BASE    0xf1000000
++#define G5_AGP_MEM1_SIZE    0x01000000
++#define G5_AGP_SLOT         16
++#define G5_AGP_IRQ          0x30
++
++/* /ht@0,f2000000 */
++#define G5_HT_CONFIG_BASE   0xf2000000
++#define G5_HT_IO_BASE       0xf4000000
++#define G5_HT_SELF_BASE     0xf8070000
++
++#define G5_U3_BASE          0xf8000000
++#define G5_NVRAM_BASE       0xfff04000
++#define G5_PROM_BASE        0xfff00000
++#define G5_PROM_SIZE        (1 * MiB)
++#define G5_PROM_FILENAME    "openbios-ppc"
++
++/* Not on a real machine: where OpenBIOS looks for it, inside the AGP I/O */
++#define G5_FW_CFG_BASE      0xf0000510
++
++/* What FW_CFG_PPC_VIACONFIG has for a PMU without ADB */
++#define G5_VIA_CONFIG_PMU   1
++
++#define KERNEL_LOAD_ADDR    0x01000000
++#define KERNEL_GAP          0x00100000
++
++#define G5_MAX_IDE_BUS      2
++
++/* A PCI bridge on the HT bus */
++typedef struct G5Bridge {
++    const char *type;
++    uint16_t device_id;
++    uint8_t slot;
++} G5Bridge;
++
++/* An "interrupt-map" entry of one of them */
++typedef struct G5SlotIRQ {
++    uint8_t bridge;
++    uint8_t slot;
++    uint8_t irq;
++} G5SlotIRQ;
++
++enum {
++    G5_BRIDGE_PCIX_A = 1,       /* two of the three expansion slots */
++    G5_BRIDGE_PCIX_B,           /* and the third */
++    G5_BRIDGE_MACIO,            /* mac-io and USB 1.1 */
++    G5_BRIDGE_USB2,             /* USB 2.0 and AirPort */
++    G5_BRIDGE_ATA,              /* ATA/100 and FireWire */
++    G5_BRIDGE_GMAC,             /* Ethernet */
++    G5_BRIDGE_SATA,             /* Serial ATA */
++    G5_NUM_BRIDGES,
++};
++
++static const G5Bridge g5_bridges[] = {
++    { TYPE_AMD8131_PCI_BRIDGE, 0, G5_BRIDGE_PCIX_A },
++    { TYPE_AMD8131_PCI_BRIDGE, 0, G5_BRIDGE_PCIX_B },
++    { TYPE_K2_PCI_BRIDGE, PCI_DEVICE_ID_APPLE_K2_PCI1, G5_BRIDGE_MACIO },
++    { TYPE_K2_PCI_BRIDGE, PCI_DEVICE_ID_APPLE_K2_PCI2, G5_BRIDGE_USB2 },
++    { TYPE_K2_PCI_BRIDGE, PCI_DEVICE_ID_APPLE_K2_PCI3, G5_BRIDGE_ATA },
++    { TYPE_K2_PCI_BRIDGE, PCI_DEVICE_ID_APPLE_K2_PCI4, G5_BRIDGE_GMAC },
++    { TYPE_K2_PCI_BRIDGE, PCI_DEVICE_ID_APPLE_K2_PCI5, G5_BRIDGE_SATA },
++};
++
++static const G5SlotIRQ g5_slot_irqs[] = {
++    { G5_BRIDGE_PCIX_A, 2, 0x34 },
++    { G5_BRIDGE_PCIX_A, 3, 0x35 },
++    { G5_BRIDGE_PCIX_B, 4, 0x36 },
++    { G5_BRIDGE_MACIO, 8, 0x1b },
++    { G5_BRIDGE_MACIO, 9, 0x1c },
++    { G5_BRIDGE_USB2, 11, 0x3f },
++    { G5_BRIDGE_USB2, 1, 0x39 },
++    { G5_BRIDGE_ATA, 13, 0x27 },
++    { G5_BRIDGE_ATA, 14, 0x28 },
++    { G5_BRIDGE_GMAC, 15, 0x29 },
++    { G5_BRIDGE_SATA, 12, 0x00 },
++};
++
++/* What the loader leaves for the firmware */
++typedef struct G5BootInfo {
++    hwaddr kernel_base;
++    hwaddr initrd_base;
++    hwaddr cmdline_base;
++    uint32_t kernel_size;
++    uint32_t initrd_size;
++    uint16_t boot_device;
++} G5BootInfo;
++
++static void g5_cpu_reset(void *opaque)
++{
++    PowerPCCPU *cpu = opaque;
++
++    cpu_reset(CPU(cpu));
++    /* The 970 is started at an address given by its boot protocol */
++    cpu->env.nip = G5_PROM_BASE + 0x100;
++}
++
++static PowerPCCPU *g5_init_cpu(MachineState *machine)
++{
++    PowerPCCPU *cpu = POWERPC_CPU(cpu_create(machine->cpu_type));
++
++    if (PPC_INPUT(&cpu->env) != PPC_FLAGS_INPUT_970) {
++        error_report("powermac7_3 needs a CPU with the bus of a 970");
++        exit(1);
++    }
++    cpu_ppc_tb_init(&cpu->env, G5_TBFREQ);
++    qemu_register_reset(g5_cpu_reset, cpu);
++    return cpu;
++}
++
++static void g5_load_firmware(MachineState *machine)
++{
++    const char *name = machine->firmware ?: G5_PROM_FILENAME;
++    g_autofree char *path = qemu_find_file(QEMU_FILE_TYPE_BIOS, name);
++    MemoryRegion *rom = g_new(MemoryRegion, 1);
++    ssize_t size = -1;
++
++    memory_region_init_rom(rom, NULL, "powermac7_3.rom",
++                           G5_PROM_SIZE, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), G5_PROM_BASE, rom);
++
++    if (path) {
++        size = load_elf(path, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
++                        ELFDATA2MSB, PPC_ELF_MACHINE, 0, 0);
++        if (size <= 0) {
++            size = load_image_targphys(path, G5_PROM_BASE, G5_PROM_SIZE,
++                                       &error_fatal);
++        }
++    }
++    if (size < 0 || size > G5_PROM_SIZE) {
++        error_report("could not load PowerPC bios '%s'", name);
++        exit(1);
++    }
++}
++
++static uint64_t g5_translate_kernel_address(void *opaque, uint64_t addr)
++{
++    return (addr & 0x0fffffff) + KERNEL_LOAD_ADDR;
++}
++
++static void g5_load_kernel(MachineState *machine, G5BootInfo *info)
++{
++    hwaddr end;
++    ssize_t size;
++
++    size = load_elf(machine->kernel_filename, NULL,
++                    g5_translate_kernel_address, NULL, NULL, NULL, NULL, NULL,
++                    ELFDATA2MSB, PPC_ELF_MACHINE, 0, 0);
++    if (size < 0) {
++        size = load_image_targphys(machine->kernel_filename, KERNEL_LOAD_ADDR,
++                                   machine->ram_size - KERNEL_LOAD_ADDR,
++                                   &error_fatal);
++    }
++    info->kernel_base = KERNEL_LOAD_ADDR;
++    info->kernel_size = size;
++    end = TARGET_PAGE_ALIGN(KERNEL_LOAD_ADDR + size + KERNEL_GAP);
++
++    if (machine->initrd_filename) {
++        if (end >= machine->ram_size) {
++            error_report("no room in memory for the initial ram disk");
++            exit(1);
++        }
++        size = load_image_targphys(machine->initrd_filename, end,
++                                   machine->ram_size - end, &error_fatal);
++        info->initrd_base = end;
++        info->initrd_size = size;
++        end = TARGET_PAGE_ALIGN(end + size);
++    }
++    info->cmdline_base = end;
++    info->boot_device = 'm';
++}
++
++static void g5_find_boot_device(MachineState *machine, G5BootInfo *info)
++{
++    const char *p;
++
++    for (p = machine->boot_config.order; *p != '\0'; p++) {
++        if (*p >= 'c' && *p <= 'f') {
++            info->boot_device = *p;
++            return;
++        }
++    }
++    error_report("No valid boot device for the powermac7_3 machine");
++    exit(1);
++}
++
++static PCIBus *g5_init_agp(DeviceState **agp)
++{
++    MemoryRegion *sysmem = get_system_memory();
++    DeviceState *dev = qdev_new(TYPE_U3_AGP_HOST_BRIDGE);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    UNINHostState *s = U3_AGP_HOST_BRIDGE(dev);
++    MemoryRegion *mem = g_new(MemoryRegion, 2);
++
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, G5_AGP_CFG_ADDR);
++    sysbus_mmio_map(sbd, 1, G5_AGP_CFG_DATA);
++    /* Below fw_cfg, which sits in a hole punched in here */
++    sysbus_mmio_map_overlap(sbd, 3, G5_AGP_IO_BASE, -1);
++
++    memory_region_init_alias(&mem[0], OBJECT(dev), "u3-agp-mem0",
++                             &s->pci_mmio, G5_AGP_MEM0_BASE, G5_AGP_MEM0_SIZE);
++    memory_region_add_subregion(sysmem, G5_AGP_MEM0_BASE, &mem[0]);
++    memory_region_init_alias(&mem[1], OBJECT(dev), "u3-agp-mem1",
++                             &s->pci_mmio, G5_AGP_MEM1_BASE, G5_AGP_MEM1_SIZE);
++    memory_region_add_subregion(sysmem, G5_AGP_MEM1_BASE, &mem[1]);
++
++    *agp = dev;
++    return PCI_HOST_BRIDGE(dev)->bus;
++}
++
++static PCIBus *g5_init_ht(DeviceState **ht, PCIBus *buses[G5_NUM_BRIDGES])
++{
++    DeviceState *dev = qdev_new(TYPE_U3_HT_HOST_BRIDGE);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    HTPCIBridge *bridges[G5_NUM_BRIDGES] = { };
++    PCIBus *bus;
++    int i;
++
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, U3_HT_MMIO_CONFIG, G5_HT_CONFIG_BASE);
++    /* Inside the registers of U3 */
++    sysbus_mmio_map_overlap(sbd, U3_HT_MMIO_SELF, G5_HT_SELF_BASE, 1);
++    sysbus_mmio_map(sbd, U3_HT_MMIO_IO, G5_HT_IO_BASE);
++    sysbus_mmio_map(sbd, U3_HT_MMIO_MEM, U3_HT_MEM_BASE);
++    bus = PCI_HOST_BRIDGE(dev)->bus;
++
++    for (i = 0; i < ARRAY_SIZE(g5_bridges); i++) {
++        const G5Bridge *b = &g5_bridges[i];
++        PCIDevice *pci = pci_new(PCI_DEVFN(b->slot, 0), b->type);
++
++        if (b->device_id) {
++            qdev_prop_set_uint16(DEVICE(pci), "device-id", b->device_id);
++        }
++        pci_realize_and_unref(pci, bus, &error_fatal);
++        bridges[b->slot] = HT_PCI_BRIDGE(pci);
++        buses[b->slot] = pci_bridge_get_sec_bus(PCI_BRIDGE(pci));
++    }
++    for (i = 0; i < ARRAY_SIZE(g5_slot_irqs); i++) {
++        const G5SlotIRQ *m = &g5_slot_irqs[i];
++
++        ht_pci_bridge_set_slot_irq(bridges[m->bridge], m->slot, m->irq);
++    }
++
++    *ht = dev;
++    return bus;
++}
++
++static DeviceState *g5_init_macio(PowerPCCPU *cpu, PCIBus *bus)
++{
++    static const struct {
++        int output;
++        int input;
++    } cpu_irqs[] = {
++        { OPENPIC_OUTPUT_INT, PPC970_INPUT_INT },
++        { OPENPIC_OUTPUT_CINT, PPC970_INPUT_INT },
++        { OPENPIC_OUTPUT_MCK, PPC970_INPUT_MCP },
++        { OPENPIC_OUTPUT_RESET, PPC970_INPUT_HRESET },
++    };
++    DriveInfo *hd[G5_MAX_IDE_BUS * MAX_IDE_DEVS];
++    Object *macio = OBJECT(pci_new(PCI_DEVFN(7, 0), TYPE_NEWWORLD_MACIO));
++    DeviceState *dev = DEVICE(macio);
++    DeviceState *pic;
++    int i;
++
++    qdev_prop_set_uint64(dev, "frequency", G5_TBFREQ);
++    qdev_prop_set_bit(dev, "has-pmu", true);
++    qdev_prop_set_bit(dev, "has-adb", false);
++
++    dev = DEVICE(object_resolve_path_component(macio, "escc"));
++    qdev_prop_set_chr(dev, "chrA", serial_hd(0));
++    qdev_prop_set_chr(dev, "chrB", serial_hd(1));
++    pci_realize_and_unref(PCI_DEVICE(macio), bus, &error_fatal);
++
++    pic = DEVICE(object_resolve_path_component(macio, "pic"));
++    for (i = 0; i < ARRAY_SIZE(cpu_irqs); i++) {
++        sysbus_connect_irq(SYS_BUS_DEVICE(pic), cpu_irqs[i].output,
++                           qdev_get_gpio_in(DEVICE(cpu), cpu_irqs[i].input));
++    }
++
++    ide_drive_get(hd, ARRAY_SIZE(hd));
++    for (i = 0; i < G5_MAX_IDE_BUS; i++) {
++        g_autofree char *name = g_strdup_printf("ide[%d]", i);
++
++        macio_ide_init_drives(MACIO_IDE(object_resolve_path_component(macio,
++                                                                      name)),
++                              &hd[i * MAX_IDE_DEVS]);
++    }
++    return pic;
++}
++
++static void g5_connect_irqs(DeviceState *agp, DeviceState *ht,
++                            DeviceState *pic)
++{
++    int i;
++
++    for (i = 0; i < U3_HT_NUM_IRQS; i++) {
++        qdev_connect_gpio_out(ht, i, qdev_get_gpio_in(pic, i));
++    }
++    /* INTA of the only slot; there is no source for the other pins */
++    qdev_connect_gpio_out(agp, G5_AGP_SLOT & 3,
++                          qdev_get_gpio_in(pic, G5_AGP_IRQ));
++}
++
++static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
++                                PCIBus *buses[G5_NUM_BRIDGES])
++{
++    /* The one AGP slot is where the display card has to go */
++    agp_bus->devfn_min = PCI_DEVFN(G5_AGP_SLOT, 0);
++    pci_vga_init(agp_bus);
++
++    machine->usb |= defaults_enabled() && !machine->usb_disabled;
++    if (machine->usb) {
++        PCIDevice *ohci;
++        USBBus *usb;
++
++        ohci = pci_create_simple(buses[G5_BRIDGE_MACIO], PCI_DEVFN(8, 0),
++                                 "pci-ohci");
++        pci_create_simple(buses[G5_BRIDGE_MACIO], PCI_DEVFN(9, 0), "pci-ohci");
++
++        usb = USB_BUS(QLIST_FIRST(&DEVICE(ohci)->child_bus));
++        usb_create_simple(usb, "usb-kbd");
++        usb_create_simple(usb, "usb-mouse");
++    }
++
++    pci_init_nic_in_slot(buses[G5_BRIDGE_GMAC], "sungem", NULL, "f");
++    pci_init_nic_devices(buses[G5_BRIDGE_PCIX_A],
++                         MACHINE_GET_CLASS(machine)->default_nic);
++}
++
++static void g5_init_nvram(void)
++{
++    DeviceState *dev = qdev_new(TYPE_MACIO_NVRAM);
++
++    qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
++    qdev_prop_set_uint32(dev, "it_shift", 1);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, G5_NVRAM_BASE, 1);
++    pmac_format_nvram_partition(MACIO_NVRAM(dev), MACIO_NVRAM_SIZE);
++}
++
++static void g5_set_display_mode(FWCfgState *fw_cfg)
++{
++    int width = graphic_width ?: 800;
++    int height = graphic_height ?: 600;
++    int depth = graphic_depth ?: 32;
++
++    if (depth != 8 && depth != 15 && depth != 32) {
++        depth = 15;
++    }
++    fw_cfg_add_i16(fw_cfg, FW_CFG_PPC_WIDTH, width);
++    fw_cfg_add_i16(fw_cfg, FW_CFG_PPC_HEIGHT, height);
++    fw_cfg_add_i16(fw_cfg, FW_CFG_PPC_DEPTH, depth);
++}
++
++static void g5_boot_set(void *opaque, const char *boot_device, Error **errp)
++{
++    fw_cfg_modify_i16(opaque, FW_CFG_BOOT_DEVICE, boot_device[0]);
++}
++
++static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
++{
++    DeviceState *dev = qdev_new(TYPE_FW_CFG_MEM);
++    FWCfgState *fw_cfg = FW_CFG(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++
++    qdev_prop_set_uint32(dev, "data_width", 1);
++    qdev_prop_set_bit(dev, "dma_enabled", false);
++    object_property_add_child(OBJECT(machine), TYPE_FW_CFG, OBJECT(fw_cfg));
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, G5_FW_CFG_BASE);
++    sysbus_mmio_map(sbd, 1, G5_FW_CFG_BASE + 2);
++
++    fw_cfg_add_i16(fw_cfg, FW_CFG_NB_CPUS, machine->smp.cpus);
++    fw_cfg_add_i16(fw_cfg, FW_CFG_MAX_CPUS, machine->smp.max_cpus);
++    fw_cfg_add_i64(fw_cfg, FW_CFG_RAM_SIZE, machine->ram_size);
++    fw_cfg_add_i16(fw_cfg, FW_CFG_MACHINE_ID, ARCH_POWERMAC7_3);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_KERNEL_ADDR, info->kernel_base);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_KERNEL_SIZE, info->kernel_size);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_KERNEL_CMDLINE, info->cmdline_base);
++    if (info->cmdline_base) {
++        pstrcpy_targphys("cmdline", info->cmdline_base, TARGET_PAGE_SIZE,
++                         machine->kernel_cmdline ?: "");
++    }
++    fw_cfg_add_i32(fw_cfg, FW_CFG_INITRD_ADDR, info->initrd_base);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_INITRD_SIZE, info->initrd_size);
++    fw_cfg_add_i16(fw_cfg, FW_CFG_BOOT_DEVICE, info->boot_device);
++
++    g5_set_display_mode(fw_cfg);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_VIACONFIG, G5_VIA_CONFIG_PMU);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_IS_KVM, 0);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_TBFREQ, G5_TBFREQ);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ, G5_CLOCKFREQ);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, G5_BUSFREQ);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_ADDR, G5_NVRAM_BASE);
++
++    qemu_register_boot_set(g5_boot_set, fw_cfg);
++}
++
++static void powermac7_3_init(MachineState *machine)
++{
++    PCIBus *buses[G5_NUM_BRIDGES] = { };
++    G5BootInfo info = { };
++    DeviceState *agp, *ht, *pic;
++    SysBusDevice *u3;
++    PCIBus *agp_bus;
++    PowerPCCPU *cpu;
++
++    if (machine->ram_size > 2 * GiB) {
++        error_report("RAM size more than 2 GiB is not supported");
++        exit(1);
++    }
++    cpu = g5_init_cpu(machine);
++    memory_region_add_subregion(get_system_memory(), 0, machine->ram);
++    g5_load_firmware(machine);
++    if (machine->kernel_filename) {
++        g5_load_kernel(machine, &info);
++    } else {
++        g5_find_boot_device(machine, &info);
++    }
++
++    u3 = SYS_BUS_DEVICE(qdev_new(TYPE_UNI_NORTH));
++    sysbus_realize_and_unref(u3, &error_fatal);
++    sysbus_mmio_map(u3, 0, G5_U3_BASE);
++
++    agp_bus = g5_init_agp(&agp);
++    g5_init_ht(&ht, buses);
++    pic = g5_init_macio(cpu, buses[G5_BRIDGE_MACIO]);
++    g5_connect_irqs(agp, ht, pic);
++    g5_init_pci_devices(machine, agp_bus, buses);
++
++    g5_init_nvram();
++    g5_init_fw_cfg(machine, &info);
++}
++
++static void powermac7_3_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    mc->desc = "Power Mac G5 (PowerMac7,3)";
++    mc->init = powermac7_3_init;
++    mc->block_default_type = IF_IDE;
++    /* A real one has two; the second is not started yet */
++    mc->max_cpus = 1;
++    mc->default_boot_order = "cd";
++    mc->default_display = "std";
++    mc->default_nic = "sungem";
++    mc->default_cpu_type = POWERPC_CPU_TYPE_NAME("970fx_v3.0");
++    mc->default_ram_id = "powermac7_3.ram";
++    mc->default_ram_size = 512 * MiB;
++    mc->ignore_boot_device_suffixes = true;
++}
++
++static const TypeInfo powermac7_3_types[] = {
++    {
++        .name = TYPE_POWERMAC7_3_MACHINE,
++        .parent = TYPE_MACHINE,
++        .class_init = powermac7_3_class_init,
++    },
++};
++
++DEFINE_TYPES(powermac7_3_types)
+diff --git a/include/hw/ppc/ppc.h b/include/hw/ppc/ppc.h
+index cb51d704c6..dae5428b4c 100644
+--- a/include/hw/ppc/ppc.h
++++ b/include/hw/ppc/ppc.h
+@@ -100,6 +100,7 @@ enum {
+     ARCH_MAC99,
+     ARCH_HEATHROW,
+     ARCH_MAC99_U3,
++    ARCH_POWERMAC7_3,
+ };
+ 
+ #define FW_CFG_PPC_WIDTH        (FW_CFG_ARCH_LOCAL + 0x00)
+-- 
+2.55.0
+

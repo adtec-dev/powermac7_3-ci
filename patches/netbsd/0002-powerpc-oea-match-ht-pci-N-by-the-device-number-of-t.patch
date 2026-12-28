@@ -1,0 +1,50 @@
+From 8e4b8dc68fbb654314817df86af509b2935bed64 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 13:17:52 +0000
+Subject: [PATCH 2/2] powerpc/oea: match /ht/pci@N by the device number of the
+ bridge
+
+The unit of pciN was compared with the address in the boot path.  On a
+PowerMac7,3 the SATA controller is on /ht/pci@7 and attaches as pci5, so
+the boot device was never found.
+---
+ sys/arch/powerpc/oea/ofw_autoconf.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/sys/arch/powerpc/oea/ofw_autoconf.c b/sys/arch/powerpc/oea/ofw_autoconf.c
+index 935816cc9..dd302bb93 100644
+--- a/sys/arch/powerpc/oea/ofw_autoconf.c
++++ b/sys/arch/powerpc/oea/ofw_autoconf.c
+@@ -49,6 +49,7 @@ __KERNEL_RCSID(0, "$NetBSD: ofw_autoconf.c,v 1.29 2025/11/10 02:20:47 macallan E
+ #include <sys/bus.h>
+ 
+ #include <dev/ofw/openfirm.h>
++#include <dev/ofw/ofw_pci.h>
+ #include <dev/marvell/marvellvar.h>
+ #include <dev/pci/pcireg.h>
+ #include <dev/pci/pcivar.h>
+@@ -507,6 +508,21 @@ ofw_device_register(device_t dev, void *aux)
+ 
+ 		if (addr != adev->adev_drv_data->drive)
+ 			return;
++	} else if (device_is_a(dev, "pci") &&
++		   device_is_a(device_parent(dev), "ibmcpc")) {
++		/*
++		 * The address in /ht/pci@7 is the device number of the
++		 * bridge.  Our unit number is unrelated to it.
++		 */
++		uint32_t reg;
++		int node = devhandle_to_of(device_handle(dev));
++
++		if (OF_getprop(node, "reg", &reg, sizeof(reg)) <
++		    (int)sizeof(reg))
++			return;
++		if (addr != OFW_PCI_PHYS_HI_DEVICE(reg) ||
++		    addr2 != OFW_PCI_PHYS_HI_FUNCTION(reg))
++			return;
+ 	} else if (device_is_a(dev, "pci")) {
+ 		if (addr != device_unit(dev))
+ 			return;
+-- 
+2.55.0
+

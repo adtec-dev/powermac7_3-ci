@@ -1,0 +1,303 @@
+From a70755779d82c8c43c42cb595864ebecd07a591a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 03:39:23 +0900
+Subject: [PATCH 09/11] hw/misc: Add the fan control unit of the Power Mac G5
+
+It has no public documentation. What is here is what the Linux and NetBSD
+drivers use.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/Kconfig      |   4 +
+ hw/misc/mac_fcu.c    | 238 +++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build  |   1 +
+ hw/misc/trace-events |   4 +
+ 4 files changed, 247 insertions(+)
+ create mode 100644 hw/misc/mac_fcu.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 685b7ff..1dcb162 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -64,6 +64,10 @@ config MAX78000_ICC
+ config MAX78000_TRNG
+     bool
+ 
++config MAC_FCU
++    bool
++    depends on I2C
++
+ config MOS6522
+     bool
+ 
+diff --git a/hw/misc/mac_fcu.c b/hw/misc/mac_fcu.c
+new file mode 100644
+index 0000000..f07f60f
+--- /dev/null
++++ b/hw/misc/mac_fcu.c
+@@ -0,0 +1,238 @@
++/*
++ * Fan control unit of the Power Mac G5 ("fcu")
++ *
++ * There is no public documentation. The registers are the ones the Linux
++ * (drivers/macintosh/windfarm_fcu_controls.c) and NetBSD
++ * (sys/arch/macppc/dev/fcu.c) drivers use. The address selects a register of
++ * one or two bytes, so neighbouring addresses do not overlap.
++ *
++ * A fan runs at the speed it is told to at once. The real unit turns all of
++ * them up when nobody talks to it for a while, which is not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_MAC_FCU "mac-fcu"
++OBJECT_DECLARE_SIMPLE_TYPE(MacFCUState, MAC_FCU)
++
++#define FCU_NUM_FANS        8
++
++#define FCU_REG_ID          0x00    /* 1: speeds are in 1/4 rpm, not 1/8 */
++#define FCU_REG_RPM_FAIL    0x0b
++#define FCU_REG_RPM_ACTIVE  0x0d
++#define FCU_REG_RPM_ENABLE  0x0e
++#define FCU_REG_RPM_BASE    0x10    /* set, and then measured, for each */
++#define FCU_REG_RPM_END     0x1f
++#define FCU_REG_PWM_FAIL    0x2b
++#define FCU_REG_PWM_ACTIVE  0x2d
++#define FCU_REG_PWM_ENABLE  0x2e
++#define FCU_REG_PWM_BASE    0x30    /* duty, and then the measured speed */
++#define FCU_REG_PWM_END     0x3f
++
++#define FCU_RPM_SHIFT       3
++
++/* Fans in the device tree of a PowerMac7,3: rpm0 to rpm6, pwm1 and pwm2 */
++#define FCU_RPM_FANS        0x7f
++#define FCU_PWM_FANS        0x06
++
++/* Not from a real machine: where the fans start, and what a full duty gives */
++#define FCU_RPM_DEFAULT     1000
++#define FCU_PWM_DEFAULT     0x80
++#define FCU_PWM_MAX_RPM     4000
++
++struct MacFCUState {
++    I2CSlave parent_obj;
++
++    uint16_t rpm[FCU_NUM_FANS];
++    uint8_t duty[FCU_NUM_FANS];
++    uint8_t rpm_enable;
++    uint8_t pwm_enable;
++
++    uint8_t reg;
++    uint8_t count;
++    uint8_t high;       /* first byte of a register of two */
++    uint16_t shift;     /* what is being read */
++};
++
++static uint16_t mac_fcu_get_rpm(MacFCUState *s)
++{
++    unsigned fan = (s->reg - FCU_REG_RPM_BASE) / 2;
++
++    return FCU_RPM_FANS & BIT(fan) ? s->rpm[fan] : 0;
++}
++
++static uint16_t mac_fcu_get_pwm(MacFCUState *s)
++{
++    unsigned fan = (s->reg - FCU_REG_PWM_BASE) / 2;
++
++    if (!(FCU_PWM_FANS & BIT(fan))) {
++        return 0;
++    }
++    if (s->reg & 1) {
++        return (s->duty[fan] * FCU_PWM_MAX_RPM / UINT8_MAX) << FCU_RPM_SHIFT;
++    }
++    return s->duty[fan] << 8;
++}
++
++/* A register of one byte is in the upper half */
++static uint16_t mac_fcu_get_reg(MacFCUState *s)
++{
++    switch (s->reg) {
++    case FCU_REG_ID:
++    case FCU_REG_RPM_FAIL:
++    case FCU_REG_PWM_FAIL:
++        return 0;
++    case FCU_REG_RPM_ACTIVE:
++        return FCU_RPM_FANS << 8;
++    case FCU_REG_PWM_ACTIVE:
++        return FCU_PWM_FANS << 8;
++    case FCU_REG_RPM_ENABLE:
++        return s->rpm_enable << 8;
++    case FCU_REG_PWM_ENABLE:
++        return s->pwm_enable << 8;
++    case FCU_REG_RPM_BASE ... FCU_REG_RPM_END:
++        return mac_fcu_get_rpm(s);
++    case FCU_REG_PWM_BASE ... FCU_REG_PWM_END:
++        return mac_fcu_get_pwm(s);
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: register 0x%02x\n", __func__, s->reg);
++        return 0;
++    }
++}
++
++static void mac_fcu_set_reg(MacFCUState *s, uint8_t val)
++{
++    trace_mac_fcu_write(s->reg, val);
++
++    switch (s->reg) {
++    case FCU_REG_RPM_ENABLE:
++        s->rpm_enable = val;
++        break;
++    case FCU_REG_PWM_ENABLE:
++        s->pwm_enable = val;
++        break;
++    case FCU_REG_RPM_BASE ... FCU_REG_RPM_END:
++        if (s->reg & 1) {
++            break;
++        }
++        if (s->count == 1) {
++            s->high = val;
++        } else if (s->count == 2) {
++            s->rpm[(s->reg - FCU_REG_RPM_BASE) / 2] = s->high << 8 | val;
++        }
++        break;
++    case FCU_REG_PWM_BASE ... FCU_REG_PWM_END:
++        if (!(s->reg & 1)) {
++            s->duty[(s->reg - FCU_REG_PWM_BASE) / 2] = val;
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: register 0x%02x\n", __func__, s->reg);
++        break;
++    }
++}
++
++static int mac_fcu_event(I2CSlave *i2c, enum i2c_event event)
++{
++    MacFCUState *s = MAC_FCU(i2c);
++
++    if (event == I2C_START_RECV) {
++        s->shift = mac_fcu_get_reg(s);
++        trace_mac_fcu_read(s->reg, s->shift);
++    }
++    if (event == I2C_START_RECV || event == I2C_START_SEND) {
++        s->count = 0;
++    }
++    return 0;
++}
++
++static uint8_t mac_fcu_recv(I2CSlave *i2c)
++{
++    MacFCUState *s = MAC_FCU(i2c);
++    uint8_t val = s->shift >> 8;
++
++    s->shift <<= 8;
++    return val;
++}
++
++static int mac_fcu_send(I2CSlave *i2c, uint8_t data)
++{
++    MacFCUState *s = MAC_FCU(i2c);
++
++    if (s->count == 0) {
++        s->reg = data;
++    } else {
++        mac_fcu_set_reg(s, data);
++    }
++    if (s->count < UINT8_MAX) {
++        s->count++;
++    }
++    return 0;
++}
++
++static void mac_fcu_reset_hold(Object *obj, ResetType type)
++{
++    MacFCUState *s = MAC_FCU(obj);
++    int i;
++
++    for (i = 0; i < FCU_NUM_FANS; i++) {
++        s->rpm[i] = FCU_RPM_DEFAULT << FCU_RPM_SHIFT;
++        s->duty[i] = FCU_PWM_DEFAULT;
++    }
++    s->rpm_enable = 0;
++    s->pwm_enable = 0;
++    s->reg = 0;
++    s->count = 0;
++    s->high = 0;
++    s->shift = 0;
++}
++
++static const VMStateDescription vmstate_mac_fcu = {
++    .name = TYPE_MAC_FCU,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, MacFCUState),
++        VMSTATE_UINT16_ARRAY(rpm, MacFCUState, FCU_NUM_FANS),
++        VMSTATE_UINT8_ARRAY(duty, MacFCUState, FCU_NUM_FANS),
++        VMSTATE_UINT8(rpm_enable, MacFCUState),
++        VMSTATE_UINT8(pwm_enable, MacFCUState),
++        VMSTATE_UINT8(reg, MacFCUState),
++        VMSTATE_UINT8(count, MacFCUState),
++        VMSTATE_UINT8(high, MacFCUState),
++        VMSTATE_UINT16(shift, MacFCUState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void mac_fcu_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    dc->desc = "Power Mac G5 fan control unit";
++    dc->vmsd = &vmstate_mac_fcu;
++    RESETTABLE_CLASS(oc)->phases.hold = mac_fcu_reset_hold;
++    k->event = mac_fcu_event;
++    k->recv = mac_fcu_recv;
++    k->send = mac_fcu_send;
++}
++
++static const TypeInfo mac_fcu_types[] = {
++    {
++        .name = TYPE_MAC_FCU,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(MacFCUState),
++        .class_init = mac_fcu_class_init,
++    },
++};
++
++DEFINE_TYPES(mac_fcu_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 7a071af..f156943 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -20,6 +20,7 @@ system_ss.add(when: 'CONFIG_ARM11SCU', if_true: files('arm11scu.c'))
+ system_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m_ras.c'))
+ 
+ # Mac devices
++system_ss.add(when: 'CONFIG_MAC_FCU', if_true: files('mac_fcu.c'))
+ system_ss.add(when: 'CONFIG_MOS6522', if_true: files('mos6522.c'))
+ stub_ss.add(files('mos6522-stub.c'))
+ system_ss.add(when: 'CONFIG_DJMEMC', if_true: files('djmemc.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 6c425ce..924b375 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -474,3 +474,7 @@ restore_host_x86_igvm(void) ""
+ # tt_atlantis_prcm.c
+ tt_atlantis_prcm_read(uint32_t domain, uint64_t offset, uint64_t data) "domain 0x%02x offset 0x%" PRIx64 " data 0x%" PRIx64
+ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 0x%02x offset 0x%" PRIx64 " data 0x%" PRIx64
++
++# mac_fcu.c
++mac_fcu_read(uint8_t reg, uint16_t val) "reg 0x%02x -> 0x%04x"
++mac_fcu_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+-- 
+2.54.0 (Apple Git-157)
+

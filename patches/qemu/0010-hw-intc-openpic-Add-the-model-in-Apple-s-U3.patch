@@ -1,0 +1,52 @@
+From 978ae479979bdfb55979e921417ec80468c32f1a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 03:39:23 +0900
+Subject: [PATCH 10/11] hw/intc/openpic: Add the model in Apple's U3
+
+It differs from the one in the I/O chips in that its registers are big
+endian. How many sources it has is not known; a PowerMac7,3 uses two.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/intc/openpic.c        | 5 ++++-
+ include/hw/ppc/openpic.h | 1 +
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
+index 8e9b601..c708e9a 100644
+--- a/hw/intc/openpic.c
++++ b/hw/intc/openpic.c
+@@ -1571,6 +1571,7 @@ static void openpic_realize(DeviceState *dev, Error **errp)
+ 
+     case OPENPIC_MODEL_KEYLARGO:
+     case OPENPIC_MODEL_K2:
++    case OPENPIC_MODEL_U3:
+         opp->nb_irqs = opp->model == OPENPIC_MODEL_K2 ? K2_MAX_EXT
+                                                       : KEYLARGO_MAX_EXT;
+         opp->vid = VID_REVISION_1_2;
+@@ -1590,7 +1591,9 @@ static void openpic_realize(DeviceState *dev, Error **errp)
+             return;
+         }
+ 
+-        map_list(opp, list_le, &list_count);
++        /* The one in U3 has "big-endian" in the device tree */
++        map_list(opp, opp->model == OPENPIC_MODEL_U3 ? list_be : list_le,
++                 &list_count);
+         break;
+     }
+ 
+diff --git a/include/hw/ppc/openpic.h b/include/hw/ppc/openpic.h
+index f611a51..1640b91 100644
+--- a/include/hw/ppc/openpic.h
++++ b/include/hw/ppc/openpic.h
+@@ -25,6 +25,7 @@ typedef struct IrqLines { qemu_irq irq[OPENPIC_OUTPUT_NB]; } IrqLines;
+ #define OPENPIC_MODEL_FSL_MPIC_42 2
+ #define OPENPIC_MODEL_KEYLARGO    3
+ #define OPENPIC_MODEL_K2          4
++#define OPENPIC_MODEL_U3          5
+ 
+ #define OPENPIC_MAX_SRC     256
+ #define OPENPIC_MAX_TMR     4
+-- 
+2.54.0 (Apple Git-157)
+

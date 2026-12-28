@@ -1,0 +1,113 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - patches/qemu/**
+      - patches/openbios/**
+      - tests/**
+      - .github/workflows/build.yml
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  openbios:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy gcc-powerpc-linux-gnu xsltproc fcode-utils
+      - name: patch
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git clone -q https://github.com/openbios/openbios.git
+          cd openbios
+          git checkout -q e5ac46d
+          git am -q --keep-cr ../patches/openbios/*.patch
+      - name: build
+        run: |
+          cd openbios
+          CROSS_COMPILE=powerpc-linux-gnu- ./config/scripts/switch-arch qemu-ppc
+          make V=1 build-verbose > ../build.log 2>&1 || { tail -40 ../build.log; exit 1; }
+          grep -nE 'u3\.c.*(warning|error)' ../build.log || echo "no warnings in u3.c"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbios
+          path: openbios/obj-ppc/openbios-qemu.elf
+
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BASE: 90f510207ed9b3dbef2ac81bd89fcbe0e8b07093
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build meson pkg-config libglib2.0-dev \
+              libpixman-1-dev libfdt-dev libslirp-dev flex bison ccache python3-venv
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+      - name: patch
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git init -q qemu
+          cd qemu
+          git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
+          git checkout -q FETCH_HEAD
+          git am -q ../patches/qemu/*.patch
+          ./scripts/checkpatch.pl $BASE.. | tail -30 || true
+      - name: build
+        run: |
+          mkdir qemu/build && cd qemu/build
+          ../configure --target-list=ppc64-softmmu --cc='ccache gcc' \
+              --enable-werror --enable-ubsan --enable-asan --disable-docs \
+              --disable-tools --disable-user
+          ninja qemu-system-ppc64
+          ccache -s | head -5
+      - name: I2C test
+        run: python3 tests/u3_i2c.py qemu/build/qemu-system-ppc64
+      - name: mac99 still starts
+        run: |
+          echo quit | timeout 60 qemu/build/qemu-system-ppc64 -M mac99 \
+              -L qemu/pc-bios -display none -serial none -monitor stdio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu
+          path: |
+            qemu/build/qemu-system-ppc64
+            qemu/pc-bios/*.bin
+            qemu/pc-bios/*.ndrv
+            qemu/pc-bios/openbios-ppc
+
+  firmware:
+    needs: [openbios, qemu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy libglib2.0-0t64 libpixman-1-0 libfdt1 \
+              libslirp0 libasan8 libubsan1
+      - uses: actions/download-artifact@v4
+      - name: device tree
+        run: |
+          find openbios qemu -type f | head -20
+          chmod +x qemu/build/qemu-system-ppc64
+          python3 tests/openbios.py qemu/build/qemu-system-ppc64 \
+              openbios/openbios-qemu.elf qemu/pc-bios

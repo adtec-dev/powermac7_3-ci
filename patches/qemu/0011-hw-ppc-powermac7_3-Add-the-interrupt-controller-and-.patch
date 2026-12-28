@@ -1,0 +1,235 @@
+From d6c0340b5e72dc0baa3ecd0af60619a0f4770196 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 03:39:23 +0900
+Subject: [PATCH 11/11] hw/ppc/powermac7_3: Add the interrupt controller and
+ the I2C bus of U3
+
+With the temperature sensors, the calibration data of the processor and the
+fan control unit that are on the bus.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |   8 +++
+ hw/ppc/powermac7_3.c | 131 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 134 insertions(+), 5 deletions(-)
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index cc76c94..b744b68 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -156,11 +156,19 @@ config POWERMAC7_3
+     imply SUNGEM
+     imply TEST_DEVICES
+     imply USB_OHCI_PCI
++    select AD7417
++    select AT24C
++    select DS1631
+     select IDE_K2
++    select KEYWEST_I2C
++    select MAC_FCU
+     select MACIO
+     select MACIO_GPIO
+     select MAC_PMU
+     select UNIN_PCI
++    select MAX6690
++    select OPENPIC
++    select TMP105
+     select U3_HT
+     select FW_CFG_PPC
+ 
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index d79c111..953e0ab 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -19,8 +19,11 @@
+ #include "hw/core/loader.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "hw/i2c/keywest_i2c.h"
+ #include "hw/ide/k2.h"
+ #include "hw/misc/macio/macio.h"
++#include "hw/nvram/eeprom_at24c.h"
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/nvram/mac_nvram.h"
+ #include "hw/pci-host/u3_ht.h"
+@@ -30,6 +33,7 @@
+ #include "hw/pci/pci_ids.h"
+ #include "hw/ppc/openpic.h"
+ #include "hw/ppc/ppc.h"
++#include "hw/sensor/tmp105.h"
+ #include "hw/usb/usb.h"
+ #include "net/net.h"
+ #include "system/reset.h"
+@@ -60,6 +64,12 @@
+ #define G5_HT_SELF_BASE     0xf8070000
+ 
+ #define G5_U3_BASE          0xf8000000
++#define G5_U3_I2C_BASE      0xf8001000
++#define G5_U3_MPIC_BASE     0xf8040000
++/* Of the interrupt controller in U3 */
++#define G5_U3_I2C_IRQ       0
++/* And its output, to the one in K2 */
++#define G5_U3_MPIC_IRQ      0x38
+ #define G5_NVRAM_BASE       0xfff04000
+ #define G5_PROM_BASE        0xfff00000
+ #define G5_PROM_SIZE        (1 * MiB)
+@@ -481,12 +491,114 @@ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
+     qemu_register_boot_set(g5_boot_set, fw_cfg);
+ }
+ 
++/*
++ * What is on the I2C buses of U3. The first is the one with the addresses
++ * below 0x100 in the device tree, which are those of the first byte sent.
++ * Missing, because it is not known what they do: the clock chip (0xd4), the
++ * two PCA9556 for the voltage of the CPUs (0x30 and 0x32) and "cereal"
++ * (0xc0 on the second bus).
++ */
++#define G5_I2C_ADDR_DRIVE_BAY   (0x94 >> 1)
++#define G5_I2C_ADDR_INLET       (0x96 >> 1)
++#define G5_I2C_ADDR_BACKSIDE    (0x98 >> 1)
++#define G5_I2C_ADDR_FCU         (0x5e >> 1)     /* on the second bus */
++#define G5_I2C_ADDR_CPU_ADC     (0x58 >> 1)
++#define G5_I2C_ADDR_CPUID       (0xa0 >> 1)
++
++#define G5_CPUID_ROM_SIZE       (32 * KiB)      /* 24256 */
++
++/*
++ * The calibration data of a CPU, as in "cpuid" in the device tree of a real
++ * machine. The fans, sensors and the control loop take their limits from it.
++ * It is at the start of the EEPROM here; where it is in a real one is not
++ * known. The serial numbers are left out, and the checksums do not cover that.
++ */
++static const uint8_t g5_cpuid[] = {
++    0x6f, 0xa0, 0x0f, 0x09, 0x00, 0x01, 0x06, 0xf4,
++    0x45, 0x46, 0x43, 0xff, 0x01, 0x82, 0x23, 0x9b,
++    0x12, 0xa0, 0x5f, 0x20, 0x23, 0x15, 0x05, 0x07,
++    0x11, 0x16, 0x17, 0x04, 0x83, 0x02, 0x03, 0xff,
++    0x0e, 0xe6, 0xb2, 0x80, 0x00, 0xff, 0xff, 0x0f,
++    0x56, 0x58, 0x64, 0x06, 0x00, 0xa0, 0x00, 0x00,
++    0x00, 0x01, 0x5c, 0x28, 0x09, 0x60, 0x00, 0x00,
++    0xac, 0xcc, 0x9c, 0xcc, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xa2, 0x98, 0xf6, 0x40,
++    0x00, 0x0f, 0x8b, 0x18, 0x01, 0x2c, 0x0c, 0x80,
++    0x01, 0x2c, 0x0c, 0x80, 0x04, 0xe2, 0x0c, 0x80,
++    0x04, 0xe2, 0x0c, 0x80, 0x45, 0x46, 0x43, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0x13, 0x88, 0x12, 0x28, 0x89, 0xc7, 0x29, 0x69,
++};
++
++/* The temperatures and the rest are ordinary ones, not measured ones */
++static void g5_init_sensors(I2CBus *bus)
++{
++    I2CSlave *dev;
++
++    /* A DS1775 has the registers of this one; see powermac7_3_reset() */
++    i2c_slave_create_simple(bus, TYPE_TMP105, G5_I2C_ADDR_DRIVE_BAY);
++    dev = i2c_slave_create_simple(bus, "ds1631", G5_I2C_ADDR_INLET);
++    object_property_set_int(OBJECT(dev), "temperature", 25000, &error_abort);
++    dev = i2c_slave_create_simple(bus, "max6690", G5_I2C_ADDR_BACKSIDE);
++    object_property_set_int(OBJECT(dev), "temperature0", 40000, &error_abort);
++    object_property_set_int(OBJECT(dev), "temperature1", 50000, &error_abort);
++}
++
++static void g5_init_cpu_card(I2CBus *bus)
++{
++    I2CSlave *dev;
++
++    at24c_eeprom_init_rom(bus, G5_I2C_ADDR_CPUID, G5_CPUID_ROM_SIZE,
++                          g5_cpuid, sizeof(g5_cpuid));
++
++    dev = i2c_slave_create_simple(bus, "ad7417", G5_I2C_ADDR_CPU_ADC);
++    object_property_set_int(OBJECT(dev), "temperature", 35000, &error_abort);
++    /* With the scales in Linux's windfarm_ad7417_sensor.c, these are */
++    object_property_set_int(OBJECT(dev), "ain1", 529, &error_abort); /* 45C */
++    object_property_set_int(OBJECT(dev), "ain2", 410, &error_abort); /* 5A */
++    object_property_set_int(OBJECT(dev), "ain3", 512, &error_abort); /* 1.25V */
++    object_property_set_int(OBJECT(dev), "ain4", 328, &error_abort); /* 40A */
++}
++
++static void g5_init_u3(DeviceState *k2_pic)
++{
++    DeviceState *mpic = qdev_new(TYPE_OPENPIC);
++    SysBusDevice *sbd;
++    KeywestI2CState *i2c;
++
++    sbd = SYS_BUS_DEVICE(qdev_new(TYPE_UNI_NORTH));
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, G5_U3_BASE);
++
++    qdev_prop_set_uint32(mpic, "model", OPENPIC_MODEL_U3);
++    sbd = SYS_BUS_DEVICE(mpic);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, G5_U3_MPIC_BASE);
++    sysbus_connect_irq(sbd, OPENPIC_OUTPUT_INT,
++                       qdev_get_gpio_in(k2_pic, G5_U3_MPIC_IRQ));
++
++    i2c = KEYWEST_I2C(qdev_new(TYPE_KEYWEST_I2C));
++    sbd = SYS_BUS_DEVICE(i2c);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, G5_U3_I2C_BASE);
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(mpic, G5_U3_I2C_IRQ));
++
++    g5_init_sensors(i2c->bus[0]);
++    g5_init_cpu_card(i2c->bus[0]);
++    i2c_slave_create_simple(i2c->bus[1], "mac-fcu", G5_I2C_ADDR_FCU);
++}
++
+ static void powermac7_3_init(MachineState *machine)
+ {
+     PCIBus *buses[G5_NUM_BRIDGES] = { };
+     G5BootInfo info = { };
+     DeviceState *agp, *ht, *pic;
+-    SysBusDevice *u3;
+     PCIBus *agp_bus;
+     PowerPCCPU *cpu;
+ 
+@@ -503,13 +615,10 @@ static void powermac7_3_init(MachineState *machine)
+         g5_find_boot_device(machine, &info);
+     }
+ 
+-    u3 = SYS_BUS_DEVICE(qdev_new(TYPE_UNI_NORTH));
+-    sysbus_realize_and_unref(u3, &error_fatal);
+-    sysbus_mmio_map(u3, 0, G5_U3_BASE);
+-
+     agp_bus = g5_init_agp(&agp);
+     g5_init_ht(&ht, buses);
+     pic = g5_init_macio(cpu, buses[G5_BRIDGE_MACIO]);
++    g5_init_u3(pic);
+     g5_connect_irqs(agp, ht, pic);
+     g5_init_disks(buses, pic);
+     g5_init_pci_devices(machine, agp_bus, buses);
+@@ -518,12 +627,24 @@ static void powermac7_3_init(MachineState *machine)
+     g5_init_fw_cfg(machine, &info);
+ }
+ 
++/* Unlike the other sensors, a TMP105 goes back to 0 degrees at a reset */
++static void powermac7_3_reset(MachineState *machine, ResetType type)
++{
++    Object *drive_bay = object_resolve_path_type("", TYPE_TMP105, NULL);
++
++    qemu_devices_reset(type);
++    if (drive_bay) {
++        object_property_set_int(drive_bay, "temperature", 30000, &error_abort);
++    }
++}
++
+ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+ 
+     mc->desc = "Power Mac G5 (PowerMac7,3)";
+     mc->init = powermac7_3_init;
++    mc->reset = powermac7_3_reset;
+     mc->block_default_type = IF_IDE;
+     /* A real one has two; the second is not started yet */
+     mc->max_cpus = 1;
+-- 
+2.54.0 (Apple Git-157)
+

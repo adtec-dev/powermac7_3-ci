@@ -1,0 +1,455 @@
+From a2fb3c2c440119f00f6a30578f2f01abe269ca44 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 10:55:38 +0000
+Subject: [PATCH 1/6] hw/pci-host: Add the HyperTransport side of Apple's U3
+
+A Power Mac G5 has its I/O on a HyperTransport bus behind U3, with the
+PCI buses of K2 and of an AMD-8131 as bridges on it.  The mac99 machine
+puts everything on the AGP bus instead.
+
+There is no manual for U3.  Configuration space is where the device tree
+of a PowerMac7,3 has it and is laid out as Linux uses it.  Every slot
+behind a bridge has one interrupt source, given by the board.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/pci-host/Kconfig         |   4 +
+ hw/pci-host/meson.build     |   1 +
+ hw/pci-host/u3_ht.c         | 303 ++++++++++++++++++++++++++++++++++++
+ include/hw/pci-host/u3_ht.h |  61 ++++++++
+ include/hw/pci/pci_ids.h    |   7 +
+ 5 files changed, 376 insertions(+)
+ create mode 100644 hw/pci-host/u3_ht.c
+ create mode 100644 include/hw/pci-host/u3_ht.h
+
+diff --git a/hw/pci-host/Kconfig b/hw/pci-host/Kconfig
+index bda6e161f1..c07cdd3730 100644
+--- a/hw/pci-host/Kconfig
++++ b/hw/pci-host/Kconfig
+@@ -29,6 +29,10 @@ config UNIN_PCI
+     select DEC_PCI
+     select OPENPIC
+ 
++config U3_HT
++    bool
++    select PCI
++
+ config PPCE500_PCI
+     select PCI
+     bool
+diff --git a/hw/pci-host/meson.build b/hw/pci-host/meson.build
+index 3217e7e912..2adddf957c 100644
+--- a/hw/pci-host/meson.build
++++ b/hw/pci-host/meson.build
+@@ -21,6 +21,7 @@ pci_ss.add(when: 'CONFIG_RAVEN_PCI', if_true: files('raven.c'))
+ pci_ss.add(when: 'CONFIG_GRACKLE_PCI', if_true: files('grackle.c'))
+ # NewWorld PowerMac
+ pci_ss.add(when: 'CONFIG_UNIN_PCI', if_true: files('uninorth.c'))
++pci_ss.add(when: 'CONFIG_U3_HT', if_true: files('u3_ht.c'))
+ # PowerPC E500 boards
+ pci_ss.add(when: 'CONFIG_PPCE500_PCI', if_true: files('ppce500.c'))
+ # AmigaOne
+diff --git a/hw/pci-host/u3_ht.c b/hw/pci-host/u3_ht.c
+new file mode 100644
+index 0000000000..c1f5a389ee
+--- /dev/null
++++ b/hw/pci-host/u3_ht.c
+@@ -0,0 +1,303 @@
++/*
++ * Apple U3 HyperTransport host bridge and the PCI bridges behind it
++ *
++ * There is no public manual for U3.  The register layout is the one the
++ * Open Firmware of a PowerMac7,3 describes in /ht ("reg" is f2000000/2800000
++ * and f8070000/1000), used the way Linux does in
++ * arch/powerpc/platforms/powermac/pci.c.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/pci_ids.h"
++#include "hw/pci-host/u3_ht.h"
++#include "migration/vmstate.h"
++
++#define TYPE_U3_HT_PCI "u3-ht"
++
++/* Set for a type 1 cycle, which carries a bus number */
++#define U3_HT_CFG_TYPE1     0x01000000
++
++/*
++ * Which 256MB regions go to HyperTransport, from the top bit down, as Linux
++ * reads it in setup_u3_ht().  Only the regions at 0x80000000 and 0x90000000
++ * have been seen in use on a PowerMac7,3, so only those are set.
++ */
++#define U3_HT_DECODE        0x20
++#define U3_HT_DECODE_VALUE  0x000000c0
++
++/*
++ * The offset is devfn << 8 | reg for a device on the HT bus itself, and
++ * type 1 | bus << 16 | devfn << 8 | reg for one behind a bridge.  The host
++ * bridge does not answer here, it has registers of its own.
++ */
++static bool u3_ht_config_valid(hwaddr addr)
++{
++    if (addr & U3_HT_CFG_TYPE1) {
++        return extract32(addr, 16, 8) != 0;
++    }
++    return extract32(addr, 16, 8) == 0 && extract32(addr, 8, 8) != 0;
++}
++
++static uint64_t u3_ht_config_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PCIHostState *phb = opaque;
++
++    if (!u3_ht_config_valid(addr)) {
++        return ~0ULL;
++    }
++    return pci_data_read(phb->bus, addr & ~U3_HT_CFG_TYPE1, size);
++}
++
++static void u3_ht_config_write(void *opaque, hwaddr addr, uint64_t val,
++                               unsigned size)
++{
++    PCIHostState *phb = opaque;
++
++    if (u3_ht_config_valid(addr)) {
++        pci_data_write(phb->bus, addr & ~U3_HT_CFG_TYPE1, val, size);
++    }
++}
++
++static const MemoryRegionOps u3_ht_config_ops = {
++    .read = u3_ht_config_read,
++    .write = u3_ht_config_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++/*
++ * The bridge's own configuration registers, big endian and with the register
++ * number shifted left by two.  They take up the first 1KB.
++ */
++static uint64_t u3_ht_self_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PCIHostState *phb = opaque;
++
++    if (addr >= PCI_CONFIG_SPACE_SIZE << 2) {
++        return 0;
++    }
++    return pci_data_read(phb->bus, addr >> 2, size);
++}
++
++static void u3_ht_self_write(void *opaque, hwaddr addr, uint64_t val,
++                             unsigned size)
++{
++    PCIHostState *phb = opaque;
++
++    if (addr < PCI_CONFIG_SPACE_SIZE << 2) {
++        pci_data_write(phb->bus, addr >> 2, val, size);
++    }
++}
++
++static const MemoryRegionOps u3_ht_self_ops = {
++    .read = u3_ht_self_read,
++    .write = u3_ht_self_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++/* The bridges have already turned the pin into an interrupt source */
++static int u3_ht_map_irq(PCIDevice *dev, int irq)
++{
++    return IS_PCI_BRIDGE(dev) ? irq : U3_HT_IRQ_NONE;
++}
++
++static void u3_ht_set_irq(void *opaque, int irq, int level)
++{
++    U3HTState *s = opaque;
++
++    if (irq != U3_HT_IRQ_NONE) {
++        qemu_set_irq(s->irqs[irq], level);
++    }
++}
++
++static void u3_ht_host_realize(DeviceState *dev, Error **errp)
++{
++    U3HTState *s = U3_HT_HOST_BRIDGE(dev);
++    PCIHostState *phb = PCI_HOST_BRIDGE(dev);
++
++    phb->bus = pci_register_root_bus(dev, NULL, u3_ht_set_irq, u3_ht_map_irq,
++                                     s, &s->pci_mem, &s->pci_io, 0,
++                                     U3_HT_NUM_IRQS + 1, TYPE_PCI_BUS);
++    pci_create_simple(phb->bus, PCI_DEVFN(0, 0), TYPE_U3_HT_PCI);
++}
++
++static void u3_ht_host_init(Object *obj)
++{
++    U3HTState *s = U3_HT_HOST_BRIDGE(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->config, obj, &u3_ht_config_ops, s,
++                          "u3-ht-config", U3_HT_CONFIG_SIZE);
++    memory_region_init_io(&s->self, obj, &u3_ht_self_ops, s,
++                          "u3-ht-self", U3_HT_SELF_SIZE);
++    memory_region_init_io(&s->pci_io, obj, &unassigned_io_ops, s,
++                          "u3-ht-io", U3_HT_IO_SIZE);
++    memory_region_init(&s->pci_mem, obj, "u3-ht-mem", 4 * GiB);
++    memory_region_init_alias(&s->mem_window, obj, "u3-ht-mem-window",
++                             &s->pci_mem, U3_HT_MEM_BASE, U3_HT_MEM_SIZE);
++
++    /* In the order of the U3_HT_MMIO_* numbers */
++    sysbus_init_mmio(sbd, &s->config);
++    sysbus_init_mmio(sbd, &s->self);
++    sysbus_init_mmio(sbd, &s->pci_io);
++    sysbus_init_mmio(sbd, &s->mem_window);
++
++    qdev_init_gpio_out(DEVICE(obj), s->irqs, ARRAY_SIZE(s->irqs));
++}
++
++static void u3_ht_host_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = u3_ht_host_realize;
++    dc->fw_name = "ht";
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++}
++
++static void u3_ht_pci_realize(PCIDevice *dev, Error **errp)
++{
++    pci_set_long(dev->config + U3_HT_DECODE, U3_HT_DECODE_VALUE);
++}
++
++static void u3_ht_pci_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    k->realize = u3_ht_pci_realize;
++    k->vendor_id = PCI_VENDOR_ID_APPLE;
++    k->device_id = PCI_DEVICE_ID_APPLE_U3_HT;
++    k->class_id = PCI_CLASS_BRIDGE_HOST;
++    dc->vmsd = &vmstate_pci_device;
++    /* Of no use without the host bridge it is a part of */
++    dc->user_creatable = false;
++}
++
++/*
++ * Each slot has one interrupt source of its own, whatever the pin: the
++ * "interrupt-map-mask" of these bridges leaves the pin out.
++ */
++static int ht_pci_bridge_map_irq(PCIDevice *dev, int pin)
++{
++    HTPCIBridge *s = HT_PCI_BRIDGE(pci_get_bus(dev)->parent_dev);
++
++    return s->slot_irq[PCI_SLOT(dev->devfn)];
++}
++
++void ht_pci_bridge_set_slot_irq(HTPCIBridge *s, int slot, int irq)
++{
++    assert(slot >= 0 && slot < PCI_SLOT_MAX);
++    assert(irq >= 0 && irq < U3_HT_NUM_IRQS);
++    s->slot_irq[slot] = irq;
++}
++
++static void ht_pci_bridge_realize(PCIDevice *dev, Error **errp)
++{
++    HTPCIBridge *s = HT_PCI_BRIDGE(dev);
++
++    if (s->device_id) {
++        pci_config_set_device_id(dev->config, s->device_id);
++    }
++    pci_bridge_map_irq(PCI_BRIDGE(dev), NULL, ht_pci_bridge_map_irq);
++    pci_bridge_initfn(dev, TYPE_PCI_BUS);
++}
++
++static void ht_pci_bridge_init(Object *obj)
++{
++    HTPCIBridge *s = HT_PCI_BRIDGE(obj);
++
++    memset(s->slot_irq, U3_HT_IRQ_NONE, sizeof(s->slot_irq));
++}
++
++static void ht_pci_bridge_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    k->realize = ht_pci_bridge_realize;
++    k->exit = pci_bridge_exitfn;
++    k->config_write = pci_bridge_write_config;
++    dc->vmsd = &vmstate_pci_device;
++    /* The interrupt wiring is the board's to give */
++    dc->user_creatable = false;
++    device_class_set_legacy_reset(dc, pci_bridge_reset);
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++}
++
++/* K2 holds five of these, with device IDs from 0x45 to 0x49 */
++static const Property k2_pci_bridge_props[] = {
++    DEFINE_PROP_UINT16("device-id", HTPCIBridge, device_id,
++                       PCI_DEVICE_ID_APPLE_K2_PCI1),
++};
++
++static void k2_pci_bridge_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->vendor_id = PCI_VENDOR_ID_APPLE;
++    k->device_id = PCI_DEVICE_ID_APPLE_K2_PCI1;
++    device_class_set_props(DEVICE_CLASS(klass), k2_pci_bridge_props);
++}
++
++static void amd8131_pci_bridge_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->vendor_id = PCI_VENDOR_ID_AMD;
++    k->device_id = PCI_DEVICE_ID_AMD_8131_BRIDGE;
++    k->revision = 0x12;
++}
++
++static const TypeInfo u3_ht_types[] = {
++    {
++        .name = TYPE_U3_HT_HOST_BRIDGE,
++        .parent = TYPE_PCI_HOST_BRIDGE,
++        .instance_size = sizeof(U3HTState),
++        .instance_init = u3_ht_host_init,
++        .class_init = u3_ht_host_class_init,
++    },
++    {
++        .name = TYPE_U3_HT_PCI,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(PCIDevice),
++        .class_init = u3_ht_pci_class_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    },
++    {
++        .name = TYPE_HT_PCI_BRIDGE,
++        .parent = TYPE_PCI_BRIDGE,
++        .instance_size = sizeof(HTPCIBridge),
++        .instance_init = ht_pci_bridge_init,
++        .class_init = ht_pci_bridge_class_init,
++        .abstract = true,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    },
++    {
++        .name = TYPE_K2_PCI_BRIDGE,
++        .parent = TYPE_HT_PCI_BRIDGE,
++        .class_init = k2_pci_bridge_class_init,
++    },
++    {
++        .name = TYPE_AMD8131_PCI_BRIDGE,
++        .parent = TYPE_HT_PCI_BRIDGE,
++        .class_init = amd8131_pci_bridge_class_init,
++    },
++};
++
++DEFINE_TYPES(u3_ht_types)
+diff --git a/include/hw/pci-host/u3_ht.h b/include/hw/pci-host/u3_ht.h
+new file mode 100644
+index 0000000000..4b753ad966
+--- /dev/null
++++ b/include/hw/pci-host/u3_ht.h
+@@ -0,0 +1,61 @@
++/*
++ * Apple U3 HyperTransport host bridge and the PCI bridges behind it
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_PCI_HOST_U3_HT_H
++#define HW_PCI_HOST_U3_HT_H
++
++#include "hw/pci/pci_bridge.h"
++#include "hw/pci/pci_host.h"
++#include "qom/object.h"
++
++#define TYPE_U3_HT_HOST_BRIDGE "u3-ht-pcihost"
++OBJECT_DECLARE_SIMPLE_TYPE(U3HTState, U3_HT_HOST_BRIDGE)
++
++/* The sources of the MPIC in K2, and one line for slots wired to none */
++#define U3_HT_NUM_IRQS      64
++#define U3_HT_IRQ_NONE      U3_HT_NUM_IRQS
++
++/* The sysbus MMIO regions */
++enum {
++    U3_HT_MMIO_CONFIG,
++    U3_HT_MMIO_SELF,
++    U3_HT_MMIO_IO,
++    U3_HT_MMIO_MEM,
++};
++
++#define U3_HT_CONFIG_SIZE   0x02000000
++#define U3_HT_SELF_SIZE     0x1000
++#define U3_HT_IO_SIZE       0x00400000
++#define U3_HT_MEM_BASE      0x80000000
++#define U3_HT_MEM_SIZE      0x20000000
++
++struct U3HTState {
++    PCIHostState parent_obj;
++
++    qemu_irq irqs[U3_HT_NUM_IRQS];
++    MemoryRegion config;
++    MemoryRegion self;
++    MemoryRegion pci_mem;
++    MemoryRegion pci_io;
++    MemoryRegion mem_window;
++};
++
++#define TYPE_HT_PCI_BRIDGE "ht-pci-bridge"
++OBJECT_DECLARE_SIMPLE_TYPE(HTPCIBridge, HT_PCI_BRIDGE)
++
++#define TYPE_K2_PCI_BRIDGE "k2-pci-bridge"
++#define TYPE_AMD8131_PCI_BRIDGE "amd8131-pci-bridge"
++
++struct HTPCIBridge {
++    PCIBridge parent_obj;
++
++    uint16_t device_id;
++    uint8_t slot_irq[PCI_SLOT_MAX];
++};
++
++void ht_pci_bridge_set_slot_irq(HTPCIBridge *s, int slot, int irq);
++
++#endif
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 477609ed62..3e212b9def 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -183,6 +183,7 @@
+ #define PCI_VENDOR_ID_AMD                0x1022
+ #define PCI_DEVICE_ID_AMD_LANCE          0x2000
+ #define PCI_DEVICE_ID_AMD_SCSI           0x2020
++#define PCI_DEVICE_ID_AMD_8131_BRIDGE    0x7450
+ 
+ #define PCI_VENDOR_ID_HP                 0x103c
+ 
+@@ -194,6 +195,12 @@
+ 
+ #define PCI_VENDOR_ID_APPLE              0x106b
+ #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
++#define PCI_DEVICE_ID_APPLE_K2_PCI1      0x0045
++#define PCI_DEVICE_ID_APPLE_K2_PCI2      0x0046
++#define PCI_DEVICE_ID_APPLE_K2_PCI3      0x0047
++#define PCI_DEVICE_ID_APPLE_K2_PCI4      0x0048
++#define PCI_DEVICE_ID_APPLE_K2_PCI5      0x0049
++#define PCI_DEVICE_ID_APPLE_U3_HT        0x004a
+ #define PCI_DEVICE_ID_APPLE_U3_AGP       0x004b
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_VIRTIO_BLK   0x1a00
+-- 
+2.55.0
+

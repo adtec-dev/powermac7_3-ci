@@ -1,0 +1,843 @@
+From d581238a5e8d9f45949d3eac50416ddb24e41f55 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 10:55:45 +0000
+Subject: [PATCH 1/4] ppc: Add the Power Mac G5 (PowerMac7,3)
+
+U3 has two PCI buses, AGP and HyperTransport, so scan both and leave the
+one with the boot devices in "arch".  Configuration space of the second
+is mapped as a whole, and the registers of its host bridge must not be
+sized as if they were BARs.
+
+mac-io is behind a bridge there.  Its window was closed until the bus had
+been scanned, so the serial port was set up into nothing; keep it open
+meanwhile, as is already done for I/O ports.
+
+The bus numbers, windows and interrupt maps have the form they have in
+the device tree of a real machine.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c      | 104 +++++++++++++-
+ drivers/macio.c           |  29 ++++
+ drivers/pci.c             | 277 ++++++++++++++++++++++++++++++--------
+ drivers/pci_database.c    |  44 +++++-
+ drivers/pci_database.h    |   1 +
+ include/arch/ppc/pci.h    |  53 ++++++++
+ include/drivers/drivers.h |   1 +
+ include/drivers/pci.h     |  22 +++
+ 8 files changed, 471 insertions(+), 60 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index 31c304b..f926d69 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -74,6 +74,7 @@ enum {
+     ARCH_MAC99,
+     ARCH_HEATHROW,
+     ARCH_MAC99_U3,
++    ARCH_POWERMAC7_3,
+ };
+ 
+ int is_apple(void)
+@@ -89,7 +90,8 @@ int is_oldworld(void)
+ int is_newworld(void)
+ {
+     return (machine_id == ARCH_MAC99) ||
+-           (machine_id == ARCH_MAC99_U3);
++           (machine_id == ARCH_MAC99_U3) ||
++           (machine_id == ARCH_POWERMAC7_3);
+ }
+ 
+ #define CORE99_VIA_CONFIG_CUDA     0x0
+@@ -111,6 +113,52 @@ int has_adb(void)
+             via_config == CORE99_VIA_CONFIG_PMU_ADB);
+ }
+ 
++/* In the order that gives the buses the numbers they have on a real machine */
++static const uint8_t powermac7_3_slot_order[] = { 3, 4, 5, 6, 7, 1, 2, 0 };
++
++static const pci_slot_irq_t powermac7_3_ht_irqs[] = {
++    { 1, 2, 0x34 },
++    { 1, 3, 0x35 },
++    { 2, 4, 0x36 },
++    { 3, 8, 0x1b },
++    { 3, 9, 0x1c },
++    { 4, 11, 0x3f },
++    { 4, 1, 0x39 },
++    { 5, 13, 0x27 },
++    { 5, 14, 0x28 },
++    { 6, 15, 0x29 },
++    { 7, 12, 0x00 },
++    { 0, 0, 0 }
++};
++
++static const pci_slot_irq_t powermac7_3_agp_irqs[] = {
++    { 0, 16, 0x30 },
++    { 0, 0, 0 }
++};
++
++static const pci_arch_t powermac7_3_agp = {
++    .name = "POWERMAC7_3_AGP",
++    .vendor_id = PCI_VENDOR_ID_APPLE,
++    .device_id = PCI_DEVICE_ID_APPLE_U3_AGP,
++    .cfg_addr = 0xf0800000,
++    .cfg_data = 0xf0c00000,
++    .cfg_base = 0xf0000000,
++    .cfg_len = 0x02000000,
++    .host_pci_base = 0x0,
++    .pci_mem_base = 0xa0000000,
++    .mem_len = 0x20000000,
++    .io_base = 0xf0000000,
++    .io_len = 0x00800000,
++    .host_ranges = {
++        { .type = MEMORY_SPACE_32, .parentaddr = 0xf1000000, .childaddr = 0xf1000000, .len = 0x01000000 },
++        { .type = IO_SPACE, .parentaddr = 0, .childaddr = 0xf0000000, .len = 0x00800000 },
++        { .type = MEMORY_SPACE_32, .parentaddr = 0xa0000000, .childaddr = 0xa0000000, .len = 0x10000000 },
++        { .type = MEMORY_SPACE_32, .parentaddr = 0xb0000000, .childaddr = 0xb0000000, .len = 0x10000000 },
++    },
++    .irqs = { 0x30, 0x30, 0x30, 0x30 },
++    .slot_irqs = powermac7_3_agp_irqs,
++};
++
+ static const pci_arch_t known_arch[] = {
+     [ARCH_PREP] = {
+         .name = "PREP",
+@@ -172,6 +220,23 @@ static const pci_arch_t known_arch[] = {
+          },
+         .irqs = { 0x1b, 0x1c, 0x1d, 0x1e }
+     },
++    [ARCH_POWERMAC7_3] = {
++        .name = "POWERMAC7_3",
++        .vendor_id = PCI_VENDOR_ID_APPLE,
++        .device_id = PCI_DEVICE_ID_APPLE_U3_HT,
++        .cfg_addr = 0xf8070000,
++        .cfg_data = 0xf2000000,
++        .cfg_base = 0xf2000000,
++        .cfg_len = 0x02800000,
++        .host_pci_base = 0x0,
++        .pci_mem_base = 0x80000000,
++        .mem_len = 0x20000000,
++        .io_base = 0xf4000000,
++        .io_len = 0x00400000,
++        .cfg_is_ht = 1,
++        .slot_order = powermac7_3_slot_order,
++        .slot_irqs = powermac7_3_ht_irqs,
++    },
+     [ARCH_HEATHROW] = {
+         .name = "HEATHROW",
+         .vendor_id = PCI_VENDOR_ID_MOTOROLA,
+@@ -936,6 +1001,11 @@ arch_of_init(void)
+         ob_pci_init();
+         ob_unin_init();
+         break;
++    case ARCH_POWERMAC7_3:
++        macio_nvram_init("/", 0);
++        ob_pci_init_u3(&powermac7_3_agp, &known_arch[ARCH_POWERMAC7_3]);
++        ob_u3_init();
++        break;
+     default:
+         ob_pci_init();
+     }
+@@ -1012,6 +1082,37 @@ arch_of_init(void)
+         fword("property");
+         break;
+ 
++    case ARCH_POWERMAC7_3:
++
++        /* model */
++
++        push_str("PowerMac7,3");
++        fword("model");
++
++        /* compatible */
++
++        push_str("PowerMac7,3");
++        fword("encode-string");
++        push_str("MacRISC4");
++        fword("encode-string");
++        fword("encode+");
++        push_str("Power Macintosh");
++        fword("encode-string");
++        fword("encode+");
++        push_str("compatible");
++        fword("property");
++
++        /* misc */
++
++        push_str("bootrom");
++        fword("device-type");
++
++        PUSH(fw_cfg_read_i32(FW_CFG_PPC_BUSFREQ));
++        fword("encode-int");
++        push_str("clock-frequency");
++        fword("property");
++        break;
++
+     case ARCH_MAC99:
+     case ARCH_MAC99_U3:
+     case ARCH_PREP:
+@@ -1087,6 +1188,7 @@ arch_of_init(void)
+     switch (machine_id) {
+     case ARCH_MAC99:
+     case ARCH_MAC99_U3:
++    case ARCH_POWERMAC7_3:
+         if (!(ph = find_dev("/rtas"))) {
+             printk("Warning: No /rtas node\n");
+         } else {
+diff --git a/drivers/macio.c b/drivers/macio.c
+index 496bab1..6f77692 100644
+--- a/drivers/macio.c
++++ b/drivers/macio.c
+@@ -281,6 +281,35 @@ ob_unin_init(void)
+         fword("finish-device");
+ }
+ 
++void
++ob_u3_init(void)
++{
++        phandle_t dnode;
++        u32 props[4];
++
++        fword("new-device");
++        push_str("u3");
++        fword("device-name");
++
++        dnode = find_dev("/u3");
++        set_property(dnode, "device_type", "memory-controller", 18);
++        set_property(dnode, "model", "AAPL,U3", 8);
++        set_property(dnode, "compatible", "u3", 3);
++        set_int_property(dnode, "device-rev", 0x35);
++        set_int_property(dnode, "#address-cells", 1);
++        set_int_property(dnode, "#size-cells", 1);
++        props[0] = __cpu_to_be32(0xf8000000);
++        props[1] = __cpu_to_be32(0x01000000);
++        set_property(dnode, "reg", (char *)&props, 2 * sizeof(props[0]));
++        /* child, parent, size */
++        props[0] = __cpu_to_be32(0xf8000000);
++        props[1] = __cpu_to_be32(0xf8000000);
++        props[2] = __cpu_to_be32(0x10000000);
++        set_property(dnode, "ranges", (char *)&props, 3 * sizeof(props[0]));
++
++        fword("finish-device");
++}
++
+ static void macio_gpio_init(const char *path)
+ {
+     fword("new-device");
+diff --git a/drivers/pci.c b/drivers/pci.c
+index f30e427..d4b4c0d 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -575,6 +575,24 @@ int host_config_cb(const pci_config_t *config)
+ 	return 0;
+ }
+ 
++/* The registers of the bridge itself are apart from configuration space, and
++   there is no "ranges" on a real machine */
++int u3_ht_config_cb(const pci_config_t *config)
++{
++	u32 props[8];
++	int ncells = 0;
++
++	ncells += host_encode_phys_addr(props + ncells, arch->cfg_base);
++	ncells += encode_int32_cells(host_size_cells(), props + ncells,
++				     arch->cfg_len);
++	ncells += host_encode_phys_addr(props + ncells, arch->cfg_addr);
++	ncells += encode_int32_cells(host_size_cells(), props + ncells, 0x1000);
++	set_property(get_cur_dev(), "reg", (char *)props,
++		     ncells * sizeof(props[0]));
++
++	return 0;
++}
++
+ static int sabre_configure(phandle_t dev)
+ {
+         uint32_t props[28];
+@@ -1522,6 +1540,16 @@ static void ob_scan_pci_bus(int *bus_num, unsigned long *mem_base,
+ 
+ 	PCI_DPRINTF("\nScanning bus %d at %s...\n", bus, path);
+ 
++	/* The numbers a bus gets follow from the order its bridge is found in */
++	if (bus == 0 && arch->slot_order) {
++		for (devnum = 0; arch->slot_order[devnum]; devnum++) {
++			ob_configure_pci_device(path, bus_num, mem_base,
++				io_base, bus, arch->slot_order[devnum], 0,
++				&is_multi);
++		}
++		return;
++	}
++
+ 	for (devnum = 0; devnum < 32; devnum++) {
+ 		is_multi = 0;
+ 		for (fn = 0; fn==0 || (is_multi && fn<8); fn++) {
+@@ -1596,12 +1624,29 @@ static void ob_scan_sabre_pci_bus(int *bus_num, unsigned long *mem_base,
+ }
+ #endif
+ 
++#if defined(CONFIG_PPC)
++/* The memory window of a PCI-PCI bridge, at the same address on both sides */
++static void pci_bridge_set_ranges(phandle_t ph, unsigned long base,
++                                  unsigned long len)
++{
++    u32 props[8];
++    int ncells = 0;
++
++    ncells += pci_encode_phys_addr(props + ncells, IS_NOT_RELOCATABLE,
++                                   MEMORY_SPACE_32, 0, 0, base);
++    ncells += pci_encode_phys_addr(props + ncells, IS_NOT_RELOCATABLE,
++                                   MEMORY_SPACE_32, 0, 0, base);
++    ncells += pci_encode_size(props + ncells, len);
++    set_property(ph, "ranges", (char *)props, ncells * sizeof(props[0]));
++}
++#endif
++
+ static void ob_configure_pci_bridge(pci_addr addr,
+                                     int *bus_num, unsigned long *mem_base,
+                                     unsigned long *io_base,
+                                     int primary_bus, pci_config_t *config)
+ {
+-    unsigned long old_mem_base, old_io_base, io_scan_limit;
++    unsigned long old_mem_base, old_io_base, io_scan_limit, mem_scan_limit;
+     uint16_t cmd;
+     phandle_t ph;
+ 
+@@ -1648,6 +1693,12 @@ static void ob_configure_pci_bridge(pci_addr addr,
+     pci_config_write16(addr, PCI_IO_LIMIT_UPPER, (io_scan_limit >> 16));
+     pci_config_write8(addr, PCI_IO_LIMIT, (io_scan_limit >> 8) & ~(0xf));
+ 
++    /* The same for memory: mac-io sets up its serial ports and probes its
++       ATA buses while it is being configured. */
++    mem_scan_limit = arch->pci_mem_base + arch->mem_len - 1;
++    pci_config_write16(addr, PCI_MEMORY_LIMIT,
++                       (mem_scan_limit >> 16) & ~(0xf));
++
+     /* make pci bridge parent device, prepare for recursion */
+     
+ #if defined(CONFIG_SPARC64)
+@@ -1694,6 +1745,13 @@ static void ob_configure_pci_bridge(pci_addr addr,
+     }
+ 
+     pci_set_bus_range(config);
++
++#if defined(CONFIG_PPC)
++    if (*mem_base != old_mem_base && config->secondary_bus != primary_bus) {
++        /* As on a real machine, only for a bridge that passes something on */
++        pci_bridge_set_ranges(ph, old_mem_base, *mem_base - old_mem_base);
++    }
++#endif
+ }
+ 
+ static int ob_pci_read_identification(int bus, int devnum, int fn,
+@@ -1845,6 +1903,11 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
+         rom_bar  = PCI_ROM_ADDRESS;
+     }
+ 
++    if (is_host_bridge && arch->cfg_is_ht) {
++        /* Its registers are not laid out like those of a PCI device */
++        num_bars = 0;
++    }
++
+     ob_pci_configure(addr, &config, num_bars, rom_bar,
+                      mem_base, io_base);
+ 
+@@ -1902,6 +1965,70 @@ static void ob_pci_set_available(phandle_t host, unsigned long mem_base, unsigne
+ }
+ 
+ #if defined(CONFIG_PPC)
++/* Point the devices in mac-io at the interrupt controller */
++static void macio_set_interrupt_parents(const char *path, phandle_t dnode)
++{
++    phandle_t target_node;
++    char buf[256];
++
++    /* patch in openpic interrupt-parent properties */
++    snprintf(buf, sizeof(buf), "%s", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/escc/ch-a", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/escc/ch-b", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/escc-legacy/ch-a", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/escc-legacy/ch-b", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    /* QEMU only emulates 2 of the 3 ata buses currently */
++    /* On a new world Mac these are not numbered but named by the
++     * ATA version they support. Thus we have: ata-3, ata-3, ata-4
++     * On g3beige they all called just ide.
++     * We take 2 x ata-3 buses which seems to work for
++     * at least the clients we care about */
++    snprintf(buf, sizeof(buf), "%s/ata-3@20000", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/ata-3@21000", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/via-cuda", path);
++    target_node = find_dev(buf);
++    set_int_property(target_node, "interrupt-parent", dnode);
++
++    snprintf(buf, sizeof(buf), "%s/via-pmu", path);
++    target_node = find_dev(buf);
++    if (target_node) {
++        set_int_property(target_node, "interrupt-parent", dnode);
++    }
++
++    snprintf(buf, sizeof(buf), "%s/gpio/extint-gpio1", path);
++    target_node = find_dev(buf);
++    if (target_node) {
++        set_int_property(target_node, "interrupt-parent", dnode);
++    }
++
++    snprintf(buf, sizeof(buf), "%s/gpio/programmer-switch", path);
++    target_node = find_dev(buf);
++    if (target_node) {
++        set_int_property(target_node, "interrupt-parent", dnode);
++    }
++}
++
+ static phandle_t ob_pci_host_set_interrupt_map(phandle_t host)
+ {
+     /* Set the host bridge interrupt map, returning the phandle
+@@ -1918,62 +2045,8 @@ static phandle_t ob_pci_host_set_interrupt_map(phandle_t host)
+     dnode = dt_iterate_type(0, "open-pic");
+     path = get_path_from_ph(host);
+     if (dnode && path) {
+-        /* patch in openpic interrupt-parent properties */
+         snprintf(buf, sizeof(buf), "%s/mac-io", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/escc/ch-a", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/escc/ch-b", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/escc-legacy/ch-a", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/escc-legacy/ch-b", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        /* QEMU only emulates 2 of the 3 ata buses currently */
+-        /* On a new world Mac these are not numbered but named by the
+-         * ATA version they support. Thus we have: ata-3, ata-3, ata-4
+-         * On g3beige they all called just ide.
+-         * We take 2 x ata-3 buses which seems to work for
+-         * at least the clients we care about */
+-        snprintf(buf, sizeof(buf), "%s/mac-io/ata-3@20000", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/ata-3@21000", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/via-cuda", path);
+-        target_node = find_dev(buf);
+-        set_int_property(target_node, "interrupt-parent", dnode);
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/via-pmu", path);
+-        target_node = find_dev(buf);
+-        if (target_node) {
+-            set_int_property(target_node, "interrupt-parent", dnode);
+-        }
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/gpio/extint-gpio1", path);
+-        target_node = find_dev(buf);
+-        if (target_node) {
+-            set_int_property(target_node, "interrupt-parent", dnode);
+-        }
+-
+-        snprintf(buf, sizeof(buf), "%s/mac-io/gpio/programmer-switch", path);
+-        target_node = find_dev(buf);
+-        if (target_node) {
+-            set_int_property(target_node, "interrupt-parent", dnode);
+-        }
++        macio_set_interrupt_parents(buf, dnode);
+ 
+         target_node = find_dev(path);
+         set_int_property(target_node, "interrupt-parent", dnode);
+@@ -2080,14 +2153,14 @@ static void ob_pci_bus_set_interrupt_map(phandle_t pcibus, phandle_t dnode,
+     }
+ }
+ 
+-int ob_pci_init(void)
++static phandle_t ob_pci_scan_host(void)
+ {
+     int bus, devnum, fn;
+     uint8_t class, subclass;
+     unsigned long mem_base, io_base;
+ 
+     pci_config_t config = {}; /* host bridge */
+-    phandle_t phandle_host = 0, intc;
++    phandle_t phandle_host = 0;
+ 
+     PCI_DPRINTF("Initializing PCI host bridge...\n");
+ 
+@@ -2129,6 +2202,94 @@ int ob_pci_init(void)
+     /* create available attributes for the PCI bridge */
+     ob_pci_set_available(phandle_host, mem_base, io_base);
+ 
++    return phandle_host;
++}
++
++#if defined(CONFIG_PPC)
++/*
++ * Give each bus the interrupt map that arch->slot_irqs has for it.  All the
++ * pins of a slot go to one source, so the mask leaves the pin out.
++ */
++static void ob_pci_set_slot_interrupt_map(const char *host, phandle_t intc)
++{
++    static const u32 mask[4] = { 0x0000f800, 0, 0, 0 };
++    const pci_slot_irq_t *p, *q;
++    u32 props[7 * 32];
++    phandle_t ph;
++    char buf[256];
++    int ncells;
++
++    for (p = arch->slot_irqs; p->slot; p = q) {
++        ncells = 0;
++        for (q = p; q->slot && q->bridge == p->bridge &&
++             ncells + 7 <= sizeof(props) / sizeof(props[0]); q++) {
++            ncells += pci_encode_phys_addr(props + ncells, 0, 0,
++                                           q->slot << 11, 0, 0);
++            props[ncells++] = 0;
++            props[ncells++] = intc;
++            props[ncells++] = q->irq;
++            props[ncells++] = 1;
++        }
++
++        if (p->bridge) {
++            snprintf(buf, sizeof(buf), "%s/pci@%x", host, p->bridge);
++        } else {
++            snprintf(buf, sizeof(buf), "%s", host);
++        }
++        ph = find_dev(buf);
++        if (!ph) {
++            printk("PCI: no %s for its interrupt map\n", buf);
++            continue;
++        }
++        set_property(ph, "interrupt-map", (char *)props,
++                     ncells * sizeof(props[0]));
++        set_property(ph, "interrupt-map-mask", (char *)mask, sizeof(mask));
++    }
++}
++
++/*
++ * U3 has two buses that know nothing of each other.  The HyperTransport one
++ * is left in "arch", since all there is to boot from is on it.
++ */
++int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht)
++{
++    phandle_t agp_host, ht_host, intc;
++    char *agp_path, *ht_path;
++    char buf[256];
++
++    arch = agp;
++    agp_host = ob_pci_scan_host();
++    arch = ht;
++    ht_host = ob_pci_scan_host();
++
++    intc = dt_iterate_type(0, "open-pic");
++    if (!agp_host || !ht_host || !intc) {
++        printk("PCI: missing a bus or the interrupt controller\n");
++        return -1;
++    }
++
++    ht_path = get_path_from_ph(ht_host);
++    snprintf(buf, sizeof(buf), "%s/pci@3/mac-io", ht_path);
++    macio_set_interrupt_parents(buf, intc);
++    ob_pci_set_slot_interrupt_map(ht_path, intc);
++    free(ht_path);
++
++    arch = agp;
++    agp_path = get_path_from_ph(agp_host);
++    ob_pci_set_slot_interrupt_map(agp_path, intc);
++    free(agp_path);
++    arch = ht;
++
++    return 0;
++}
++#endif
++
++int ob_pci_init(void)
++{
++    phandle_t phandle_host, intc;
++
++    phandle_host = ob_pci_scan_host();
++
+     /* configure the host bridge interrupt map */
+     intc = ob_pci_host_set_interrupt_map(phandle_host);
+     ob_pci_bus_set_interrupt_map(phandle_host, intc, ob_pci_host_bus_interrupt);
+diff --git a/drivers/pci_database.c b/drivers/pci_database.c
+index 1cb0727..a85e6c5 100644
+--- a/drivers/pci_database.c
++++ b/drivers/pci_database.c
+@@ -247,7 +247,7 @@ static const pci_dev_t vga_devices[] = {
+     },
+     {
+         PCI_VENDOR_ID_QEMU, PCI_DEVICE_ID_QEMU_VGA,
+-        NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
++        NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
+         0, 0, 0,
+         NULL, NULL,
+     },
+@@ -350,6 +350,12 @@ static const pci_subclass_t mem_subclass[] = {
+ 
+ 
+ static const pci_dev_t hbrg_devices[] = {
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_U3_HT, "ht",
++        "ht", "AAPL,U3", "u3-ht\0",
++        3, 2, 1,
++        u3_ht_config_cb, NULL,
++    },
+     {
+         PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_U3_AGP, NULL,
+         "pci", "AAPL,UniNorth", "u3-agp\0",
+@@ -401,6 +407,42 @@ static const pci_dev_t hbrg_devices[] = {
+ };
+ 
+ static const pci_dev_t PCIbrg_devices[] = {
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_PCI1, "pci",
++        "pci", NULL, "pci106b,45\0pciclass,060400\0",
++        3, 2, 1,
++        NULL, NULL,
++    },
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_PCI2, "pci",
++        "pci", NULL, "pci106b,46\0pciclass,060400\0",
++        3, 2, 1,
++        NULL, NULL,
++    },
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_PCI3, "pci",
++        "pci", NULL, "pci106b,47\0pciclass,060400\0",
++        3, 2, 1,
++        NULL, NULL,
++    },
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_PCI4, "pci",
++        "pci", NULL, "pci106b,48\0pciclass,060400\0",
++        3, 2, 1,
++        NULL, NULL,
++    },
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_PCI5, "pci",
++        "pci", NULL, "pci106b,49\0pciclass,060400\0",
++        3, 2, 1,
++        NULL, NULL,
++    },
++    {
++        PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_8131, "pci",
++        "pci", NULL, "pci-x\0",
++        3, 2, 1,
++        NULL, NULL,
++    },
+     {
+         PCI_VENDOR_ID_DEC, PCI_DEVICE_ID_DEC_21154, NULL,
+         "pci-bridge", "DEV,21154", "DEV,21154\0pci-bridge\0",
+diff --git a/drivers/pci_database.h b/drivers/pci_database.h
+index e39ebfb..0e4c8d4 100644
+--- a/drivers/pci_database.h
++++ b/drivers/pci_database.h
+@@ -35,6 +35,7 @@ extern int macio_heathrow_config_cb(const pci_config_t *config);
+ extern int macio_keylargo_config_cb(const pci_config_t *config);
+ extern int vga_config_cb(const pci_config_t *config);
+ extern int host_config_cb(const pci_config_t *config);
++extern int u3_ht_config_cb(const pci_config_t *config);
+ extern int sabre_config_cb(const pci_config_t *config);
+ extern int bridge_config_cb(const pci_config_t *config);
+ extern int simba_config_cb(const pci_config_t *config);
+diff --git a/include/arch/ppc/pci.h b/include/arch/ppc/pci.h
+index d96bd7e..822d7d0 100644
+--- a/include/arch/ppc/pci.h
++++ b/include/arch/ppc/pci.h
+@@ -21,9 +21,37 @@
+ #define PCI_DEV(pcidev) ((uint8_t) ((pcidev) >> 11) & 0x1f)
+ #define PCI_FN(pcidev) ((uint8_t) ((pcidev) >> 8) & 7)
+ 
++/*
++ * U3 maps the configuration space of its HyperTransport bus: the bus itself
++ * first, and from 0x01000000 on what is behind the bridges, by bus number.
++ * The registers of the host bridge are not in there but at cfg_addr, big
++ * endian and four times as far apart.  They are not those of a PCI bridge:
++ * the window decoding is where a BAR would be.  The scan must not write there.
++ */
++#define PCI_HT_TYPE1		0x01000000u
++#define PCI_HT_BUS_MASK		0x00ff0000u
++#define PCI_HT_DEV_MASK		0x00ffff00u
++
++static inline int pci_config_is_ht_host(pci_addr dev)
++{
++	return (dev & PCI_HT_DEV_MASK) == 0;
++}
++
++static inline unsigned long pci_config_ht_addr(pci_addr dev, uint8_t reg)
++{
++	if (pci_config_is_ht_host(dev))
++		return arch->cfg_addr + ((unsigned long)reg << 2);
++	if (dev & PCI_HT_BUS_MASK)
++		dev |= PCI_HT_TYPE1;
++	return arch->cfg_data +
++		(dev & (PCI_HT_TYPE1 | PCI_HT_DEV_MASK)) + reg;
++}
++
+ static inline uint8_t pci_config_read8(pci_addr dev, uint8_t reg)
+ {
+ 	uint8_t res;
++	if (arch->cfg_is_ht)
++		return in_8((unsigned char *)pci_config_ht_addr(dev, reg));
+ 	out_le32((unsigned *)arch->cfg_addr, dev | (reg & ~3));
+ 	res = in_8((unsigned char*)(arch->cfg_data + (reg & 3)));
+ 	return res;
+@@ -32,6 +60,10 @@ static inline uint8_t pci_config_read8(pci_addr dev, uint8_t reg)
+ static inline uint16_t pci_config_read16(pci_addr dev, uint8_t reg)
+ {
+ 	uint16_t res;
++	if (arch->cfg_is_ht) {
++		unsigned short *p = (void *)pci_config_ht_addr(dev, reg);
++		return pci_config_is_ht_host(dev) ? in_be16(p) : in_le16(p);
++	}
+ 	out_le32((unsigned *)arch->cfg_addr, dev | (reg & ~3));
+ 	res = in_le16((unsigned short*)(arch->cfg_data + (reg & 2)));
+ 	return res;
+@@ -40,6 +72,10 @@ static inline uint16_t pci_config_read16(pci_addr dev, uint8_t reg)
+ static inline uint32_t pci_config_read32(pci_addr dev, uint8_t reg)
+ {
+ 	uint32_t res;
++	if (arch->cfg_is_ht) {
++		unsigned *p = (void *)pci_config_ht_addr(dev, reg);
++		return pci_config_is_ht_host(dev) ? in_be32(p) : in_le32(p);
++	}
+ 	out_le32((unsigned *)arch->cfg_addr, dev | reg);
+ 	res = in_le32((unsigned *)(arch->cfg_data));
+ 	return res;
+@@ -47,18 +83,35 @@ static inline uint32_t pci_config_read32(pci_addr dev, uint8_t reg)
+ 
+ static inline void pci_config_write8(pci_addr dev, uint8_t reg, uint8_t val)
+ {
++	if (arch->cfg_is_ht) {
++		if (!pci_config_is_ht_host(dev))
++			out_8((unsigned char *)pci_config_ht_addr(dev, reg), val);
++		return;
++	}
+ 	out_le32((unsigned *)arch->cfg_addr, dev | (reg & ~3));
+ 	out_8((unsigned char*)(arch->cfg_data + (reg & 3)), val);
+ }
+ 
+ static inline void pci_config_write16(pci_addr dev, uint8_t reg, uint16_t val)
+ {
++	if (arch->cfg_is_ht) {
++		unsigned short *p = (void *)pci_config_ht_addr(dev, reg);
++		if (!pci_config_is_ht_host(dev))
++			out_le16(p, val);
++		return;
++	}
+ 	out_le32((unsigned *)arch->cfg_addr, dev | (reg & ~3));
+ 	out_le16((unsigned short *)(arch->cfg_data + (reg & 2)), val);
+ }
+ 
+ static inline void pci_config_write32(pci_addr dev, uint8_t reg, uint32_t val)
+ {
++	if (arch->cfg_is_ht) {
++		unsigned *p = (void *)pci_config_ht_addr(dev, reg);
++		if (!pci_config_is_ht_host(dev))
++			out_le32(p, val);
++		return;
++	}
+ 	out_le32((unsigned *)arch->cfg_addr, dev | reg);
+ 	out_le32((unsigned *)(arch->cfg_data), val);
+ }
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index 3d6fa12..30f66bb 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -151,6 +151,7 @@ void macio_nvram_put(char *buf);
+ void macio_nvram_get(char *buf);
+ void macio_nvram_init(const char *path, phys_addr_t addr);
+ void ob_unin_init(void);
++void ob_u3_init(void);
+ 
+ /* drivers/timer.c */
+ void setup_timers(void);
+diff --git a/include/drivers/pci.h b/include/drivers/pci.h
+index 990d071..4fbc831 100644
+--- a/include/drivers/pci.h
++++ b/include/drivers/pci.h
+@@ -19,6 +19,16 @@ struct pci_range_t {
+ 	unsigned long len;
+ };
+ 
++/* The interrupt source of a slot; bridge is the slot of the PCI-PCI bridge
++   it is behind on the root bus, or 0 for a slot of the root bus */
++typedef struct pci_slot_irq_t pci_slot_irq_t;
++
++struct pci_slot_irq_t {
++	uint8_t bridge;
++	uint8_t slot;
++	uint8_t irq;
++};
++
+ typedef struct pci_arch_t pci_arch_t;
+ 
+ struct pci_arch_t {
+@@ -36,10 +46,15 @@ struct pci_arch_t {
+ 	unsigned long io_len;
+ 	pci_range_t host_ranges[4];
+ 	uint8_t irqs[4];
++	int cfg_is_ht; /* cfg_data is all of configuration space, as on U3 */
++	const uint8_t *slot_order; /* of the root bus, ends with 0 */
++	const pci_slot_irq_t *slot_irqs; /* ends with slot 0 */
+ };
+ 
+ extern const pci_arch_t *arch;
+ 
++int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht);
++
+ /* Vendor-Specific */
+ #define PCI_CAP_ID_VNDR          0x9
+ 
+@@ -203,6 +218,7 @@ extern const pci_arch_t *arch;
+ 
+ #define PCI_VENDOR_ID_AMD                0x1022
+ #define PCI_DEVICE_ID_AMD_LANCE          0x2000
++#define PCI_DEVICE_ID_AMD_8131           0x7450
+ 
+ #define PCI_VENDOR_ID_MOTOROLA           0x1057
+ #define PCI_DEVICE_ID_MOTOROLA_MPC106    0x0002
+@@ -217,6 +233,12 @@ extern const pci_arch_t *arch;
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_UNI_N_KEYL   0x0022
+ #define PCI_DEVICE_ID_APPLE_KEYL_USB     0x003f
++#define PCI_DEVICE_ID_APPLE_K2_PCI1      0x0045
++#define PCI_DEVICE_ID_APPLE_K2_PCI2      0x0046
++#define PCI_DEVICE_ID_APPLE_K2_PCI3      0x0047
++#define PCI_DEVICE_ID_APPLE_K2_PCI4      0x0048
++#define PCI_DEVICE_ID_APPLE_K2_PCI5      0x0049
++#define PCI_DEVICE_ID_APPLE_U3_HT        0x004a
+ #define PCI_DEVICE_ID_APPLE_U3_AGP       0x004b
+ 
+ #define PCI_VENDOR_ID_SUN                0x108e
+-- 
+2.55.0
+

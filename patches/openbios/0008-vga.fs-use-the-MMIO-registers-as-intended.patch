@@ -1,0 +1,63 @@
+From 51ef420e7d4b774e6198f83ac3701a495b6cfb9a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 14:51:07 +0000
+Subject: [PATCH] vga.fs: use the MMIO registers as intended
+
+The driver picks the MMIO registers of the QEMU VGA card under
+CONFIG_QEMU, but toke does not see the build configuration, so it has
+always been the legacy I/O ports.  Those reach the card only if it is on
+the bus that decodes them, which is not the case behind the AGP bridge
+of a Power Mac G5.
+
+Pass the configuration to toke, and drop a leftover debug print from the
+code that is now compiled.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Makefile.target      | 2 ++
+ config/xml/rules.xml | 2 +-
+ drivers/vga.fs       | 2 +-
+ 3 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/Makefile.target b/Makefile.target
+index 6f2d264..0cb6cc1 100644
+--- a/Makefile.target
++++ b/Makefile.target
+@@ -39,6 +39,8 @@ AS_FLAGS+= -g
+ 
+ # FCode tokeniser
+ TOKE   := toke
++# [IFDEF] in FCode sources sees the same options as the rest of the build
++TOKEFLAGS := $(addprefix -d ,$(shell sed -n 's/^\[DEFINE\] //p' $(ODIR)/forth/config.fs))
+ 
+ quiet-command = $(if $(V),$1,$(if $(2),@echo $2 && $1, @$1))
+ 
+diff --git a/config/xml/rules.xml b/config/xml/rules.xml
+index 29a720a..2adca20 100644
+--- a/config/xml/rules.xml
++++ b/config/xml/rules.xml
+@@ -14,7 +14,7 @@
+ 	$(call quiet--command,$(AR) cru $@ $^; $(RANLIB) $@," HOSTAR $(TARGET_DIR)$@")
+ </rule>
+ <rule target="host" entity="fcode">
+-	$(call quiet-command,$(TOKE) -o $@ $^,"  TOKE  $(TARGET_DIR)$@")
++	$(call quiet-command,$(TOKE) $(TOKEFLAGS) -o $@ $^,"  TOKE  $(TARGET_DIR)$@")
+ </rule>
+ 
+  <!-- target/cross compiler build rules -->
+diff --git a/drivers/vga.fs b/drivers/vga.fs
+index 53dcff0..dedc138 100644
+--- a/drivers/vga.fs
++++ b/drivers/vga.fs
+@@ -120,7 +120,7 @@ defer vbe-iow!
+ ;
+ 
+ : vbe-mmio-iow!  ( val addr -- )
+-  1 lshift h# 500 + mmio-addr + cr .s cr le-w!
++  1 lshift h# 500 + mmio-addr + le-w!
+ ;
+ 
+ \
+-- 
+2.55.0
+

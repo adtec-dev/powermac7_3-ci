@@ -1,0 +1,38 @@
+From 4adcf222fa8a76b1405ce7e54005add8066ea6a0 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 08:57:36 +0000
+Subject: [PATCH 1/2] ppc: correct the number of instruction cache sets of the
+ 970FX
+
+The 970FX has the same 64 KB direct-mapped instruction cache with
+128-byte lines as the 970 (PowerPC 970FX User's Manual, table 3-1),
+which makes 512 sets. The entry said 128, which describes a 16 KB
+cache. A Power Mac G5 (PowerMac7,3) reports 512 as well.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index 253394c..75f7ca8 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -646,12 +646,12 @@ static const struct cpudef ppc_defs[] = {
+         .tlb_size = 0x1000,
+         .initfn = cpu_970_init,
+     },
+-    { // XXX find out real values
++    {
+         .iu_version = 0x003C0000,
+         .name = "PowerPC,970FX",
+         .icache_size = 0x10000,
+         .dcache_size = 0x8000,
+-        .icache_sets = 0x80,
++        .icache_sets = 0x200,
+         .dcache_sets = 0x80,
+         .icache_block_size = 0x80,
+         .dcache_block_size = 0x80,
+-- 
+2.55.0
+

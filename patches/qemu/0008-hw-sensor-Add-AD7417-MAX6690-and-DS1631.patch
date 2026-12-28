@@ -1,0 +1,937 @@
+From ec999aaf6c2e4cdfb8203c53b079a373a295148f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 03:39:23 +0900
+Subject: [PATCH 08/11] hw/sensor: Add AD7417, MAX6690 and DS1631
+
+These watch the temperatures, and the supply of the processors, of a Power
+Mac G5. The registers are from the data sheets. The alarm outputs of the
+three are left out, as nothing would be connected to them.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/sensor/Kconfig     |  15 +++
+ hw/sensor/ad7417.c    | 284 ++++++++++++++++++++++++++++++++++++++++
+ hw/sensor/ds1631.c    | 281 +++++++++++++++++++++++++++++++++++++++
+ hw/sensor/max6690.c   | 296 ++++++++++++++++++++++++++++++++++++++++++
+ hw/sensor/meson.build |   3 +
+ 5 files changed, 879 insertions(+)
+ create mode 100644 hw/sensor/ad7417.c
+ create mode 100644 hw/sensor/ds1631.c
+ create mode 100644 hw/sensor/max6690.c
+
+diff --git a/hw/sensor/Kconfig b/hw/sensor/Kconfig
+index b459ac2..ec2549a 100644
+--- a/hw/sensor/Kconfig
++++ b/hw/sensor/Kconfig
+@@ -47,3 +47,18 @@ config ISL_PMBUS_VR
+ config MAX31785
+     bool
+     depends on PMBUS
++
++config AD7417
++    bool
++    depends on I2C
++    default y if I2C_DEVICES
++
++config DS1631
++    bool
++    depends on I2C
++    default y if I2C_DEVICES
++
++config MAX6690
++    bool
++    depends on I2C
++    default y if I2C_DEVICES
+diff --git a/hw/sensor/ad7417.c b/hw/sensor/ad7417.c
+new file mode 100644
+index 0000000..2869e38
+--- /dev/null
++++ b/hw/sensor/ad7417.c
+@@ -0,0 +1,284 @@
++/*
++ * Analog Devices AD7417 temperature sensor and 4-channel ADC
++ *
++ * Section and table numbers are those of the AD7416/AD7417/AD7418 data
++ * sheet, Rev. J. The OTI output and the CONVST pin are not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_AD7417 "ad7417"
++OBJECT_DECLARE_SIMPLE_TYPE(AD7417State, AD7417)
++
++/* Table 8 */
++enum {
++    AD7417_REG_TEMP,
++    AD7417_REG_CONFIG,
++    AD7417_REG_THYST,
++    AD7417_REG_TOTI,
++    AD7417_REG_ADC,
++    AD7417_REG_CONFIG2,
++};
++
++#define AD7417_POINTER_MASK     0x07    /* Table 7 */
++#define AD7417_CHANNEL_SHIFT    5       /* Table 11 */
++#define AD7417_NUM_CHANNELS     5       /* Table 12; 0 is the temperature */
++#define AD7417_RESULT_SHIFT     6       /* Tables 9 and 15 */
++#define AD7417_RESULT_MAX       0x3ff
++#define AD7417_SETPOINT_MASK    0xff80  /* Table 14 */
++#define AD7417_CONFIG2_MASK     0xc0    /* Table 16 */
++/*
++ * Power-On Defaults: 75 and 80 degrees. The list for an inadequate power-on
++ * reset has 0x5500 for the latter, which would be 85.
++ */
++#define AD7417_THYST_DEFAULT    0x4b00
++#define AD7417_TOTI_DEFAULT     0x5000
++
++struct AD7417State {
++    I2CSlave parent_obj;
++
++    int16_t temperature;            /* in units of 1/256 of a degree */
++    uint16_t adc[AD7417_NUM_CHANNELS];
++
++    uint8_t pointer;
++    uint8_t config;
++    uint8_t config2;
++    uint16_t thyst;
++    uint16_t toti;
++    uint8_t count;                  /* bytes so far in this transfer */
++    uint16_t shift;                 /* what is being read */
++};
++
++static uint16_t ad7417_temperature(AD7417State *s)
++{
++    return s->temperature & (0xffff << AD7417_RESULT_SHIFT);
++}
++
++static uint16_t ad7417_adc_value(AD7417State *s)
++{
++    unsigned channel = s->config >> AD7417_CHANNEL_SHIFT;
++
++    if (channel == 0) {
++        return ad7417_temperature(s);
++    }
++    if (channel >= AD7417_NUM_CHANNELS) {
++        return 0;
++    }
++    return s->adc[channel] << AD7417_RESULT_SHIFT;
++}
++
++static uint16_t ad7417_get_reg(AD7417State *s)
++{
++    switch (s->pointer) {
++    case AD7417_REG_TEMP:
++        return ad7417_temperature(s);
++    case AD7417_REG_CONFIG:
++        return s->config << 8 | s->config;
++    case AD7417_REG_THYST:
++        return s->thyst;
++    case AD7417_REG_TOTI:
++        return s->toti;
++    case AD7417_REG_ADC:
++        return ad7417_adc_value(s);
++    case AD7417_REG_CONFIG2:
++        return s->config2 << 8 | s->config2;
++    default:
++        return 0xffff;
++    }
++}
++
++/* One byte written alone is the upper one (Writing to the AD7416/...) */
++static void ad7417_set_setpoint(uint16_t *reg, uint8_t val, unsigned index)
++{
++    if (index == 0) {
++        *reg = val << 8;
++    } else if (index == 1) {
++        *reg = (*reg | val) & AD7417_SETPOINT_MASK;
++    }
++}
++
++static void ad7417_set_reg(AD7417State *s, uint8_t val, unsigned index)
++{
++    switch (s->pointer) {
++    case AD7417_REG_CONFIG:
++        s->config = val;
++        break;
++    case AD7417_REG_THYST:
++        ad7417_set_setpoint(&s->thyst, val, index);
++        break;
++    case AD7417_REG_TOTI:
++        ad7417_set_setpoint(&s->toti, val, index);
++        break;
++    case AD7417_REG_CONFIG2:
++        s->config2 = val & AD7417_CONFIG2_MASK;
++        break;
++    default:
++        break;
++    }
++}
++
++static int ad7417_event(I2CSlave *i2c, enum i2c_event event)
++{
++    AD7417State *s = AD7417(i2c);
++
++    if (event == I2C_START_RECV) {
++        s->shift = ad7417_get_reg(s);
++    }
++    if (event == I2C_START_RECV || event == I2C_START_SEND) {
++        s->count = 0;
++    }
++    return 0;
++}
++
++static uint8_t ad7417_recv(I2CSlave *i2c)
++{
++    AD7417State *s = AD7417(i2c);
++    uint8_t val = s->shift >> 8;
++
++    s->shift = s->shift << 8 | 0xff;
++    return val;
++}
++
++static int ad7417_send(I2CSlave *i2c, uint8_t data)
++{
++    AD7417State *s = AD7417(i2c);
++
++    if (s->count == 0) {
++        s->pointer = data & AD7417_POINTER_MASK;
++    } else {
++        ad7417_set_reg(s, data, s->count - 1);
++    }
++    if (s->count < UINT8_MAX) {
++        s->count++;
++    }
++    return 0;
++}
++
++/* The unit of the property is 0.001 of a degree, as in the other sensors */
++static void ad7417_get_temperature(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    int64_t value = AD7417(obj)->temperature * 1000 / 256;
++
++    visit_type_int(v, name, &value, errp);
++}
++
++static void ad7417_set_temperature(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    int64_t value;
++
++    if (!visit_type_int(v, name, &value, errp)) {
++        return;
++    }
++    if (value < -128000 || value >= 128000) {
++        error_setg(errp, "%s is out of range", name);
++        return;
++    }
++    AD7417(obj)->temperature = value * 256 / 1000;
++}
++
++static void ad7417_get_adc(Object *obj, Visitor *v, const char *name,
++                           void *opaque, Error **errp)
++{
++    visit_type_uint16(v, name, opaque, errp);
++}
++
++static void ad7417_set_adc(Object *obj, Visitor *v, const char *name,
++                           void *opaque, Error **errp)
++{
++    uint16_t *adc = opaque;
++    uint16_t value;
++
++    if (!visit_type_uint16(v, name, &value, errp)) {
++        return;
++    }
++    if (value > AD7417_RESULT_MAX) {
++        error_setg(errp, "%s is out of range", name);
++        return;
++    }
++    *adc = value;
++}
++
++static void ad7417_reset_hold(Object *obj, ResetType type)
++{
++    AD7417State *s = AD7417(obj);
++
++    s->pointer = AD7417_REG_TEMP;
++    s->config = 0;
++    s->config2 = 0;
++    s->thyst = AD7417_THYST_DEFAULT;
++    s->toti = AD7417_TOTI_DEFAULT;
++    s->count = 0;
++    s->shift = 0xffff;
++}
++
++static const VMStateDescription vmstate_ad7417 = {
++    .name = TYPE_AD7417,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, AD7417State),
++        VMSTATE_INT16(temperature, AD7417State),
++        VMSTATE_UINT16_ARRAY(adc, AD7417State, AD7417_NUM_CHANNELS),
++        VMSTATE_UINT8(pointer, AD7417State),
++        VMSTATE_UINT8(config, AD7417State),
++        VMSTATE_UINT8(config2, AD7417State),
++        VMSTATE_UINT16(thyst, AD7417State),
++        VMSTATE_UINT16(toti, AD7417State),
++        VMSTATE_UINT8(count, AD7417State),
++        VMSTATE_UINT16(shift, AD7417State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void ad7417_init(Object *obj)
++{
++    AD7417State *s = AD7417(obj);
++    int i;
++
++    object_property_add(obj, "temperature", "int", &int_type_info,
++                        ad7417_get_temperature, ad7417_set_temperature,
++                        NULL, NULL);
++    for (i = 1; i < AD7417_NUM_CHANNELS; i++) {
++        g_autofree char *name = g_strdup_printf("ain%d", i);
++
++        object_property_add(obj, name, "uint16", &uint16_type_info,
++                            ad7417_get_adc, ad7417_set_adc,
++                            NULL, &s->adc[i]);
++    }
++}
++
++static void ad7417_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    dc->desc = "AD7417 temperature sensor and ADC";
++    dc->vmsd = &vmstate_ad7417;
++    RESETTABLE_CLASS(oc)->phases.hold = ad7417_reset_hold;
++    k->event = ad7417_event;
++    k->recv = ad7417_recv;
++    k->send = ad7417_send;
++}
++
++static const TypeInfo ad7417_types[] = {
++    {
++        .name = TYPE_AD7417,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(AD7417State),
++        .instance_init = ad7417_init,
++        .class_init = ad7417_class_init,
++    },
++};
++
++DEFINE_TYPES(ad7417_types)
+diff --git a/hw/sensor/ds1631.c b/hw/sensor/ds1631.c
+new file mode 100644
+index 0000000..6e1372f
+--- /dev/null
++++ b/hw/sensor/ds1631.c
+@@ -0,0 +1,281 @@
++/*
++ * Dallas/Maxim DS1631 temperature sensor
++ *
++ * Table numbers are those of the DS1631/DS1631A/DS1731 data sheet. A
++ * conversion takes no time, and the TOUT output is not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_DS1631 "ds1631"
++OBJECT_DECLARE_SIMPLE_TYPE(DS1631State, DS1631)
++
++/* Command Set */
++#define DS1631_CMD_STOP         0x22
++#define DS1631_CMD_START        0x51
++#define DS1631_CMD_POR          0x54
++#define DS1631_CMD_TH           0xa1
++#define DS1631_CMD_TL           0xa2
++#define DS1631_CMD_TEMP         0xaa
++#define DS1631_CMD_CONFIG       0xac
++
++/* Table 5 */
++#define DS1631_CONFIG_DONE      0x80
++#define DS1631_CONFIG_THF       0x40
++#define DS1631_CONFIG_TLF       0x20
++#define DS1631_CONFIG_RES_SHIFT 2
++#define DS1631_CONFIG_RES_MASK  0x03
++#define DS1631_CONFIG_1SHOT     0x01
++#define DS1631_CONFIG_NV        0x03    /* POL and 1SHOT */
++#define DS1631_CONFIG_WRITABLE  0x6f
++#define DS1631_CONFIG_DEFAULT   0x8c
++
++/*
++ * Table 3: the temperature register has -60 degrees until the first
++ * conversion, and a new part has 15 and 10 in TH and TL.
++ */
++#define DS1631_TEMP_DEFAULT     0xc400
++#define DS1631_TH_DEFAULT       0x0f00
++#define DS1631_TL_DEFAULT       0x0a00
++
++struct DS1631State {
++    I2CSlave parent_obj;
++
++    int16_t temperature;        /* what there is to measure, 1/256 degree */
++
++    int16_t result;             /* and what was measured last */
++    int16_t th;
++    int16_t tl;
++    uint8_t config;
++    bool running;
++    uint8_t command;
++    uint8_t count;
++    uint16_t shift;
++};
++
++/* 9 to 12 bits (Table 6) */
++static uint16_t ds1631_resolution_mask(DS1631State *s)
++{
++    unsigned bits = (s->config >> DS1631_CONFIG_RES_SHIFT) &
++                    DS1631_CONFIG_RES_MASK;
++
++    return 0xffff << (7 - bits);
++}
++
++static void ds1631_convert(DS1631State *s)
++{
++    s->result = s->temperature & ds1631_resolution_mask(s);
++    if (s->result > s->th) {
++        s->config |= DS1631_CONFIG_THF;
++    }
++    if (s->result < s->tl) {
++        s->config |= DS1631_CONFIG_TLF;
++    }
++}
++
++static void ds1631_power_on(DS1631State *s)
++{
++    s->config = DS1631_CONFIG_DEFAULT | (s->config & DS1631_CONFIG_NV);
++    s->result = (int16_t)DS1631_TEMP_DEFAULT;
++    s->running = false;
++}
++
++static void ds1631_command(DS1631State *s, uint8_t command)
++{
++    s->command = command;
++    switch (command) {
++    case DS1631_CMD_START:
++        s->running = !(s->config & DS1631_CONFIG_1SHOT);
++        ds1631_convert(s);
++        break;
++    case DS1631_CMD_STOP:
++        s->running = false;
++        break;
++    case DS1631_CMD_POR:
++        ds1631_power_on(s);
++        break;
++    default:
++        break;
++    }
++}
++
++static uint16_t ds1631_get_reg(DS1631State *s)
++{
++    switch (s->command) {
++    case DS1631_CMD_TEMP:
++        if (s->running) {
++            ds1631_convert(s);
++        }
++        return s->result;
++    case DS1631_CMD_TH:
++        return s->th & ds1631_resolution_mask(s);
++    case DS1631_CMD_TL:
++        return s->tl & ds1631_resolution_mask(s);
++    case DS1631_CMD_CONFIG:
++        return s->config << 8 | s->config;
++    default:
++        return 0xffff;
++    }
++}
++
++/* Both bytes have to be written */
++static void ds1631_set_limit(DS1631State *s, int16_t *limit, uint8_t val)
++{
++    if (s->count == 1) {
++        s->shift = val << 8;
++    } else if (s->count == 2) {
++        *limit = s->shift | val;
++    }
++}
++
++static void ds1631_set_reg(DS1631State *s, uint8_t val)
++{
++    switch (s->command) {
++    case DS1631_CMD_TH:
++        ds1631_set_limit(s, &s->th, val);
++        break;
++    case DS1631_CMD_TL:
++        ds1631_set_limit(s, &s->tl, val);
++        break;
++    case DS1631_CMD_CONFIG:
++        s->config = DS1631_CONFIG_DONE | (val & DS1631_CONFIG_WRITABLE);
++        break;
++    default:
++        break;
++    }
++}
++
++static int ds1631_event(I2CSlave *i2c, enum i2c_event event)
++{
++    DS1631State *s = DS1631(i2c);
++
++    if (event == I2C_START_RECV) {
++        s->shift = ds1631_get_reg(s);
++    }
++    if (event == I2C_START_RECV || event == I2C_START_SEND) {
++        s->count = 0;
++    }
++    return 0;
++}
++
++static uint8_t ds1631_recv(I2CSlave *i2c)
++{
++    DS1631State *s = DS1631(i2c);
++    uint8_t val = s->shift >> 8;
++
++    s->shift = s->shift << 8 | 0xff;
++    return val;
++}
++
++static int ds1631_send(I2CSlave *i2c, uint8_t data)
++{
++    DS1631State *s = DS1631(i2c);
++
++    if (s->count == 0) {
++        ds1631_command(s, data);
++    } else {
++        ds1631_set_reg(s, data);
++    }
++    if (s->count < UINT8_MAX) {
++        s->count++;
++    }
++    return 0;
++}
++
++static void ds1631_get_temperature(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    int64_t value = DS1631(obj)->temperature * 1000 / 256;
++
++    visit_type_int(v, name, &value, errp);
++}
++
++static void ds1631_set_temperature(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    int64_t value;
++
++    if (!visit_type_int(v, name, &value, errp)) {
++        return;
++    }
++    if (value < -128000 || value >= 128000) {
++        error_setg(errp, "%s is out of range", name);
++        return;
++    }
++    DS1631(obj)->temperature = value * 256 / 1000;
++}
++
++static void ds1631_reset_hold(Object *obj, ResetType type)
++{
++    DS1631State *s = DS1631(obj);
++
++    ds1631_power_on(s);
++    s->command = 0;
++    s->count = 0;
++    s->shift = 0xffff;
++}
++
++static const VMStateDescription vmstate_ds1631 = {
++    .name = TYPE_DS1631,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, DS1631State),
++        VMSTATE_INT16(temperature, DS1631State),
++        VMSTATE_INT16(result, DS1631State),
++        VMSTATE_INT16(th, DS1631State),
++        VMSTATE_INT16(tl, DS1631State),
++        VMSTATE_UINT8(config, DS1631State),
++        VMSTATE_BOOL(running, DS1631State),
++        VMSTATE_UINT8(command, DS1631State),
++        VMSTATE_UINT8(count, DS1631State),
++        VMSTATE_UINT16(shift, DS1631State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void ds1631_init(Object *obj)
++{
++    DS1631State *s = DS1631(obj);
++
++    /* In EEPROM, so a reset leaves them alone */
++    s->th = DS1631_TH_DEFAULT;
++    s->tl = DS1631_TL_DEFAULT;
++    object_property_add(obj, "temperature", "int", &int_type_info,
++                        ds1631_get_temperature, ds1631_set_temperature,
++                        NULL, NULL);
++}
++
++static void ds1631_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    dc->desc = "DS1631 temperature sensor";
++    dc->vmsd = &vmstate_ds1631;
++    RESETTABLE_CLASS(oc)->phases.hold = ds1631_reset_hold;
++    k->event = ds1631_event;
++    k->recv = ds1631_recv;
++    k->send = ds1631_send;
++}
++
++static const TypeInfo ds1631_types[] = {
++    {
++        .name = TYPE_DS1631,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(DS1631State),
++        .instance_init = ds1631_init,
++        .class_init = ds1631_class_init,
++    },
++};
++
++DEFINE_TYPES(ds1631_types)
+diff --git a/hw/sensor/max6690.c b/hw/sensor/max6690.c
+new file mode 100644
+index 0000000..72d3ca2
+--- /dev/null
++++ b/hw/sensor/max6690.c
+@@ -0,0 +1,296 @@
++/*
++ * Maxim MAX6690 remote and local temperature sensor
++ *
++ * Table numbers are those of the data sheet. The ALERT output, the extended
++ * temperature range and the alert response address are not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_MAX6690 "max6690"
++OBJECT_DECLARE_SIMPLE_TYPE(MAX6690State, MAX6690)
++
++/* Table 5 */
++enum {
++    MAX6690_REG_LOCAL = 0x00,
++    MAX6690_REG_REMOTE = 0x01,
++    MAX6690_REG_STATUS = 0x02,
++    MAX6690_REG_CONFIG = 0x03,
++    MAX6690_REG_RATE = 0x04,
++    MAX6690_REG_LIMITS = 0x05,
++    MAX6690_REG_LIMITS_END = 0x08,
++    MAX6690_REG_WRITE_CONFIG = 0x09,
++    MAX6690_REG_WRITE_RATE = 0x0a,
++    MAX6690_REG_WRITE_LIMITS = 0x0b,
++    MAX6690_REG_WRITE_LIMITS_END = 0x0e,
++    MAX6690_REG_REMOTE_EXT = 0x10,
++    MAX6690_REG_LOCAL_EXT = 0x11,
++    MAX6690_REG_DEVICE = 0xfe,
++    MAX6690_REG_REVISION = 0xff,
++};
++
++#define MAX6690_DEVICE          0x4d
++#define MAX6690_REVISION        0x09
++#define MAX6690_CONFIG_MASK     0xf8    /* Table 6 */
++#define MAX6690_RATE_DEFAULT    0x02
++#define MAX6690_RATE_1HZ        0x04    /* Table 8 */
++#define MAX6690_RATE_MASK       0x07
++#define MAX6690_EXT_MASK        0xe0    /* Table 3 */
++#define MAX6690_HIGH_DEFAULT    0x7f
++#define MAX6690_LOW_DEFAULT     0xc9
++#define MAX6690_ROUNDING        0x80    /* half a degree */
++
++/* The bits of the status byte are in the order of the limits (Table 7) */
++#define MAX6690_STATUS_LHIGH    0x40
++
++enum {
++    MAX6690_LOCAL,
++    MAX6690_REMOTE,
++    MAX6690_NUM_SENSORS,
++};
++
++struct MAX6690State {
++    I2CSlave parent_obj;
++
++    int16_t temperature[MAX6690_NUM_SENSORS]; /* in units of 1/256 degree */
++    /* High and low of the local sensor, and then of the remote one */
++    int8_t limit[MAX6690_NUM_SENSORS * 2];
++
++    uint8_t pointer;
++    uint8_t config;
++    uint8_t rate;
++    uint8_t status;
++    uint8_t count;
++};
++
++/* Above 1Hz there are no extra bits, and the reading is a rounded one */
++static bool max6690_has_ext(MAX6690State *s)
++{
++    return s->rate <= MAX6690_RATE_1HZ;
++}
++
++static int8_t max6690_degrees(MAX6690State *s, int sensor)
++{
++    int value = s->temperature[sensor];
++
++    if (!max6690_has_ext(s)) {
++        value += MAX6690_ROUNDING;
++    }
++    return MIN(value >> 8, INT8_MAX);
++}
++
++static uint8_t max6690_fraction(MAX6690State *s, int sensor)
++{
++    if (!max6690_has_ext(s)) {
++        return 0;
++    }
++    return s->temperature[sensor] & MAX6690_EXT_MASK;
++}
++
++static uint8_t max6690_faults(MAX6690State *s)
++{
++    uint8_t faults = 0;
++    int i;
++
++    for (i = 0; i < MAX6690_NUM_SENSORS; i++) {
++        int8_t value = max6690_degrees(s, i);
++
++        if (value >= s->limit[i * 2]) {
++            faults |= MAX6690_STATUS_LHIGH >> (i * 2);
++        }
++        if (value <= s->limit[i * 2 + 1]) {
++            faults |= MAX6690_STATUS_LHIGH >> (i * 2 + 1);
++        }
++    }
++    return faults;
++}
++
++static uint8_t max6690_read_status(MAX6690State *s)
++{
++    uint8_t faults = max6690_faults(s);
++    uint8_t val = s->status | faults;
++
++    /* Reading it clears what is over */
++    s->status = faults;
++    return val;
++}
++
++static uint8_t max6690_get_reg(MAX6690State *s)
++{
++    switch (s->pointer) {
++    case MAX6690_REG_LOCAL:
++        return max6690_degrees(s, MAX6690_LOCAL);
++    case MAX6690_REG_REMOTE:
++        return max6690_degrees(s, MAX6690_REMOTE);
++    case MAX6690_REG_STATUS:
++        return max6690_read_status(s);
++    case MAX6690_REG_CONFIG:
++        return s->config;
++    case MAX6690_REG_RATE:
++        return s->rate;
++    case MAX6690_REG_LIMITS ... MAX6690_REG_LIMITS_END:
++        return s->limit[s->pointer - MAX6690_REG_LIMITS];
++    case MAX6690_REG_REMOTE_EXT:
++        return max6690_fraction(s, MAX6690_REMOTE);
++    case MAX6690_REG_LOCAL_EXT:
++        return max6690_fraction(s, MAX6690_LOCAL);
++    case MAX6690_REG_DEVICE:
++        return MAX6690_DEVICE;
++    case MAX6690_REG_REVISION:
++        return MAX6690_REVISION;
++    default:
++        return 0xff;
++    }
++}
++
++static void max6690_set_reg(MAX6690State *s, uint8_t val)
++{
++    /* What was over a limit before it moves stays in the status byte */
++    s->status |= max6690_faults(s);
++
++    switch (s->pointer) {
++    case MAX6690_REG_WRITE_CONFIG:
++        s->config = val & MAX6690_CONFIG_MASK;
++        break;
++    case MAX6690_REG_WRITE_RATE:
++        s->rate = val & MAX6690_RATE_MASK;
++        break;
++    case MAX6690_REG_WRITE_LIMITS ... MAX6690_REG_WRITE_LIMITS_END:
++        s->limit[s->pointer - MAX6690_REG_WRITE_LIMITS] = val;
++        break;
++    default:
++        break;
++    }
++}
++
++static int max6690_event(I2CSlave *i2c, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        MAX6690(i2c)->count = 0;
++    }
++    return 0;
++}
++
++static uint8_t max6690_recv(I2CSlave *i2c)
++{
++    return max6690_get_reg(MAX6690(i2c));
++}
++
++static int max6690_send(I2CSlave *i2c, uint8_t data)
++{
++    MAX6690State *s = MAX6690(i2c);
++
++    if (s->count == 0) {
++        s->pointer = data;
++        s->count = 1;
++    } else {
++        max6690_set_reg(s, data);
++    }
++    return 0;
++}
++
++static void max6690_get_temperature(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    int16_t *temperature = opaque;
++    int64_t value = *temperature * 1000 / 256;
++
++    visit_type_int(v, name, &value, errp);
++}
++
++static void max6690_set_temperature(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    MAX6690State *s = MAX6690(obj);
++    int16_t *temperature = opaque;
++    int64_t value;
++
++    if (!visit_type_int(v, name, &value, errp)) {
++        return;
++    }
++    if (value < -128000 || value >= 128000) {
++        error_setg(errp, "%s is out of range", name);
++        return;
++    }
++    s->status |= max6690_faults(s);
++    *temperature = value * 256 / 1000;
++}
++
++static void max6690_reset_hold(Object *obj, ResetType type)
++{
++    MAX6690State *s = MAX6690(obj);
++    int i;
++
++    for (i = 0; i < MAX6690_NUM_SENSORS; i++) {
++        s->limit[i * 2] = MAX6690_HIGH_DEFAULT;
++        s->limit[i * 2 + 1] = (int8_t)MAX6690_LOW_DEFAULT;
++    }
++    s->pointer = MAX6690_REG_LOCAL;
++    s->config = 0;
++    s->rate = MAX6690_RATE_DEFAULT;
++    s->status = 0;
++    s->count = 0;
++}
++
++static const VMStateDescription vmstate_max6690 = {
++    .name = TYPE_MAX6690,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, MAX6690State),
++        VMSTATE_INT16_ARRAY(temperature, MAX6690State, MAX6690_NUM_SENSORS),
++        VMSTATE_INT8_ARRAY(limit, MAX6690State, MAX6690_NUM_SENSORS * 2),
++        VMSTATE_UINT8(pointer, MAX6690State),
++        VMSTATE_UINT8(config, MAX6690State),
++        VMSTATE_UINT8(rate, MAX6690State),
++        VMSTATE_UINT8(status, MAX6690State),
++        VMSTATE_UINT8(count, MAX6690State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void max6690_init(Object *obj)
++{
++    MAX6690State *s = MAX6690(obj);
++
++    object_property_add(obj, "temperature0", "int", &int_type_info,
++                        max6690_get_temperature, max6690_set_temperature,
++                        NULL, &s->temperature[MAX6690_LOCAL]);
++    object_property_add(obj, "temperature1", "int", &int_type_info,
++                        max6690_get_temperature, max6690_set_temperature,
++                        NULL, &s->temperature[MAX6690_REMOTE]);
++}
++
++static void max6690_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    dc->desc = "MAX6690 temperature sensor";
++    dc->vmsd = &vmstate_max6690;
++    RESETTABLE_CLASS(oc)->phases.hold = max6690_reset_hold;
++    k->event = max6690_event;
++    k->recv = max6690_recv;
++    k->send = max6690_send;
++}
++
++static const TypeInfo max6690_types[] = {
++    {
++        .name = TYPE_MAX6690,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(MAX6690State),
++        .instance_init = max6690_init,
++        .class_init = max6690_class_init,
++    },
++};
++
++DEFINE_TYPES(max6690_types)
+diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
+index fe36c9e..99d7684 100644
+--- a/hw/sensor/meson.build
++++ b/hw/sensor/meson.build
+@@ -9,3 +9,6 @@ system_ss.add(when: 'CONFIG_MAX34451', if_true: files('max34451.c'))
+ system_ss.add(when: 'CONFIG_LSM303DLHC_MAG', if_true: files('lsm303dlhc_mag.c'))
+ system_ss.add(when: 'CONFIG_ISL_PMBUS_VR', if_true: files('isl_pmbus_vr.c'))
+ system_ss.add(when: 'CONFIG_MAX31785', if_true: files('max31785.c'))
++system_ss.add(when: 'CONFIG_AD7417', if_true: files('ad7417.c'))
++system_ss.add(when: 'CONFIG_DS1631', if_true: files('ds1631.c'))
++system_ss.add(when: 'CONFIG_MAX6690', if_true: files('max6690.c'))
+-- 
+2.54.0 (Apple Git-157)
+

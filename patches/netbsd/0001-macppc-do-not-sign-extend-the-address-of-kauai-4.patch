@@ -1,0 +1,29 @@
+From ad320ebeb4db79efa02f6e24107bc02485e1525d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 13:17:49 +0000
+Subject: [PATCH 1/2] macppc: do not sign extend the address of kauai(4)
+
+The registers were read into an int, so an address of 0x80000000 and up
+came out as 0xffffffff80000000 on an LP64 kernel and could not be mapped.
+---
+ sys/arch/macppc/dev/kauai.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/kauai.c b/sys/arch/macppc/dev/kauai.c
+index 9d181d86f..ca7985f84 100644
+--- a/sys/arch/macppc/dev/kauai.c
++++ b/sys/arch/macppc/dev/kauai.c
+@@ -110,8 +110,8 @@ kauai_attach(device_t parent, device_t self, void *aux)
+ 	struct wdc_regs *wdr;
+ 	pci_intr_handle_t ih;
+ 	paddr_t regbase, dmabase;
+-	int node, reg[5], i;
+-	uint32_t intrs[4], intr;
++	int node, i;
++	uint32_t reg[5], intrs[4], intr;
+ 	char buf[PCI_INTRSTR_LEN];
+ 
+ 	sc->sc_wdcdev.sc_atac.atac_dev = self;
+-- 
+2.55.0
+

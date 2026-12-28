@@ -1,0 +1,591 @@
+From 957acf22d43f2308a8eedd11bf67c7cfe3ac1956 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 03:37:13 +0900
+Subject: [PATCH 07/11] hw/i2c: Add Apple's Keywest I2C controller
+
+The U3 memory controller of the Power Mac G5 has one with two buses, and
+the fan controller and the temperature sensors sit on them. The I/O chips
+of Apple have it as well.
+
+Bytes take the time they take on the bus, because Linux changes the
+acknowledge bit after it has let the next byte start.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/i2c/Kconfig               |   4 +
+ hw/i2c/keywest_i2c.c         | 477 +++++++++++++++++++++++++++++++++++
+ hw/i2c/meson.build           |   1 +
+ hw/i2c/trace-events          |   5 +
+ include/hw/i2c/keywest_i2c.h |  41 +++
+ 5 files changed, 528 insertions(+)
+ create mode 100644 hw/i2c/keywest_i2c.c
+ create mode 100644 include/hw/i2c/keywest_i2c.h
+
+diff --git a/hw/i2c/Kconfig b/hw/i2c/Kconfig
+index 0766130..9beeb4b 100644
+--- a/hw/i2c/Kconfig
++++ b/hw/i2c/Kconfig
+@@ -54,3 +54,7 @@ config PMBUS
+ config BCM2835_I2C
+     bool
+     select I2C
++
++config KEYWEST_I2C
++    bool
++    select I2C
+diff --git a/hw/i2c/keywest_i2c.c b/hw/i2c/keywest_i2c.c
+new file mode 100644
+index 0000000..33c9380
+--- /dev/null
++++ b/hw/i2c/keywest_i2c.c
+@@ -0,0 +1,477 @@
++/*
++ * I2C controller of Apple's I/O and memory controller chips ("keywest-i2c")
++ *
++ * There is no public documentation. The registers are the ones the Linux
++ * (arch/powerpc/platforms/powermac/low_i2c.c) and NetBSD
++ * (sys/arch/macppc/dev/ki2c.c) drivers use, and the order of events is one
++ * that suits both of them:
++ *
++ * - Clearing the address interrupt of a read starts the first byte.
++ * - Clearing the data interrupt of a read starts the next byte if AAK is set
++ *   at that time, and sends a STOP otherwise.
++ * - Writing the data register sends a byte.
++ * - A STOP follows by itself when a slave does not acknowledge.
++ *
++ * Bytes take the time they take on a real bus. Linux changes AAK after it
++ * has cleared the data interrupt, and relies on the byte not being there yet.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/core/irq.h"
++#include "hw/i2c/keywest_i2c.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define KW_MMIO_SIZE        0x1000
++#define KW_REG_SHIFT        4       /* "AAPL,address-step" is 0x10 */
++
++enum {
++    KW_REG_MODE,
++    KW_REG_CONTROL,
++    KW_REG_STATUS,
++    KW_REG_ISR,
++    KW_REG_IER,
++    KW_REG_ADDR,
++    KW_REG_SUBADDR,
++    KW_REG_DATA,
++};
++
++#define KW_MODE_SPEED_MASK  0x03
++#define KW_MODE_100KHZ      0x00
++#define KW_MODE_50KHZ       0x01
++#define KW_MODE_MASK        0x0c
++#define KW_MODE_DUMB        0x00
++#define KW_MODE_STANDARD    0x04
++#define KW_MODE_STANDARDSUB 0x08
++#define KW_MODE_COMBINED    0x0c
++#define KW_MODE_CHAN_SHIFT  4
++
++#define KW_CTL_AAK          0x01
++#define KW_CTL_XADDR        0x02
++#define KW_CTL_STOP         0x04
++#define KW_CTL_START        0x08
++
++#define KW_STAT_BUSY        0x01
++#define KW_STAT_LAST_AAK    0x02
++#define KW_STAT_LAST_RW     0x04
++
++#define KW_IRQ_DATA         0x01
++#define KW_IRQ_ADDR         0x02
++#define KW_IRQ_STOP         0x04
++#define KW_IRQ_START        0x08
++#define KW_IRQ_MASK         0x0f
++
++#define KW_ADDR_READ        0x01
++
++/* Clocks on the bus: eight bits and an acknowledge, and a start or a stop */
++#define KW_CLOCKS_BYTE      9
++#define KW_CLOCKS_CONDITION 1
++
++enum {
++    KW_PHASE_IDLE,
++    KW_PHASE_ADDR,      /* the address is being sent */
++    KW_PHASE_HOLD,      /* the bus is held until the driver does something */
++    KW_PHASE_SEND,
++    KW_PHASE_RECV,
++    KW_PHASE_STOP,
++};
++
++static void keywest_i2c_update_irq(KeywestI2CState *s)
++{
++    qemu_set_irq(s->irq, (s->isr & s->ier) != 0);
++}
++
++static void keywest_i2c_raise(KeywestI2CState *s, uint8_t bits)
++{
++    s->isr |= bits;
++    keywest_i2c_update_irq(s);
++}
++
++static void keywest_i2c_enter(KeywestI2CState *s, uint8_t phase, int clocks)
++{
++    int64_t hz;
++
++    switch (s->mode & KW_MODE_SPEED_MASK) {
++    case KW_MODE_100KHZ:
++        hz = 100000;
++        break;
++    case KW_MODE_50KHZ:
++        hz = 50000;
++        break;
++    default:
++        hz = 25000;
++        break;
++    }
++    s->phase = phase;
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                        clocks * NANOSECONDS_PER_SECOND / hz);
++}
++
++static bool keywest_i2c_is_read(KeywestI2CState *s)
++{
++    return s->status & KW_STAT_LAST_RW;
++}
++
++static void keywest_i2c_set_ack(KeywestI2CState *s, bool ack)
++{
++    if (ack) {
++        s->status |= KW_STAT_LAST_AAK;
++    } else {
++        s->status &= ~KW_STAT_LAST_AAK;
++    }
++}
++
++static void keywest_i2c_start(KeywestI2CState *s)
++{
++    unsigned channel = s->mode >> KW_MODE_CHAN_SHIFT;
++    int bytes = 1;
++
++    if (s->phase != KW_PHASE_IDLE) {
++        /* The driver gave up on a transfer */
++        i2c_end_transfer(s->bus[s->channel]);
++    }
++    if (channel >= KEYWEST_I2C_NUM_BUSES) {
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: no channel %u\n",
++                      __func__, channel);
++        channel = 0;
++    }
++    if ((s->mode & KW_MODE_MASK) == KW_MODE_STANDARDSUB ||
++        (s->mode & KW_MODE_MASK) == KW_MODE_COMBINED) {
++        bytes = s->addr & KW_ADDR_READ ? 3 : 2;
++    }
++
++    s->channel = channel;
++    s->data_unread = false;
++    s->status = KW_STAT_BUSY;
++    if (s->addr & KW_ADDR_READ) {
++        s->status |= KW_STAT_LAST_RW;
++    }
++    keywest_i2c_enter(s, KW_PHASE_ADDR,
++                      KW_CLOCKS_CONDITION + bytes * KW_CLOCKS_BYTE);
++}
++
++/* Returns whether the slave acknowledged all of it */
++static bool keywest_i2c_send_address(KeywestI2CState *s)
++{
++    I2CBus *bus = s->bus[s->channel];
++    uint8_t slave = s->addr >> 1;
++    bool is_read = keywest_i2c_is_read(s);
++
++    switch (s->mode & KW_MODE_MASK) {
++    case KW_MODE_STANDARD:
++        return i2c_start_transfer(bus, slave, is_read) == 0;
++    case KW_MODE_STANDARDSUB:
++        /* The drivers only write in this mode: a read is taken as combined */
++    case KW_MODE_COMBINED:
++        if (i2c_start_send(bus, slave) || i2c_send(bus, s->subaddr)) {
++            return false;
++        }
++        return !is_read || i2c_start_recv(bus, slave) == 0;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: dumb mode\n", __func__);
++        return false;
++    }
++}
++
++static void keywest_i2c_stop(KeywestI2CState *s)
++{
++    keywest_i2c_enter(s, KW_PHASE_STOP, KW_CLOCKS_CONDITION);
++}
++
++static void keywest_i2c_sent(KeywestI2CState *s, bool ack, uint8_t irq)
++{
++    keywest_i2c_set_ack(s, ack);
++    if (ack) {
++        s->phase = KW_PHASE_HOLD;
++    } else {
++        keywest_i2c_stop(s);
++    }
++    keywest_i2c_raise(s, irq);
++}
++
++static void keywest_i2c_timer(void *opaque)
++{
++    KeywestI2CState *s = opaque;
++    I2CBus *bus = s->bus[s->channel];
++
++    switch (s->phase) {
++    case KW_PHASE_ADDR:
++        keywest_i2c_sent(s, keywest_i2c_send_address(s), KW_IRQ_ADDR);
++        break;
++    case KW_PHASE_SEND:
++        keywest_i2c_sent(s, i2c_send(bus, s->data) == 0, KW_IRQ_DATA);
++        break;
++    case KW_PHASE_RECV:
++        s->data = i2c_recv(bus);
++        s->data_unread = true;
++        s->phase = KW_PHASE_HOLD;
++        keywest_i2c_set_ack(s, s->control & KW_CTL_AAK);
++        keywest_i2c_raise(s, KW_IRQ_DATA);
++        break;
++    case KW_PHASE_STOP:
++        i2c_end_transfer(bus);
++        s->phase = KW_PHASE_IDLE;
++        s->status &= ~KW_STAT_BUSY;
++        keywest_i2c_raise(s, KW_IRQ_STOP);
++        break;
++    default:
++        break;
++    }
++}
++
++static void keywest_i2c_write_control(KeywestI2CState *s, uint8_t val)
++{
++    /* The others start something, and read as zero */
++    s->control = val & KW_CTL_AAK;
++
++    if (val & KW_CTL_START) {
++        qemu_log_mask(LOG_UNIMP, "%s: START without address\n", __func__);
++    }
++    if (val & KW_CTL_XADDR) {
++        keywest_i2c_start(s);
++    } else if ((val & KW_CTL_STOP) && s->phase != KW_PHASE_IDLE &&
++               s->phase != KW_PHASE_STOP) {
++        s->data_unread = false;
++        keywest_i2c_stop(s);
++    }
++}
++
++static void keywest_i2c_ack_irq(KeywestI2CState *s, uint8_t val)
++{
++    uint8_t cleared;
++
++    /*
++     * Linux clears the data interrupt twice for each byte. Do not lose the
++     * next one when it has arrived in between.
++     */
++    if (s->data_unread) {
++        val &= ~KW_IRQ_DATA;
++    }
++    cleared = s->isr & val;
++    s->isr &= ~val;
++    keywest_i2c_update_irq(s);
++
++    if (s->phase != KW_PHASE_HOLD || !keywest_i2c_is_read(s)) {
++        return;
++    }
++    if ((cleared & KW_IRQ_ADDR) ||
++        ((cleared & KW_IRQ_DATA) && (s->control & KW_CTL_AAK))) {
++        keywest_i2c_enter(s, KW_PHASE_RECV, KW_CLOCKS_BYTE);
++    } else if (cleared & KW_IRQ_DATA) {
++        i2c_nack(s->bus[s->channel]);
++        keywest_i2c_stop(s);
++    }
++}
++
++static void keywest_i2c_write_data(KeywestI2CState *s, uint8_t val)
++{
++    if (s->phase != KW_PHASE_HOLD || keywest_i2c_is_read(s)) {
++        /* NetBSD does this when there is no slave at the address */
++        return;
++    }
++    s->data = val;
++    keywest_i2c_enter(s, KW_PHASE_SEND, KW_CLOCKS_BYTE);
++}
++
++static uint64_t keywest_i2c_read(void *opaque, hwaddr addr, unsigned size)
++{
++    KeywestI2CState *s = opaque;
++    uint8_t val = 0;
++
++    switch (addr >> KW_REG_SHIFT) {
++    case KW_REG_MODE:
++        val = s->mode;
++        break;
++    case KW_REG_CONTROL:
++        val = s->control;
++        break;
++    case KW_REG_STATUS:
++        val = s->status;
++        break;
++    case KW_REG_ISR:
++        val = s->isr;
++        break;
++    case KW_REG_IER:
++        val = s->ier;
++        break;
++    case KW_REG_ADDR:
++        val = s->addr;
++        break;
++    case KW_REG_SUBADDR:
++        val = s->subaddr;
++        break;
++    case KW_REG_DATA:
++        val = s->data;
++        s->data_unread = false;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, addr);
++        break;
++    }
++    trace_keywest_i2c_read(addr >> KW_REG_SHIFT, val);
++    return val;
++}
++
++static void keywest_i2c_write(void *opaque, hwaddr addr, uint64_t val,
++                              unsigned size)
++{
++    KeywestI2CState *s = opaque;
++
++    trace_keywest_i2c_write(addr >> KW_REG_SHIFT, val);
++    switch (addr >> KW_REG_SHIFT) {
++    case KW_REG_MODE:
++        s->mode = val;
++        break;
++    case KW_REG_CONTROL:
++        keywest_i2c_write_control(s, val);
++        break;
++    case KW_REG_STATUS:
++        /* The drivers write a zero before a transfer; it is set at the start */
++        break;
++    case KW_REG_ISR:
++        keywest_i2c_ack_irq(s, val);
++        break;
++    case KW_REG_IER:
++        s->ier = val & KW_IRQ_MASK;
++        keywest_i2c_update_irq(s);
++        break;
++    case KW_REG_ADDR:
++        s->addr = val;
++        break;
++    case KW_REG_SUBADDR:
++        s->subaddr = val;
++        break;
++    case KW_REG_DATA:
++        keywest_i2c_write_data(s, val);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: bad offset 0x%" HWADDR_PRIx "\n",
++                      __func__, addr);
++        break;
++    }
++}
++
++/*
++ * A register is a byte in a cell of its own. Which byte of the cell differs
++ * from chip to chip ("AAPL,address" ends in 3 in U3), so all of them do here.
++ */
++static const MemoryRegionOps keywest_i2c_ops = {
++    .read = keywest_i2c_read,
++    .write = keywest_i2c_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++static void keywest_i2c_reset_enter(Object *obj, ResetType type)
++{
++    KeywestI2CState *s = KEYWEST_I2C(obj);
++
++    if (s->phase != KW_PHASE_IDLE) {
++        i2c_end_transfer(s->bus[s->channel]);
++    }
++    timer_del(s->timer);
++    s->phase = KW_PHASE_IDLE;
++    s->channel = 0;
++    s->data_unread = false;
++    s->mode = 0;
++    s->control = 0;
++    s->status = 0;
++    s->isr = 0;
++    s->ier = 0;
++    s->addr = 0;
++    s->subaddr = 0;
++    s->data = 0;
++}
++
++static void keywest_i2c_reset_hold(Object *obj, ResetType type)
++{
++    keywest_i2c_update_irq(KEYWEST_I2C(obj));
++}
++
++static int keywest_i2c_post_load(void *opaque, int version_id)
++{
++    KeywestI2CState *s = opaque;
++
++    return s->channel < KEYWEST_I2C_NUM_BUSES ? 0 : -EINVAL;
++}
++
++static const VMStateDescription vmstate_keywest_i2c = {
++    .name = TYPE_KEYWEST_I2C,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = keywest_i2c_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_TIMER_PTR(timer, KeywestI2CState),
++        VMSTATE_UINT8(phase, KeywestI2CState),
++        VMSTATE_UINT8(channel, KeywestI2CState),
++        VMSTATE_BOOL(data_unread, KeywestI2CState),
++        VMSTATE_UINT8(mode, KeywestI2CState),
++        VMSTATE_UINT8(control, KeywestI2CState),
++        VMSTATE_UINT8(status, KeywestI2CState),
++        VMSTATE_UINT8(isr, KeywestI2CState),
++        VMSTATE_UINT8(ier, KeywestI2CState),
++        VMSTATE_UINT8(addr, KeywestI2CState),
++        VMSTATE_UINT8(subaddr, KeywestI2CState),
++        VMSTATE_UINT8(data, KeywestI2CState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void keywest_i2c_init(Object *obj)
++{
++    KeywestI2CState *s = KEYWEST_I2C(obj);
++    int i;
++
++    memory_region_init_io(&s->iomem, obj, &keywest_i2c_ops, s,
++                          TYPE_KEYWEST_I2C, KW_MMIO_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    for (i = 0; i < KEYWEST_I2C_NUM_BUSES; i++) {
++        g_autofree char *name = g_strdup_printf("i2c.%d", i);
++
++        s->bus[i] = i2c_init_bus(DEVICE(obj), name);
++    }
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, keywest_i2c_timer, s);
++}
++
++static void keywest_i2c_finalize(Object *obj)
++{
++    timer_free(KEYWEST_I2C(obj)->timer);
++}
++
++static void keywest_i2c_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    ResettableClass *rc = RESETTABLE_CLASS(oc);
++
++    dc->desc = "Apple Keywest I2C controller";
++    dc->vmsd = &vmstate_keywest_i2c;
++    rc->phases.enter = keywest_i2c_reset_enter;
++    rc->phases.hold = keywest_i2c_reset_hold;
++}
++
++static const TypeInfo keywest_i2c_types[] = {
++    {
++        .name = TYPE_KEYWEST_I2C,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(KeywestI2CState),
++        .instance_init = keywest_i2c_init,
++        .instance_finalize = keywest_i2c_finalize,
++        .class_init = keywest_i2c_class_init,
++    },
++};
++
++DEFINE_TYPES(keywest_i2c_types)
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index 88aea35..82ecd49 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -19,4 +19,5 @@ i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
+ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
++i2c_ss.add(when: 'CONFIG_KEYWEST_I2C', if_true: files('keywest_i2c.c'))
+ system_ss.add_all(when: 'CONFIG_I2C', if_true: i2c_ss)
+diff --git a/hw/i2c/trace-events b/hw/i2c/trace-events
+index 1ad0e95..0444596 100644
+--- a/hw/i2c/trace-events
++++ b/hw/i2c/trace-events
+@@ -61,3 +61,8 @@ pca954x_read_data(uint8_t value) "PCA954X read data: 0x%02x"
+ 
+ imx_i2c_read(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s:[%s (0x%" PRIx64 ")] -> 0x%02" PRIx64
+ imx_i2c_write(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s:[%s (0x%" PRIx64 ")] <- 0x%02" PRIx64
++
++# keywest_i2c.c
++
++keywest_i2c_read(unsigned int reg, uint8_t val) "reg %u -> 0x%02x"
++keywest_i2c_write(unsigned int reg, uint8_t val) "reg %u <- 0x%02x"
+diff --git a/include/hw/i2c/keywest_i2c.h b/include/hw/i2c/keywest_i2c.h
+new file mode 100644
+index 0000000..de4f000
+--- /dev/null
++++ b/include/hw/i2c/keywest_i2c.h
+@@ -0,0 +1,41 @@
++/*
++ * I2C controller of Apple's I/O and memory controller chips ("keywest-i2c")
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_I2C_KEYWEST_I2C_H
++#define HW_I2C_KEYWEST_I2C_H
++
++#include "hw/core/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "qom/object.h"
++
++#define TYPE_KEYWEST_I2C "keywest-i2c"
++OBJECT_DECLARE_SIMPLE_TYPE(KeywestI2CState, KEYWEST_I2C)
++
++#define KEYWEST_I2C_NUM_BUSES 2
++
++struct KeywestI2CState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    I2CBus *bus[KEYWEST_I2C_NUM_BUSES];
++    QEMUTimer *timer;
++    qemu_irq irq;
++
++    uint8_t phase;
++    uint8_t channel;        /* the bus of the transfer under way */
++    bool data_unread;       /* a received byte is waiting in the data register */
++
++    uint8_t mode;
++    uint8_t control;
++    uint8_t status;
++    uint8_t isr;
++    uint8_t ier;
++    uint8_t addr;
++    uint8_t subaddr;
++    uint8_t data;
++};
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

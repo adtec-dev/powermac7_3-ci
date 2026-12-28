@@ -1,0 +1,304 @@
+From 03f8463425594052b0a76ecd935c9e5444931eee Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 11:09:55 +0000
+Subject: [PATCH 2/4] ppc: give the Power Mac G5 two address cells
+
+The root node of a real one has #address-cells of 2, and NetBSD counts on
+it to find the configuration space in the "reg" of /ht.  With one cell it
+found no bus there at all.
+
+"claim", "map" and "translate" take and give two cells for a physical
+address as well, with phys.lo on the top of the stack.  IEEE 1275 has it
+the other way round, but the boot loader of NetBSD had to be changed to
+this order to work on a real machine.  "available" keeps one cell, as it
+does there.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c        | 23 ++++++++++++++++++++---
+ arch/ppc/qemu/methods.c     | 34 +++++++++++++++++++++++++++++-----
+ arch/ppc/qemu/ofmem.c       | 35 ++++++++++++++++++++++++++---------
+ arch/ppc/qemu/tree.fs       | 18 +++++++++++++++++-
+ drivers/macio.c             | 18 +++++++++++-------
+ include/libopenbios/ofmem.h |  1 +
+ 6 files changed, 104 insertions(+), 25 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index f926d69..4c4f864 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -313,9 +313,25 @@ static void
+ push_physaddr(phys_addr_t value)
+ {
+     PUSH(value);
+-#ifdef CONFIG_PPC64
+-    PUSH(value >> 32);
+-#endif
++    if (ofmem_arch_get_physaddr_cellsize() == 2)
++        PUSH((uint64_t)value >> 32);
++}
++
++/* The root of the device tree starts out with one address cell */
++static void
++set_two_address_cells(void)
++{
++    phandle_t root = find_dev("/");
++    uint32_t props[3];
++
++    ofmem_set_physaddr_cellsize(2);
++    feval("2 to host-#acells");
++    set_int_property(root, "#address-cells", 2);
++
++    props[0] = 0;
++    props[1] = __cpu_to_be32(0xff800000);
++    props[2] = 0;
++    set_property(find_dev("/rom"), "reg", (char *)props, sizeof(props));
+ }
+ 
+ /* From drivers/timer.c */
+@@ -1002,6 +1018,7 @@ arch_of_init(void)
+         ob_unin_init();
+         break;
+     case ARCH_POWERMAC7_3:
++        set_two_address_cells();
+         macio_nvram_init("/", 0);
+         ob_pci_init_u3(&powermac7_3_agp, &known_arch[ARCH_POWERMAC7_3]);
+         ob_u3_init();
+diff --git a/arch/ppc/qemu/methods.c b/arch/ppc/qemu/methods.c
+index a423b9f..85f22bf 100644
+--- a/arch/ppc/qemu/methods.c
++++ b/arch/ppc/qemu/methods.c
+@@ -167,6 +167,30 @@ DECLARE_UNNAMED_NODE( mmu, INSTALL_OPEN, 0 );
+ DECLARE_NODE( mmu_ciface, 0, 0, "+/openprom/client-services" );
+ 
+ 
++/*
++ * IEEE 1275 has phys.hi on the top of the stack.  The firmware of a Power Mac
++ * G5 has phys.lo there: the boot loader of NetBSD followed the standard, and
++ * had to be changed to work on one (loadfile_machdep.c 1.2).
++ */
++static phys_addr_t
++pop_phys( void )
++{
++	phys_addr_t phys = POP();
++
++	/* There is nothing above 4GB to give */
++	if (ofmem_arch_get_physaddr_cellsize() == 2 && POP() != 0)
++		phys = -1;
++	return phys;
++}
++
++static void
++push_phys( phys_addr_t phys )
++{
++	if (ofmem_arch_get_physaddr_cellsize() == 2)
++		PUSH((phys == (phys_addr_t)-1) ? -1 : (uint64_t)phys >> 32);
++	PUSH(phys);
++}
++
+ /* ( [phys] size align --- base ) */
+ static void
+ mem_claim( void )
+@@ -176,19 +200,19 @@ mem_claim( void )
+ 	phys_addr_t phys = -1;
+ 
+ 	if (!align) {
+-		phys = POP();
++		phys = pop_phys();
+ 	}
+ 
+ 	phys = ofmem_claim_phys(phys, size, align);
+ 
+-	PUSH(phys);
++	push_phys(phys);
+ }
+ 
+ /* ( phys size --- ) */
+ static void
+ mem_release( void )
+ {
+-	POP(); POP();
++	POP(); pop_phys();
+ }
+ 
+ /* ( [virt] size align --- base ) */
+@@ -222,7 +246,7 @@ mmu_map( void )
+ 	ucell mode = POP();
+ 	ucell size = POP();
+ 	ucell virt = POP();
+-	ucell phys = POP();
++	ucell phys = pop_phys();
+ 	ucell ret;
+ 
+ 	/* printk("mmu_map: %x %x %x %x\n", phys, virt, size, mode ); */
+@@ -253,7 +277,7 @@ mmu_translate( void )
+ 	if( phys == -1 ) {
+ 		PUSH( 0 );
+ 	} else {
+-		PUSH( phys );
++		push_phys( phys );
+                 PUSH( mode );
+ 		PUSH( -1 );
+ 	}
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index 3a21d25..aa3a542 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -138,21 +138,28 @@ retain_t *ofmem_arch_get_retained(void)
+     return NULL;
+ }
+ 
+-int ofmem_arch_get_physaddr_cellsize(void)
+-{
+ #ifdef CONFIG_PPC64
+-    return 2;
++static int physaddr_cells = 2;
+ #else
+-    return 1;
++static int physaddr_cells = 1;
+ #endif
++
++void ofmem_set_physaddr_cellsize(int cells)
++{
++    physaddr_cells = cells;
++}
++
++int ofmem_arch_get_physaddr_cellsize(void)
++{
++    return physaddr_cells;
+ }
+ 
+ int ofmem_arch_encode_physaddr(ucell *p, phys_addr_t value)
+ {
+     int n = 0;
+-#ifdef CONFIG_PPC64
+-    p[n++] = value >> 32;
+-#endif
++
++    if (physaddr_cells == 2)
++        p[n++] = (uint64_t)value >> 32;
+     p[n++] = value;
+     return n;
+ }
+@@ -183,11 +190,21 @@ void ofmem_arch_create_translation_entry(ucell *transentry, translation_t *t)
+     transentry[i++] = t->mode;
+ }
+ 
++/* A Power Mac G5 has two address cells, and yet one in "available" */
++static int available_physaddr_cells(void)
++{
++#ifdef CONFIG_PPC64
++    return physaddr_cells;
++#else
++    return 1;
++#endif
++}
++
+ /* Return the size of a memory available entry given the phandle in cells */
+ int ofmem_arch_get_available_entry_size(phandle_t ph)
+ {
+     if (ph == s_phandle_memory) {
+-        return 1 + ofmem_arch_get_physaddr_cellsize();
++        return 1 + available_physaddr_cells();
+     } else {
+         return 1 + 1;
+     }
+@@ -198,7 +215,7 @@ void ofmem_arch_create_available_entry(phandle_t ph, ucell *availentry, phys_add
+ {
+     int i = 0;
+ 
+-    if (ph == s_phandle_memory) {
++    if (ph == s_phandle_memory && available_physaddr_cells() == 2) {
+         i += ofmem_arch_encode_physaddr(availentry, start);
+     } else {
+ 	availentry[i++] = start;
+diff --git a/arch/ppc/qemu/tree.fs b/arch/ppc/qemu/tree.fs
+index 06583ab..317f4ae 100644
+--- a/arch/ppc/qemu/tree.fs
++++ b/arch/ppc/qemu/tree.fs
+@@ -29,10 +29,26 @@ include config.fs
+ " /" find-device
+ \ Apple calls the root node device-tree
+ " device-tree" device-name
+-[IFDEF] CONFIG_PPC64 2 [ELSE] 1 [THEN] encode-int " #address-cells" property
++[IFDEF] CONFIG_PPC64 2 [ELSE] 1 [THEN] value host-#acells
++host-#acells encode-int " #address-cells" property
+ 1 encode-int " #size-cells" property
+ h# 05f5e100 encode-int " clock-frequency" property
+ 
++	\ With two cells an address is written phys.hi,phys.lo
++	: decode-unit ( str len -- phys.lo .. phys.hi )
++	  host-#acells parse-nhex
++	;
++
++	: encode-unit ( phys.lo .. phys.hi -- str len )
++	  host-#acells 2 = if
++	    swap pocket tohexstr
++	    " ," pocket tmpstrcat >r
++	    rot pocket tohexstr r> tmpstrcat drop
++	  else
++	    pocket tohexstr
++	  then
++	;
++
+ 	: dma-sync
+ 	  (dma-sync)
+ 	;
+diff --git a/drivers/macio.c b/drivers/macio.c
+index 6f77692..3e8a83c 100644
+--- a/drivers/macio.c
++++ b/drivers/macio.c
+@@ -83,7 +83,8 @@ void macio_nvram_init(const char *path, phys_addr_t addr)
+ {
+ 	phandle_t chosen, aliases;
+ 	phandle_t dnode;
+-	int props[2];
++	u32 props[3];
++	int ncells = 0;
+ 	char buf[64];
+         unsigned long nvram_size, nvram_offset;
+ 
+@@ -95,9 +96,11 @@ void macio_nvram_init(const char *path, phys_addr_t addr)
+ 	snprintf(buf, sizeof(buf), "%s", path);
+ 	dnode = nvram_init(buf);
+ 	set_int_property(dnode, "#bytes", arch_nvram_size() );
+-	props[0] = __cpu_to_be32(nvram_offset);
+-	props[1] = __cpu_to_be32(nvram_size);
+-	set_property(dnode, "reg", (char *)&props, sizeof(props));
++	if (get_int_property(find_dev(path), "#address-cells", NULL) == 2)
++		props[ncells++] = 0;
++	props[ncells++] = __cpu_to_be32(nvram_offset);
++	props[ncells++] = __cpu_to_be32(nvram_size);
++	set_property(dnode, "reg", (char *)props, ncells * sizeof(props[0]));
+ 	set_property(dnode, "device_type", "nvram", 6);
+ 	NEWWORLD(set_property(dnode, "compatible", "nvram,flash", 12));
+ 
+@@ -298,9 +301,10 @@ ob_u3_init(void)
+         set_int_property(dnode, "device-rev", 0x35);
+         set_int_property(dnode, "#address-cells", 1);
+         set_int_property(dnode, "#size-cells", 1);
+-        props[0] = __cpu_to_be32(0xf8000000);
+-        props[1] = __cpu_to_be32(0x01000000);
+-        set_property(dnode, "reg", (char *)&props, 2 * sizeof(props[0]));
++        props[0] = 0;
++        props[1] = __cpu_to_be32(0xf8000000);
++        props[2] = __cpu_to_be32(0x01000000);
++        set_property(dnode, "reg", (char *)&props, 3 * sizeof(props[0]));
+         /* child, parent, size */
+         props[0] = __cpu_to_be32(0xf8000000);
+         props[1] = __cpu_to_be32(0xf8000000);
+diff --git a/include/libopenbios/ofmem.h b/include/libopenbios/ofmem.h
+index 0b19db1..cef861d 100644
+--- a/include/libopenbios/ofmem.h
++++ b/include/libopenbios/ofmem.h
+@@ -67,6 +67,7 @@ extern ucell		ofmem_arch_get_iomem_base(void);
+ extern ucell		ofmem_arch_get_iomem_top(void);
+ extern retain_t*	ofmem_arch_get_retained(void);
+ extern int		ofmem_arch_get_physaddr_cellsize(void);
++extern void		ofmem_set_physaddr_cellsize(int cells);
+ extern int		ofmem_arch_encode_physaddr(ucell *p, phys_addr_t value);
+ extern int		ofmem_arch_get_available_entry_size(phandle_t ph);
+ extern void 		ofmem_arch_create_available_entry(phandle_t ph, ucell *availentry, phys_addr_t start, ucell size);
+-- 
+2.55.0
+

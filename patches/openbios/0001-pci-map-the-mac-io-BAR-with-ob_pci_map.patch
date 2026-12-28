@@ -1,0 +1,60 @@
+From 8a1fc090e4277d635bda9f81825310d7cce1df00 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 15:49:30 +0000
+Subject: [PATCH] pci: map the mac-io BAR with ob_pci_map()
+
+The mac-io callbacks passed the raw BAR address to the macio drivers,
+so the ESCC, CUDA/PMU, IDE and OpenPIC registers were only reachable
+through the 1:1 mapping that the DSI handler creates on demand. Such
+mappings are not listed in the "translations" property.
+
+A client that takes over the MMU copies "translations" and keeps those
+mappings intact so that it can still call back into the firmware
+(PowerPC Processor Binding 2.1, sections 4.2.6 and 5.1.7). Since mac-io
+was not listed, the first firmware access to it after the client takes
+over faults in the client. NetBSD/macppc64 on the 970 hits this on halt
+when exit writes to the ESCC, and panics with a DSI at 0x80013020.
+32-bit clients usually escape this because they keep a 1:1 BAT over
+the I/O space.
+
+Map BAR 0 with ob_pci_map() as the sungem and lsi53c810 callbacks
+already do, so that the range is claimed and listed in "translations".
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/pci.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pci.c b/drivers/pci.c
+index f30e427..2dc23e2 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -987,7 +987,11 @@ int macio_heathrow_config_cb (const pci_config_t *config)
+ 	pci_set_ranges(config);
+ 
+ #ifdef CONFIG_DRIVER_MACIO
+-        ob_macio_heathrow_init(config->path, config->assigned[0] & ~0x0000000F);
++        ucell virt;
++
++        /* Map PCI memory BAR 0 so that it is listed in "translations" */
++        virt = ob_pci_map(config->assigned[0], config->sizes[0]);
++        ob_macio_heathrow_init(config->path, virt);
+ #endif
+ 	return 0;
+ }
+@@ -997,7 +1001,11 @@ int macio_keylargo_config_cb (const pci_config_t *config)
+         pci_set_ranges(config);
+ 
+ #ifdef CONFIG_DRIVER_MACIO
+-        ob_macio_keylargo_init(config->path, config->assigned[0] & ~0x0000000F);
++        ucell virt;
++
++        /* Map PCI memory BAR 0 so that it is listed in "translations" */
++        virt = ob_pci_map(config->assigned[0], config->sizes[0]);
++        ob_macio_keylargo_init(config->path, virt);
+ #endif
+         return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

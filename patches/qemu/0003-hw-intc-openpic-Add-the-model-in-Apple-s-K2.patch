@@ -1,0 +1,66 @@
+From 7771d116eb940cedc70c07c4e0ad19d0cd20987d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 13:17:44 +0000
+Subject: [PATCH 3/6] hw/intc/openpic: Add the model in Apple's K2
+
+The interrupt controller of the K2 I/O chip has 120 sources, against the
+64 of the KeyLargo one.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/intc/openpic.c        | 10 ++++++----
+ include/hw/ppc/openpic.h |  4 ++++
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
+index 6f9a562163..8e9b601c70 100644
+--- a/hw/intc/openpic.c
++++ b/hw/intc/openpic.c
+@@ -1570,16 +1570,18 @@ static void openpic_realize(DeviceState *dev, Error **errp)
+         break;
+ 
+     case OPENPIC_MODEL_KEYLARGO:
+-        opp->nb_irqs = KEYLARGO_MAX_EXT;
++    case OPENPIC_MODEL_K2:
++        opp->nb_irqs = opp->model == OPENPIC_MODEL_K2 ? K2_MAX_EXT
++                                                      : KEYLARGO_MAX_EXT;
+         opp->vid = VID_REVISION_1_2;
+         opp->vir = VIR_GENERIC;
+         opp->vector_mask = 0xFF;
+         opp->tfrr_reset = 4160000;
+         opp->ivpr_reset = IVPR_MASK_MASK | IVPR_MODE_MASK;
+         opp->idr_reset = 0;
+-        opp->max_irq = KEYLARGO_MAX_IRQ;
+-        opp->irq_ipi0 = KEYLARGO_IPI_IRQ;
+-        opp->irq_tim0 = KEYLARGO_TMR_IRQ;
++        opp->max_irq = opp->nb_irqs + KEYLARGO_MAX_IPI;
++        opp->irq_ipi0 = opp->nb_irqs;
++        opp->irq_tim0 = opp->max_irq;
+         opp->brr1 = -1;
+         opp->mpic_mode_mask = GCR_MODE_MIXED;
+ 
+diff --git a/include/hw/ppc/openpic.h b/include/hw/ppc/openpic.h
+index 5856955af9..f611a5124b 100644
+--- a/include/hw/ppc/openpic.h
++++ b/include/hw/ppc/openpic.h
+@@ -24,6 +24,7 @@ typedef struct IrqLines { qemu_irq irq[OPENPIC_OUTPUT_NB]; } IrqLines;
+ #define OPENPIC_MODEL_FSL_MPIC_20 1
+ #define OPENPIC_MODEL_FSL_MPIC_42 2
+ #define OPENPIC_MODEL_KEYLARGO    3
++#define OPENPIC_MODEL_K2          4
+ 
+ #define OPENPIC_MAX_SRC     256
+ #define OPENPIC_MAX_TMR     4
+@@ -41,6 +42,9 @@ typedef struct IrqLines { qemu_irq irq[OPENPIC_OUTPUT_NB]; } IrqLines;
+ /* Timers don't exist but this makes the code happy... */
+ #define KEYLARGO_TMR_IRQ  (KEYLARGO_IPI_IRQ + KEYLARGO_MAX_IPI)
+ 
++/* K2, the successor of KeyLargo in the G5: as many as Linux finds on one */
++#define K2_MAX_EXT        120
++
+ typedef struct FslMpicInfo {
+     int max_ext;
+ } FslMpicInfo;
+-- 
+2.55.0
+

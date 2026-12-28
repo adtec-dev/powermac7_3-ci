@@ -1,0 +1,85 @@
+From b79b25c2cefc5df806b21b5871dd1398872e52de Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 14:51:05 +0000
+Subject: [PATCH 4/4] powerpc/oea: map the console frame buffer on the OEA64 G5
+ kernel too
+
+rascons_finalize() starts to draw on a 64-bit bridge CPU as soon as the
+MMU is on, but only the PPC_OEA64_BRIDGE branch of ofwoea_initppc() had
+the frame buffer mapped by then.  A kernel with a segment table or an
+SLB took a DSI at the first character, and again while printing that.
+
+Move the mapping to a function and call it in both branches.
+---
+ sys/arch/powerpc/oea/ofwoea_machdep.c | 41 ++++++++++++++++++---------
+ 1 file changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index ec80b5b88..2c2fb7c29 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -219,6 +219,28 @@ ofwoea_papr_probe(void)
+ }
+ #endif /* PPC_OEA64_SLB */
+ 
++#if defined(PMAC_G5) && NWSDISPLAY > 0
++/*
++ * Map the frame buffer of the console 1:1.
++ */
++static void
++ofwoea_map_console_fb(void)
++{
++	struct rasops_info * const ri = &rascons_console_screen.scr_ri;
++	vaddr_t va, eva;
++
++	if (ri->ri_bits == NULL)
++		return;
++
++	va = trunc_page((vaddr_t)ri->ri_bits);
++	eva = round_page((vaddr_t)ri->ri_bits + ri->ri_height * ri->ri_stride);
++	for (; va < eva; va += PAGE_SIZE) {
++		pmap_enter(pmap_kernel(), va, va, VM_PROT_READ | VM_PROT_WRITE,
++		    PMAP_NOCACHE | PMAP_WIRED);
++	}
++}
++#endif
++
+ void
+ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ {
+@@ -336,6 +358,10 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	 */
+ 	pmap_setup_segment0_map(0, msgbuf_paddr, msgbuf_paddr,
+ 	    round_page(MSGBUFSIZE), 0x0);
++#if defined(PMAC_G5) && NWSDISPLAY > 0
++	/* rascons_finalize() below draws on it. */
++	ofwoea_map_console_fb();
++#endif
+ #endif /* PPC_OEA64 || PPC_OEA64_SLB */
+ 
+ #if defined (PPC_OEA64_BRIDGE)
+@@ -375,20 +401,7 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 		}
+ 
+ #if NWSDISPLAY > 0
+-		/* Map video frame buffer */
+-
+-		struct rasops_info *ri = &rascons_console_screen.scr_ri;
+-
+-		if (ri->ri_bits != NULL) {
+-			for (va = (vaddr_t) ri->ri_bits;
+-			    va < round_page((vaddr_t) ri->ri_bits +
+-				ri->ri_height * ri->ri_stride);
+-			    va += PAGE_SIZE) {
+-				pmap_enter(pmap_kernel(), va, va,
+-				    VM_PROT_READ | VM_PROT_WRITE,
+-				    PMAP_NOCACHE | PMAP_WIRED);
+-			}
+-		}
++		ofwoea_map_console_fb();
+ #endif
+ 	}
+ #elif defined (MAMBO)
+-- 
+2.55.0
+

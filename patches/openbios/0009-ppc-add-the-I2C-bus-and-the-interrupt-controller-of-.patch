@@ -1,0 +1,521 @@
+From 620976e7f4a1726bd930a65e4f5aac02726a11d5 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 03:41:43 +0900
+Subject: [PATCH] ppc: add the I2C bus and the interrupt controller of U3
+
+The device tree of a Power Mac G5 has the temperature sensors and the fan
+controller below them, and the calibration data of the processor, which is
+read from its EEPROM.  NetBSD and Linux look for all of these there.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/build.xml |   1 +
+ drivers/macio.c   |  30 ----
+ drivers/u3.c      | 442 ++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 443 insertions(+), 30 deletions(-)
+ create mode 100644 drivers/u3.c
+
+diff --git a/drivers/build.xml b/drivers/build.xml
+index 5a28bc2..c2d4330 100644
+--- a/drivers/build.xml
++++ b/drivers/build.xml
+@@ -19,6 +19,7 @@
+   <object source="vga_load_regs.c" condition="DRIVER_VGA"/>
+   <object source="vga_set_mode.c" condition="DRIVER_VGA"/>
+   <object source="macio.c" condition="DRIVER_MACIO"/>
++  <object source="u3.c" condition="DRIVER_MACIO"/>
+   <object source="pc_kbd.c" condition="DRIVER_PC_KBD"/>
+   <object source="pc_serial.c" condition="DRIVER_PC_SERIAL"/>
+   <object source="escc.c" condition="DRIVER_ESCC"/>
+diff --git a/drivers/macio.c b/drivers/macio.c
+index eff7103..54de00f 100644
+--- a/drivers/macio.c
++++ b/drivers/macio.c
+@@ -284,36 +284,6 @@ ob_unin_init(void)
+         fword("finish-device");
+ }
+ 
+-void
+-ob_u3_init(void)
+-{
+-        phandle_t dnode;
+-        u32 props[4];
+-
+-        fword("new-device");
+-        push_str("u3");
+-        fword("device-name");
+-
+-        dnode = find_dev("/u3");
+-        set_property(dnode, "device_type", "memory-controller", 18);
+-        set_property(dnode, "model", "AAPL,U3", 8);
+-        set_property(dnode, "compatible", "u3", 3);
+-        set_int_property(dnode, "device-rev", 0x35);
+-        set_int_property(dnode, "#address-cells", 1);
+-        set_int_property(dnode, "#size-cells", 1);
+-        props[0] = 0;
+-        props[1] = __cpu_to_be32(0xf8000000);
+-        props[2] = __cpu_to_be32(0x01000000);
+-        set_property(dnode, "reg", (char *)&props, 3 * sizeof(props[0]));
+-        /* child, parent, size */
+-        props[0] = __cpu_to_be32(0xf8000000);
+-        props[1] = __cpu_to_be32(0xf8000000);
+-        props[2] = __cpu_to_be32(0x10000000);
+-        set_property(dnode, "ranges", (char *)&props, 3 * sizeof(props[0]));
+-
+-        fword("finish-device");
+-}
+-
+ static void macio_gpio_init(const char *path)
+ {
+     fword("new-device");
+diff --git a/drivers/u3.c b/drivers/u3.c
+new file mode 100644
+index 0000000..9c18149
+--- /dev/null
++++ b/drivers/u3.c
+@@ -0,0 +1,442 @@
++/*
++ *   The U3 memory controller of the Power Mac G5, and what is on its I2C bus
++ *
++ *   The nodes and their properties are those that Open Firmware 5.1.8f7 has
++ *   on a PowerMac7,3.  Left out are the "platform-..." properties, which are
++ *   scripts for the drivers of Mac OS X, and the devices QEMU does not have.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/byteorder.h"
++#include "libc/vsprintf.h"
++#include "asm/io.h"
++
++#include "drivers/drivers.h"
++#include "timer.h"
++
++#define U3_BASE             0xf8000000
++#define U3_I2C_BASE         0xf8001000
++#define U3_MPIC_BASE        0xf8040000
++
++/* Registers of the I2C controller, one byte in each cell of 16 */
++#define KW_REG(n)           ((volatile uint8_t *)(U3_I2C_BASE + (n) * 0x10 + 3))
++#define KW_MODE             KW_REG(0)
++#define KW_CONTROL          KW_REG(1)
++#define KW_STATUS           KW_REG(2)
++#define KW_ISR              KW_REG(3)
++#define KW_IER              KW_REG(4)
++#define KW_ADDR             KW_REG(5)
++#define KW_DATA             KW_REG(7)
++
++#define KW_MODE_STANDARD    0x04    /* 100kHz, first bus */
++#define KW_CONTROL_AAK      0x01
++#define KW_CONTROL_XADDR    0x02
++#define KW_CONTROL_STOP     0x04
++#define KW_STATUS_LAST_AAK  0x02
++#define KW_IRQ_DATA         0x01
++#define KW_IRQ_ADDR         0x02
++#define KW_IRQ_STOP         0x04
++#define KW_IRQ_ALL          0x0f
++
++#define KW_POLL_USECS       10
++#define KW_POLL_MAX         10000   /* a tenth of a second */
++
++#define CPUID_SIZE          160
++
++typedef struct {
++    const char *name;
++    const void *data;
++    int len;
++} u3_prop_t;
++
++typedef struct u3_node {
++    const char *name;
++    const u3_prop_t *props;
++    const struct u3_node *children;
++} u3_node_t;
++
++/* More than one string: "a\0b" */
++#define STRS(n, s)          { n, s, sizeof(s) }
++#define INTS(n, ...)        { n, (const u32[]){ __VA_ARGS__ }, \
++                              sizeof((const u32[]){ __VA_ARGS__ }) }
++#define FLAG(n)             { n, "", 0 }
++#define PROPS(...)          (const u3_prop_t[]){ __VA_ARGS__, { NULL, NULL, 0 } }
++#define NODES(...)          (const u3_node_t[]){ __VA_ARGS__, \
++                                                 { NULL, NULL, NULL } }
++
++/* A sensor or a fan below one of the devices */
++#define SENSOR(n, r, t, l, i, z, ...) \
++    { n, PROPS(INTS("reg", r), STRS("device_type", t), \
++               STRS("location", l), INTS("sensor-id", i), INTS("zone", z), \
++               INTS("version", 2), FLAG("built-in"), ## __VA_ARGS__), NULL }
++#define POLLED              INTS("polling-period", 10, 0xffffffff)
++#define NOT_POLLED          INTS("polling-period", 0xffffffff, 0xffffffff)
++#define FAN(n, r, t, l, i, z) \
++    { n, PROPS(INTS("reg", r), STRS("device_type", t), \
++               STRS("location", l), INTS("control-id", i), INTS("zone", z), \
++               INTS("version", 2), FLAG("built-in")), NULL }
++#define RPM(n, r, l, i, z)  FAN(n, r, "fan-rpm-control", l, i, z)
++#define PWM(n, r, l, i, z)  FAN(n, r, "fan-pwm-control", l, i, z)
++
++#define DEVICE(r, t) \
++    INTS("reg", r), STRS("device_type", t), STRS("compatible", t), \
++    INTS("#address-cells", 1), INTS("#size-cells", 0), FLAG("built-in")
++
++static const u3_node_t u3_i2c_devices[] = {
++    {
++        "temp-monitor",
++        PROPS(DEVICE(0x94, "ds1775"),
++              INTS("hwsensor-params-version", 1),
++              INTS("hwsensor-id", 4),
++              INTS("hwsensor-zone", 1),
++              STRS("hwsensor-type", "temperature"),
++              STRS("hwsensor-location", "DRIVE BAY"),
++              INTS("hwsensor-polling-period", 10)),
++        NODES(SENSOR("temperature", 0, "temperature", "DRIVE BAY", 4, 1,
++                     POLLED)),
++    },
++    {
++        "temp-monitor",
++        PROPS(DEVICE(0x98, "max6690"),
++              INTS("hwsensor-params-version", 1),
++              INTS("hwsensor-id", 6, 7),
++              INTS("hwsensor-zone", 4, 4),
++              STRS("hwsensor-type", "temperature\0temperature"),
++              STRS("hwsensor-location", "BACKSIDE\0U3 HEATSINK"),
++              INTS("hwsensor-polling-period", 10, 10)),
++        NODES(SENSOR("internal-temperature", 0, "temperature", "BACKSIDE",
++                     6, 4, POLLED),
++              SENSOR("external-temperature", 1, "temperature", "U3 HEATSINK",
++                     7, 4, POLLED)),
++    },
++    {
++        "temp-monitor",
++        PROPS(DEVICE(0x96, "ds1631"),
++              INTS("hwsensor-params-version", 2)),
++        NODES(SENSOR("temperature", 0, "temperature", "MLB INLET AMB", 9, 0)),
++    },
++    {
++        "fan",
++        PROPS(DEVICE(0x15e, "fcu"),
++              STRS("version", "6.0.1f0"),
++              INTS("hwctrl-params-version", 1),
++              INTS("hwctrl-id", 0x4000, 0x4100, 0x4300, 0x4400, 0x4500,
++                   0x4600, 0x4200, 0x4a00, 0x4900),
++              INTS("hwctrl-zone", 0, 0, 0, 0, 0, 0, 1, 2, 4),
++              STRS("hwctrl-type", "fan-rpm\0fan-rpm\0fan-rpm\0fan-rpm\0"
++                   "fan-rpm\0fan-rpm\0fan-rpm\0fan-pwm\0fan-pwm"),
++              STRS("hwctrl-location", "CPU B PUMP\0CPU A PUMP\0"
++                   "CPU A INTAKE\0CPU A EXHAUST\0CPU B INTAKE\0"
++                   "CPU B EXHAUST\0DRIVE BAY\0SLOT\0BACKSIDE"),
++              INTS("hwsensor-params-version", 1),
++              INTS("hwsensor-id", 0x5000, 0x5100, 0x5200, 0x5300, 0x5800,
++                   0x5900),
++              INTS("hwsensor-zone", 2, 2, 2, 2, 0, 0),
++              STRS("hwsensor-type", "power\0power\0power\0power\0gpi\0gpi"),
++              STRS("hwsensor-location", "SLOT 12V\0SLOT 5V\0SLOT 3.3V\0"
++                   "SLOT COMBINED\0Overtemp* Signal\0Air Deflector Signal"),
++              INTS("hwsensor-polling-period", 10, 10, 10, 10, 0xffffffff,
++                   0xffffffff)),
++        NODES(RPM("rpm0", 0x10, "CPU B PUMP", 0x4000, 0),
++              RPM("rpm1", 0x12, "CPU A PUMP", 0x4100, 0),
++              RPM("rpm2", 0x14, "DRIVE BAY", 0x4200, 1),
++              RPM("rpm3", 0x16, "CPU A INTAKE", 0x4300, 0),
++              RPM("rpm4", 0x18, "CPU A EXHAUST", 0x4400, 0),
++              RPM("rpm5", 0x1a, "CPU B INTAKE", 0x4500, 0),
++              RPM("rpm6", 0x1c, "CPU B EXHAUST", 0x4600, 0),
++              PWM("pwm1", 0x32, "BACKSIDE", 0x4900, 4),
++              PWM("pwm2", 0x34, "SLOT", 0x4a00, 2),
++              SENSOR("adc0", 0x50, "power-sensor", "SLOT 12V", 0x5000, 2,
++                     POLLED),
++              SENSOR("adc1", 0x52, "power-sensor", "SLOT 5V", 0x5100, 2,
++                     POLLED),
++              SENSOR("adc2", 0x54, "power-sensor", "SLOT 3.3V", 0x5200, 2,
++                     POLLED),
++              SENSOR("adc3", 0x56, "power-sensor", "SLOT COMBINED", 0x5300, 2,
++                     POLLED),
++              SENSOR("gpi0", 0x70, "gpi-sensor", "Overtemp* Signal", 0x5800,
++                     0, NOT_POLLED),
++              SENSOR("gpi1", 0x71, "gpi-sensor", "Air Deflector Signal",
++                     0x5900, 0, NOT_POLLED)),
++    },
++    {
++        "supply-monitor",
++        PROPS(DEVICE(0x58, "ad7417"),
++              INTS("hwsensor-params-version", 1),
++              INTS("hwsensor-id", 10, 11, 12, 13, 14),
++              INTS("hwsensor-zone", 0, 0, 0, 0, 0),
++              STRS("hwsensor-type", "temperature\0adc\0adc\0adc\0adc"),
++              STRS("hwsensor-location", "CPU A AD7417 AMB\0"
++                   "CPU A AD7417 AD1\0CPU A AD7417 AD2\0"
++                   "CPU A AD7417 AD3\0CPU A AD7417 AD4"),
++              INTS("hwsensor-polling-period", 10, 10, 10, 10, 10)),
++        NODES(SENSOR("temperature", 0, "temperature", "CPU A AD7417 AMB",
++                     10, 0, POLLED),
++              SENSOR("ain1", 1, "adc", "CPU A DIODE TEMP", 11, 0, POLLED),
++              SENSOR("ain2", 2, "adc", "CPU A 12V CURR", 12, 0, POLLED),
++              SENSOR("ain3", 3, "adc", "CPU A VCORE", 13, 0, POLLED),
++              SENSOR("ain4", 4, "adc", "CPU A CORE CURR", 14, 0, POLLED)),
++    },
++    { NULL, NULL, NULL },
++};
++
++static const u3_node_t u3_cpuid_node = {
++    "cpuid",
++    PROPS(INTS("reg", 0xa0), STRS("device_type", "24256"),
++          STRS("compatible", "24256"), FLAG("built-in")),
++    NULL,
++};
++
++static const u3_node_t u3_i2c_node = {
++    "i2c",
++    PROPS(INTS("reg", U3_I2C_BASE, 0x1000), STRS("device_type", "i2c"),
++          STRS("compatible", "keywest-i2c\0uni-n-i2c"),
++          INTS("#address-cells", 1), INTS("#size-cells", 0),
++          INTS("AAPL,address", U3_I2C_BASE + 3),
++          INTS("AAPL,address-step", 0x10), INTS("AAPL,i2c-rate", 100),
++          STRS("AAPL,driver-name", ".i2c-uni-n"),
++          INTS("interrupts", 0, 1), FLAG("built-in")),
++    NULL,
++};
++
++static const u3_node_t u3_mpic_node = {
++    "mpic",
++    PROPS(INTS("reg", U3_MPIC_BASE, 0x40000), STRS("device_type", "open-pic"),
++          STRS("compatible", "chrp,open-pic"),
++          INTS("#interrupt-cells", 2), INTS("#address-cells", 0),
++          FLAG("interrupt-controller"), FLAG("big-endian"),
++          INTS("clock-frequency", 0x09502f90),
++          INTS("interrupts", 0x38, 0), FLAG("built-in")),
++    NULL,
++};
++
++static const u3_node_t u3_root_node = {
++    "u3",
++    PROPS(INTS("reg", 0, U3_BASE, 0x01000000),
++          STRS("device_type", "memory-controller"),
++          STRS("model", "AAPL,U3"), STRS("compatible", "u3"),
++          INTS("device-rev", 0x35),
++          INTS("#address-cells", 1), INTS("#size-cells", 1),
++          /* child, parent, size */
++          INTS("ranges", U3_BASE, U3_BASE, 0x10000000)),
++    NULL,
++};
++
++DECLARE_UNNAMED_NODE(ob_u3, 0, sizeof(int));
++
++/* ( str len -- addr ) */
++
++static void
++ob_u3_decode_unit(void *private)
++{
++    char *arg = pop_fstr_copy();
++    const char *p;
++    ucell addr = 0;
++
++    /* strtol() stops at 0x7fffffff */
++    for (p = arg; p && *p; p++) {
++        if (*p >= '0' && *p <= '9')
++            addr = addr * 16 + *p - '0';
++        else if ((*p | 0x20) >= 'a' && (*p | 0x20) <= 'f')
++            addr = addr * 16 + (*p | 0x20) - 'a' + 10;
++        else
++            break;
++    }
++    free(arg);
++    PUSH(addr);
++}
++
++/*  ( addr -- str len ) */
++
++static void
++ob_u3_encode_unit(void *private)
++{
++    char buf[sizeof(ucell) * 2 + 1];
++    ucell addr = POP();
++
++    snprintf(buf, sizeof(buf), FMT_ucellx, addr);
++    push_str(buf);
++}
++
++NODE_METHODS(ob_u3) = {
++    { "decode-unit",    ob_u3_decode_unit },
++    { "encode-unit",    ob_u3_encode_unit },
++};
++
++/* Opens a node below the current one: the caller finishes it */
++static phandle_t
++u3_begin_node(const u3_node_t *node)
++{
++    const u3_prop_t *prop;
++    phandle_t ph;
++
++    fword("new-device");
++    push_str(node->name);
++    fword("device-name");
++
++    ph = get_cur_dev();
++    for (prop = node->props; prop->name; prop++)
++        set_property(ph, prop->name, prop->data, prop->len);
++    return ph;
++}
++
++static void
++u3_add_devices(const u3_node_t *node)
++{
++    const u3_node_t *child;
++
++    for (; node->name; node++) {
++        phandle_t ph = u3_begin_node(node);
++
++        BIND_NODE_METHODS(ph, ob_u3);
++        for (child = node->children; child && child->name; child++) {
++            u3_begin_node(child);
++            fword("finish-device");
++        }
++        fword("finish-device");
++    }
++}
++
++/* Returns whether it came, and leaves it for the caller to clear */
++static int
++u3_i2c_wait(uint8_t irq)
++{
++    int i;
++
++    for (i = 0; i < KW_POLL_MAX; i++) {
++        if (in_8(KW_ISR) & irq)
++            return 1;
++        udelay(KW_POLL_USECS);
++    }
++    return 0;
++}
++
++static int
++u3_i2c_start(uint8_t addr)
++{
++    out_8(KW_ISR, KW_IRQ_ALL);
++    out_8(KW_IER, 0);
++    out_8(KW_MODE, KW_MODE_STANDARD);
++    out_8(KW_STATUS, 0);
++    out_8(KW_ADDR, addr);
++    out_8(KW_CONTROL, KW_CONTROL_XADDR);
++
++    return u3_i2c_wait(KW_IRQ_ADDR) &&
++           (in_8(KW_STATUS) & KW_STATUS_LAST_AAK);
++}
++
++static int
++u3_i2c_finish(int ok)
++{
++    if (!u3_i2c_wait(KW_IRQ_STOP)) {
++        out_8(KW_CONTROL, KW_CONTROL_STOP);
++        ok = 0;
++    }
++    out_8(KW_ISR, KW_IRQ_ALL);
++    return ok;
++}
++
++static int
++u3_i2c_write(uint8_t addr, const uint8_t *buf, int len)
++{
++    int i;
++
++    if (!u3_i2c_start(addr))
++        return u3_i2c_finish(0);
++
++    for (i = 0; i < len; i++) {
++        /* First, or the interrupt of this byte could go with it */
++        out_8(KW_ISR, i == 0 ? KW_IRQ_ADDR : KW_IRQ_DATA);
++        out_8(KW_DATA, buf[i]);
++        if (!u3_i2c_wait(KW_IRQ_DATA) ||
++            !(in_8(KW_STATUS) & KW_STATUS_LAST_AAK))
++            return u3_i2c_finish(0);
++    }
++    out_8(KW_CONTROL, KW_CONTROL_STOP);
++    return u3_i2c_finish(1);
++}
++
++static int
++u3_i2c_read(uint8_t addr, uint8_t *buf, int len)
++{
++    int i;
++
++    if (!u3_i2c_start(addr | 1))
++        return u3_i2c_finish(0);
++
++    /* Clearing the interrupt lets the next byte in, or ends it without AAK */
++    out_8(KW_CONTROL, len > 1 ? KW_CONTROL_AAK : 0);
++    out_8(KW_ISR, KW_IRQ_ADDR);
++    for (i = 0; i < len; i++) {
++        if (!u3_i2c_wait(KW_IRQ_DATA))
++            return u3_i2c_finish(0);
++        buf[i] = in_8(KW_DATA);
++        if (i == len - 1)
++            out_8(KW_CONTROL, 0);
++        out_8(KW_ISR, KW_IRQ_DATA);
++    }
++    return u3_i2c_finish(1);
++}
++
++/* The calibration data of the processor, from the EEPROM on its card */
++static void
++u3_add_cpuid(void)
++{
++    static const uint8_t offset[2] = { 0, 0 };
++    uint8_t eeprom = *(const u32 *)u3_cpuid_node.props[0].data;
++    uint8_t cpuid[CPUID_SIZE];
++    phandle_t ph;
++
++    if (!u3_i2c_write(eeprom, offset, sizeof(offset)) ||
++        !u3_i2c_read(eeprom, cpuid, sizeof(cpuid))) {
++        printk("Warning: no calibration data for the CPU\n");
++        return;
++    }
++    ph = u3_begin_node(&u3_cpuid_node);
++    set_property(ph, "cpuid", (char *)cpuid, sizeof(cpuid));
++    fword("finish-device");
++}
++
++/* The interrupts of U3 go through the controller in the I/O chip */
++static phandle_t
++u3_find_k2_mpic(void)
++{
++    char buf[128];
++    char *macio = get_property(find_dev("/aliases"), "mac-io", NULL);
++
++    if (!macio)
++        return 0;
++    snprintf(buf, sizeof(buf), "%s/mpic", macio);
++    return find_dev(buf);
++}
++
++void
++ob_u3_init(void)
++{
++    phandle_t k2_mpic = u3_find_k2_mpic();
++    phandle_t ph, mpic;
++
++    ph = u3_begin_node(&u3_root_node);
++    BIND_NODE_METHODS(ph, ob_u3);
++
++    mpic = u3_begin_node(&u3_mpic_node);
++    if (k2_mpic)
++        set_int_property(mpic, "interrupt-parent", k2_mpic);
++    fword("finish-device");
++    set_int_property(find_dev("/chosen"), "uni-interrupt-controller", mpic);
++
++    ph = u3_begin_node(&u3_i2c_node);
++    BIND_NODE_METHODS(ph, ob_u3);
++    set_int_property(ph, "interrupt-parent", mpic);
++    u3_add_devices(u3_i2c_devices);
++    u3_add_cpuid();
++    fword("finish-device");
++
++    fword("finish-device");
++}
+-- 
+2.54.0 (Apple Git-157)
+

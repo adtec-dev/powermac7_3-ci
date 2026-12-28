@@ -1,0 +1,34 @@
+From 318f723c5d00570b176d9ff94921066308a86d5c Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 08:55:56 +0000
+Subject: [PATCH 2/2] ppc: take reservation-granule-size from the cache block
+ size
+
+It was 32 bytes for every CPU. That is right for the 32-bit ones, whose
+cache blocks are 32 bytes, but the granule is 128 bytes on the 970FX
+(PowerPC 970FX User's Manual, 2.2.8.8), and a Power Mac G5 reports 128
+there. A client that spaces its locks by this property would put four of
+them in one granule.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index 75f7ca8..31c304b 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -336,7 +336,8 @@ cpu_generic_init(const struct cpudef *cpu)
+     push_str("state");
+     fword("property");
+ 
+-    PUSH(0x20);
++    /* the reservation granule is a cache block on all of these */
++    PUSH(cpu->dcache_block_size);
+     fword("encode-int");
+     push_str("reservation-granule-size");
+     fword("property");
+-- 
+2.55.0
+

@@ -1,0 +1,688 @@
+From 9fcfcb2e97b49f5c47032e37d1072b60622a487d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 28 Dec 2026 13:14:26 +0000
+Subject: [PATCH 3/4] ppc: support the K2 I/O chip of the Power Mac G5
+
+The G5 has its mac-io, SATA and ATA functions in the K2, behind the
+HyperTransport bridges.  Add their PCI ids and build the nodes the way
+Apple's firmware does: the interrupt controller is called mpic, the
+serial ports use interrupts 0x16 and 0x17, and the disks sit under
+k2-sata-root, one k2-sata node for each port.
+
+The K2 SATA registers are a memory mapped task file with a stride of
+four bytes, and the ATA ones have a stride of sixteen, so give the ide
+driver a register shift.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/escc.c            |  14 +--
+ drivers/escc.h            |   2 +-
+ drivers/ide.c             | 253 ++++++++++++++++++++++----------------
+ drivers/ide.h             |   1 +
+ drivers/macio.c           |  31 +++--
+ drivers/macio.h           |   1 +
+ drivers/pci.c             |  42 +++++++
+ drivers/pci_database.c    |  37 ++++++
+ drivers/pci_database.h    |   3 +
+ include/drivers/drivers.h |   2 +
+ include/drivers/pci.h     |   7 ++
+ 11 files changed, 270 insertions(+), 123 deletions(-)
+
+diff --git a/drivers/escc.c b/drivers/escc.c
+index 0f0d43a..056c1a4 100644
+--- a/drivers/escc.c
++++ b/drivers/escc.c
+@@ -415,7 +415,7 @@ ob_zs_init(phys_addr_t base, uint64_t offset, int intr, int slave, int keyboard)
+ 
+ static void
+ escc_add_channel(const char *path, const char *node, phys_addr_t addr,
+-                 int esnum)
++                 int esnum, int irq)
+ {
+     char buf[64], tty[32];
+     phandle_t dnode, aliases;
+@@ -510,7 +510,7 @@ escc_add_channel(const char *path, const char *node, phys_addr_t addr,
+     OLDWORLD(set_property(dnode, "AAPL,interrupts",
+             (char *)&props, 1 * sizeof(cell)));
+ 
+-    props[0] = (0x24) + index;
++    props[0] = irq;
+     props[1] = 0x1;
+     props[2] = dbdma_offsets[index][0];
+     props[3] = 0x0;
+@@ -528,7 +528,7 @@ escc_add_channel(const char *path, const char *node, phys_addr_t addr,
+ }
+ 
+ void
+-escc_init(const char *path, phys_addr_t addr)
++escc_init(const char *path, phys_addr_t addr, int irq_a, int irq_b)
+ {
+     char buf[64];
+     int props[2];
+@@ -550,8 +550,8 @@ escc_init(const char *path, phys_addr_t addr)
+     set_property(dnode, "ranges", "", 0);
+ 
+     snprintf(buf, sizeof(buf), "%s/escc", path);
+-    escc_add_channel(buf, "a", addr, 2);
+-    escc_add_channel(buf, "b", addr, 3);
++    escc_add_channel(buf, "a", addr, 2, irq_a);
++    escc_add_channel(buf, "b", addr, 3, irq_b);
+ 
+     BIND_NODE_METHODS(dnode, escc);
+     fword("finish-device");
+@@ -575,8 +575,8 @@ escc_init(const char *path, phys_addr_t addr)
+     set_property(dnode, "ranges", "", 0);
+ 
+     snprintf(buf, sizeof(buf), "%s/escc-legacy", path);
+-    escc_add_channel(buf, "a", addr, 4);
+-    escc_add_channel(buf, "b", addr, 5);
++    escc_add_channel(buf, "a", addr, 4, irq_a);
++    escc_add_channel(buf, "b", addr, 5, irq_b);
+ 
+     BIND_NODE_METHODS(dnode, escc);
+     fword("finish-device");
+diff --git a/drivers/escc.h b/drivers/escc.h
+index e73f267..ac5b7ee 100644
+--- a/drivers/escc.h
++++ b/drivers/escc.h
+@@ -6,6 +6,6 @@
+ 
+ #define ZS_REGS         8
+ 
+-void escc_init(const char *path, phys_addr_t addr);
++void escc_init(const char *path, phys_addr_t addr, int irq_a, int irq_b);
+ void ob_zs_init(phys_addr_t base, uint64_t offset, int intr, int slave,
+                 int keyboard);
+diff --git a/drivers/ide.c b/drivers/ide.c
+index 4cc572c..351f5af 100644
+--- a/drivers/ide.c
++++ b/drivers/ide.c
+@@ -1347,11 +1347,71 @@ static void set_ide_alias(const char *path)
+ 	set_property(aliases, idestr, path, strlen(path) + 1);
+ }
+ 
++/* Give the drives of a channel their nodes, below the current one */
++static void ide_add_drives(struct ide_channel *chan)
++{
++	char nodebuff[128];
++	phandle_t dnode;
++	int j;
++
++	for (j = 0; j < 2; j++) {
++		struct ide_drive *drive = &chan->drives[j];
++                const char *media = "UNKNOWN";
++
++		if (!drive->present)
++			continue;
++
++		IDE_DPRINTF("    drive%d [ATA%s ", j,
++		            drive->type == ide_type_atapi ? "PI" : "");
++		switch (drive->media) {
++			case ide_media_floppy:
++				media = "floppy";
++				break;
++			case ide_media_cdrom:
++				media = "cdrom";
++				break;
++			case ide_media_optical:
++				media = "mo";
++				break;
++			case ide_media_disk:
++				media = "disk";
++				break;
++		}
++
++		IDE_DPRINTF("%s]: %s\n", media, drive->model);
++
++		fword("new-device");
++		dnode = get_cur_dev();
++		set_int_property(dnode, "reg", j);
++		push_str(media);
++		fword("device-name");
++
++		push_str("block");
++		fword("device-type");
++
++		PUSH(pointer2cell(drive));
++		feval("value drive");
++
++		BIND_NODE_METHODS(dnode, ob_ide);
++		fword("is-deblocker");
++
++		fword("finish-device");
++
++		/* create aliases */
++		snprintf(nodebuff, sizeof(nodebuff), "%s",
++			 get_path_from_ph(dnode));
++		set_ide_alias(nodebuff);
++		if (drive->media == ide_media_cdrom)
++			set_cd_alias(nodebuff);
++		if (drive->media == ide_media_disk)
++			set_hd_alias(nodebuff);
++	}
++}
++
+ int ob_ide_init(const char *path, uint32_t io_port0, uint32_t ctl_port0,
+ 		uint32_t io_port1, uint32_t ctl_port1)
+ {
+ 	int i, j;
+-	char nodebuff[128];
+ 	phandle_t dnode;
+ 	struct ide_channel *chan;
+ 	int io_ports[IDE_MAX_CHANNELS];
+@@ -1436,58 +1496,7 @@ int ob_ide_init(const char *path, uint32_t io_port0, uint32_t ctl_port0,
+ 		            current_channel, chan->io_regs[0],
+ 		            chan->io_regs[0] + 7, chan->io_regs[8]);
+ 
+-		for (j = 0; j < 2; j++) {
+-			struct ide_drive *drive = &chan->drives[j];
+-                        const char *media = "UNKNOWN";
+-
+-			if (!drive->present)
+-				continue;
+-
+-			IDE_DPRINTF("    drive%d [ATA%s ", j,
+-			            drive->type == ide_type_atapi ? "PI" : "");
+-			switch (drive->media) {
+-				case ide_media_floppy:
+-					media = "floppy";
+-					break;
+-				case ide_media_cdrom:
+-					media = "cdrom";
+-					break;
+-				case ide_media_optical:
+-					media = "mo";
+-					break;
+-				case ide_media_disk:
+-					media = "disk";
+-					break;
+-			}
+-
+-			IDE_DPRINTF("%s]: %s\n", media, drive->model);
+-
+-			fword("new-device");
+-			dnode = get_cur_dev();
+-			set_int_property(dnode, "reg", j);
+-			push_str(media);
+-			fword("device-name");
+-
+-			push_str("block");
+-			fword("device-type");
+-
+-			PUSH(pointer2cell(drive));
+-			feval("value drive");
+-
+-			BIND_NODE_METHODS(dnode, ob_ide);
+-			fword("is-deblocker");
+-
+-			fword("finish-device");
+-
+-			/* create aliases */
+-			snprintf(nodebuff, sizeof(nodebuff), "%s",
+-				 get_path_from_ph(dnode));
+-			set_ide_alias(nodebuff);
+-			if (drive->media == ide_media_cdrom)
+-				set_cd_alias(nodebuff);
+-			if (drive->media == ide_media_disk)
+-				set_hd_alias(nodebuff);
+-		}
++		ide_add_drives(chan);
+ 
+ 		fword("finish-device");
+ 	}
+@@ -1519,27 +1528,27 @@ void ob_ide_quiesce(void)
+ static unsigned char
+ macio_ide_inb(struct ide_channel *chan, unsigned int port)
+ {
+-	return in_8((unsigned char*)(chan->mmio + (port << 4)));
++	return in_8((unsigned char*)(chan->mmio + (port << chan->reg_shift)));
+ }
+ 
+ static void
+ macio_ide_outb(struct ide_channel *chan, unsigned char data, unsigned int port)
+ {
+-	out_8((unsigned char*)(chan->mmio + (port << 4)), data);
++	out_8((unsigned char*)(chan->mmio + (port << chan->reg_shift)), data);
+ }
+ 
+ static void
+ macio_ide_insw(struct ide_channel *chan,
+ 	       unsigned int port, unsigned char *addr, unsigned int count)
+ {
+-	_insw((uint16_t*)(chan->mmio + (port << 4)), addr, count);
++	_insw((uint16_t*)(chan->mmio + (port << chan->reg_shift)), addr, count);
+ }
+ 
+ static void
+ macio_ide_outsw(struct ide_channel *chan,
+ 		unsigned int port, unsigned char *addr, unsigned int count)
+ {
+-	_outsw((uint16_t*)(chan->mmio + (port << 4)), addr, count);
++	_outsw((uint16_t*)(chan->mmio + (port << chan->reg_shift)), addr, count);
+ }
+ 
+ #define MACIO_IDE_OFFSET	0x00020000
+@@ -1562,6 +1571,7 @@ int macio_ide_init(const char *path, uint32_t addr, int nb_channels)
+ 		chan = malloc(sizeof(struct ide_channel));
+ 
+ 		chan->mmio = addr + MACIO_IDE_OFFSET + i * MACIO_IDE_SIZE;
++		chan->reg_shift = 4;
+ 
+ 		chan->obide_inb = macio_ide_inb;
+ 		chan->obide_insw = macio_ide_insw;
+@@ -1679,61 +1689,88 @@ int macio_ide_init(const char *path, uint32_t addr, int nb_channels)
+ 
+ 		BIND_NODE_METHODS(dnode, ob_ide_ctrl);
+ 
+-		for (j = 0; j < 2; j++) {
+-			struct ide_drive *drive = &chan->drives[j];
+-                        const char *media = "UNKNOWN";
+-
+-			if (!drive->present)
+-				continue;
+-
+-			IDE_DPRINTF("    drive%d [ATA%s ", j,
+-			            drive->type == ide_type_atapi ? "PI" : "");
+-			switch (drive->media) {
+-				case ide_media_floppy:
+-					media = "floppy";
+-					break;
+-				case ide_media_cdrom:
+-					media = "cdrom";
+-					break;
+-				case ide_media_optical:
+-					media = "mo";
+-					break;
+-				case ide_media_disk:
+-					media = "disk";
+-					break;
+-			}
+-			IDE_DPRINTF("%s]: %s\n", media, drive->model);
+-
+-			fword("new-device");
+-			dnode = get_cur_dev();
+-			set_int_property(dnode, "reg", j);
+-			push_str(media);
+-			fword("device-name");
+-
+-			push_str("block");
+-			fword("device-type");
+-
+-			PUSH(pointer2cell(drive));
+-			feval("value drive");
+-
+-			BIND_NODE_METHODS(dnode, ob_ide);
+-			fword("is-deblocker");
+-
+-			fword("finish-device");
+-
+-			/* create aliases */
+-			snprintf(nodebuff, sizeof(nodebuff), "%s",
+-				 get_path_from_ph(dnode));
+-			set_ide_alias(nodebuff);
+-			if (drive->media == ide_media_cdrom)
+-				set_cd_alias(nodebuff);
+-			if (drive->media == ide_media_disk)
+-				set_hd_alias(nodebuff);
+-		}
++		ide_add_drives(chan);
+ 
+ 		fword("finish-device");
+ 	}
+ 
+ 	return 0;
+ }
++
++static struct ide_channel *k2_ide_probe(unsigned long base, int reg_shift)
++{
++	struct ide_channel *chan = malloc(sizeof(*chan));
++	int i;
++
++	memset(chan, 0, sizeof(*chan));
++	chan->mmio = base;
++	chan->reg_shift = reg_shift;
++	chan->obide_inb = macio_ide_inb;
++	chan->obide_insw = macio_ide_insw;
++	chan->obide_outb = macio_ide_outb;
++	chan->obide_outsw = macio_ide_outsw;
++	chan->selected = -1;
++	/* assume it's there, the probe clears it if not */
++	chan->present = 1;
++
++	for (i = 0; i < 2; i++) {
++		chan->drives[i].unit = i;
++		chan->drives[i].channel = chan;
++		chan->drives[i].bs = 512;
++		chan->drives[i].nr = i;
++	}
++
++	ob_ide_probe(chan);
++	if (chan->present)
++		ob_ide_identify_drives(chan);
++
++	return chan;
++}
++
++static void k2_ide_add(struct ide_channel *chan)
++{
++	PUSH(pointer2cell(chan));
++	feval("value chan");
++	BIND_NODE_METHODS(get_cur_dev(), ob_ide_ctrl);
++	if (chan->present)
++		ide_add_drives(chan);
++}
++
++/* Of the four ports a Power Mac G5 has two in use, one for each bay */
++#define K2_SATA_NUM_BAYS	2
++#define K2_SATA_PORT_SIZE	0x100
++
++void k2_sata_init(uint32_t addr)
++{
++	phandle_t dnode;
++	int i;
++
++	for (i = 0; i < K2_SATA_NUM_BAYS; i++) {
++		fword("new-device");
++		dnode = get_cur_dev();
++		push_str("k2-sata");
++		fword("device-name");
++		push_str("k2-sata");
++		fword("device-type");
++		set_int_property(dnode, "reg", i);
++		set_int_property(dnode, "#address-cells", 1);
++		set_int_property(dnode, "#size-cells", 0);
++		set_int_property(dnode, "interrupts", i);
++		set_property(dnode, "compatible", "k2-sata", 8);
++
++		k2_ide_add(k2_ide_probe(addr + i * K2_SATA_PORT_SIZE, 2));
++
++		fword("finish-device");
++	}
++}
++
++#define K2_UATA_TASKFILE	0x2000
++
++void k2_uata_init(uint32_t addr)
++{
++	set_int_property(get_cur_dev(), "AAPL,bus-id", 3);
++	set_property(get_cur_dev(), "AAPL,connector", "ata", 4);
++
++	k2_ide_add(k2_ide_probe(addr + K2_UATA_TASKFILE, 4));
++}
+ #endif /* CONFIG_DRIVER_MACIO */
+diff --git a/drivers/ide.h b/drivers/ide.h
+index f6abb7b..73661db 100644
+--- a/drivers/ide.h
++++ b/drivers/ide.h
+@@ -173,6 +173,7 @@ struct ide_channel {
+ 	 * either mmio or io_regs is set to indicate mmio or not
+ 	 */
+ 	unsigned long mmio;
++	int reg_shift;
+ 	int io_regs[10];
+ 
+ 	/*
+diff --git a/drivers/macio.c b/drivers/macio.c
+index 3e8a83c..eff7103 100644
+--- a/drivers/macio.c
++++ b/drivers/macio.c
+@@ -165,17 +165,17 @@ macio_nvram_get(char *buf)
+ }
+ 
+ static void
+-openpic_init(const char *path, phys_addr_t addr)
++openpic_init(const char *path, const char *name, u32 clock)
+ {
+         phandle_t dnode;
+         int props[2];
+         char buf[128];
+ 
+         fword("new-device");
+-        push_str("interrupt-controller");
++        push_str(name);
+         fword("device-name");
+ 
+-        snprintf(buf, sizeof(buf), "%s/interrupt-controller", path);
++        snprintf(buf, sizeof(buf), "%s/%s", path, name);
+         dnode = find_dev(buf);
+         set_property(dnode, "device_type", "open-pic", 9);
+         set_property(dnode, "compatible", "chrp,open-pic", 14);
+@@ -186,7 +186,7 @@ openpic_init(const char *path, phys_addr_t addr)
+         set_int_property(dnode, "#interrupt-cells", 2);
+         set_int_property(dnode, "#address-cells", 0);
+         set_property(dnode, "interrupt-controller", "", 0);
+-        set_int_property(dnode, "clock-frequency", 4166666);
++        set_int_property(dnode, "clock-frequency", clock);
+ 
+         fword("finish-device");
+ }
+@@ -400,7 +400,7 @@ ob_macio_heathrow_init(const char *path, phys_addr_t addr)
+ 
+     cuda_init(path, addr);
+     macio_nvram_init(path, addr);
+-    escc_init(path, addr);
++    escc_init(path, addr, 0x25, 0x24);
+     macio_ide_init(path, addr, 2);
+ 
+     aliases = find_dev("/aliases");
+@@ -421,9 +421,26 @@ ob_macio_keylargo_init(const char *path, phys_addr_t addr)
+         cuda_init(path, addr);
+     }
+ 
+-    escc_init(path, addr);
++    escc_init(path, addr, 0x25, 0x24);
+     macio_ide_init(path, addr, 2);
+-    openpic_init(path, addr);
++    openpic_init(path, "interrupt-controller", 4166666);
++
++    aliases = find_dev("/aliases");
++    set_property(aliases, "mac-io", path, strlen(path) + 1);
++}
++
++/* The disks of K2 are not in here, but PCI devices of their own */
++void
++ob_macio_k2_init(const char *path, phys_addr_t addr)
++{
++    phandle_t aliases;
++
++    BIND_NODE_METHODS(get_cur_dev(), ob_macio);
++
++    macio_gpio_init(path);
++    pmu_init(path, addr);
++    escc_init(path, addr, 0x16, 0x17);
++    openpic_init(path, "mpic", 25000000);
+ 
+     aliases = find_dev("/aliases");
+     set_property(aliases, "mac-io", path, strlen(path) + 1);
+diff --git a/drivers/macio.h b/drivers/macio.h
+index 36cc4bf..f0c0e87 100644
+--- a/drivers/macio.h
++++ b/drivers/macio.h
+@@ -2,3 +2,4 @@ extern phandle_t pic_handle;
+ 
+ void ob_macio_heathrow_init(const char *path, phys_addr_t addr);
+ void ob_macio_keylargo_init(const char *path, phys_addr_t addr);
++void ob_macio_k2_init(const char *path, phys_addr_t addr);
+diff --git a/drivers/pci.c b/drivers/pci.c
+index d4b4c0d..cb58b7a 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -1020,6 +1020,48 @@ int macio_keylargo_config_cb (const pci_config_t *config)
+         return 0;
+ }
+ 
++#ifdef CONFIG_DRIVER_MACIO
++int macio_k2_config_cb(const pci_config_t *config)
++{
++	pci_set_ranges(config);
++	ob_macio_k2_init(config->path, config->assigned[0] & ~0x0000000F);
++	return 0;
++}
++
++/*
++ * The disk controllers of K2 have their interrupts as the controller in
++ * mac-io, which is there by now, numbers them.  They do not go through the
++ * "interrupt-map" of the bridge.
++ */
++static void k2_set_interrupts(const u32 *irqs, int len)
++{
++	phandle_t dev = get_cur_dev();
++
++	set_property(dev, "interrupts", (const char *)irqs, len);
++	set_int_property(dev, "interrupt-parent",
++			 dt_iterate_type(0, "open-pic"));
++}
++
++int k2_sata_config_cb(const pci_config_t *config)
++{
++	static const u32 irqs[] = { 0, 1 };
++
++	k2_set_interrupts(irqs, sizeof(irqs));
++	k2_sata_init(config->assigned[5] & ~0x0000000F);
++	return 0;
++}
++
++int k2_uata_config_cb(const pci_config_t *config)
++{
++	/* The disk, and then its DMA channel */
++	static const u32 irqs[] = { 0x27, 1, 0x26, 0 };
++
++	k2_set_interrupts(irqs, sizeof(irqs));
++	k2_uata_init(config->assigned[0] & ~0x0000000F);
++	return 0;
++}
++#endif
++
+ int vga_config_cb (const pci_config_t *config)
+ {
+ #ifdef CONFIG_PPC
+diff --git a/drivers/pci_database.c b/drivers/pci_database.c
+index a85e6c5..53858c5 100644
+--- a/drivers/pci_database.c
++++ b/drivers/pci_database.c
+@@ -79,6 +79,14 @@ static const pci_dev_t scsi_devices[] = {
+ };
+ 
+ static const pci_dev_t ide_devices[] = {
++#if defined(CONFIG_DRIVER_MACIO)
++    {
++        PCI_VENDOR_ID_SERVERWORKS, PCI_DEVICE_ID_SERVERWORKS_K2_SATA,
++        "k2-sata-root", "k2-sata-root", NULL, "k2-s-ata\0",
++        1, 0, 1,
++        k2_sata_config_cb, NULL,
++    },
++#endif
+     {
+         PCI_VENDOR_ID_CMD, PCI_DEVICE_ID_CMD_646, /* CMD646 IDE controller */
+         "ide", "ide", NULL,
+@@ -156,6 +164,12 @@ static const pci_dev_t eth_devices[] = {
+         0, 0, 0,
+         sungem_config_cb, "ethernet",
+     },
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_GMAC,
++        NULL, "ethernet", NULL,  "K2-GMAC\0gmac\0",
++        0, 0, 0,
++        sungem_config_cb, "ethernet",
++    },
+     {
+         PCI_VENDOR_ID_SUN, PCI_DEVICE_ID_SUN_HME,
+         NULL, "network", NULL, "SUNW,hme\0",
+@@ -942,6 +956,13 @@ static const pci_dev_t usb_devices[] = {
+         1, 0, 0,
+         NULL, NULL,
+     },
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_USB,
++        "usb", "usb", NULL,
++	"pci106b,40\0pciclass,0c0310\0",
++        1, 0, 0,
++        NULL, NULL,
++    },
+ #endif
+     {
+         0xFFFF, 0xFFFF,
+@@ -1239,6 +1260,22 @@ static const pci_dev_t misc_pci[] = {
+         1, 1, 1,
+         &macio_keylargo_config_cb, NULL,
+     },
++#if defined(CONFIG_DRIVER_MACIO)
++    /* K2 Mac I/O */
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_MACIO,
++        "mac-io", "mac-io", "AAPL,K2-Keylargo", "K2-Keylargo\0",
++        1, 1, 1,
++        &macio_k2_config_cb, NULL,
++    },
++    /* K2 ATA/100 */
++    {
++        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_K2_UATA,
++        "ata", "ata-6", "ata-6", "K2-UATA\0",
++        1, 0, 0,
++        &k2_uata_config_cb, NULL,
++    },
++#endif
+     {
+         0xFFFF, 0xFFFF,
+         NULL, NULL, NULL, NULL,
+diff --git a/drivers/pci_database.h b/drivers/pci_database.h
+index 0e4c8d4..8c44ee8 100644
+--- a/drivers/pci_database.h
++++ b/drivers/pci_database.h
+@@ -33,6 +33,9 @@ extern int virtio_blk_config_cb(const pci_config_t *config);
+ extern int eth_config_cb(const pci_config_t *config);
+ extern int macio_heathrow_config_cb(const pci_config_t *config);
+ extern int macio_keylargo_config_cb(const pci_config_t *config);
++extern int macio_k2_config_cb(const pci_config_t *config);
++extern int k2_sata_config_cb(const pci_config_t *config);
++extern int k2_uata_config_cb(const pci_config_t *config);
+ extern int vga_config_cb(const pci_config_t *config);
+ extern int host_config_cb(const pci_config_t *config);
+ extern int u3_ht_config_cb(const pci_config_t *config);
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index 30f66bb..d50158a 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -64,6 +64,8 @@ int ob_ide_init(const char *path, uint32_t io_port0, uint32_t ctl_port0,
+                 uint32_t io_port1, uint32_t ctl_port1);
+ void ob_ide_quiesce(void);
+ int macio_ide_init(const char *path, uint32_t addr, int nb_channels);
++void k2_sata_init(uint32_t addr);
++void k2_uata_init(uint32_t addr);
+ #endif
+ #ifdef CONFIG_DRIVER_ESP
+ /* drivers/esp.c */
+diff --git a/include/drivers/pci.h b/include/drivers/pci.h
+index 4fbc831..f9e9f96 100644
+--- a/include/drivers/pci.h
++++ b/include/drivers/pci.h
+@@ -224,6 +224,9 @@ int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht);
+ #define PCI_DEVICE_ID_MOTOROLA_MPC106    0x0002
+ #define PCI_DEVICE_ID_MOTOROLA_RAVEN     0x4801
+ 
++#define PCI_VENDOR_ID_SERVERWORKS        0x1166
++#define PCI_DEVICE_ID_SERVERWORKS_K2_SATA 0x0240
++
+ #define PCI_VENDOR_ID_APPLE              0x106b
+ #define PCI_DEVICE_ID_APPLE_343S1201     0x0010
+ #define PCI_DEVICE_ID_APPLE_343S1211     0x0017
+@@ -233,12 +236,16 @@ int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht);
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_UNI_N_KEYL   0x0022
+ #define PCI_DEVICE_ID_APPLE_KEYL_USB     0x003f
++#define PCI_DEVICE_ID_APPLE_K2_USB       0x0040
++#define PCI_DEVICE_ID_APPLE_K2_MACIO     0x0041
++#define PCI_DEVICE_ID_APPLE_K2_UATA      0x0043
+ #define PCI_DEVICE_ID_APPLE_K2_PCI1      0x0045
+ #define PCI_DEVICE_ID_APPLE_K2_PCI2      0x0046
+ #define PCI_DEVICE_ID_APPLE_K2_PCI3      0x0047
+ #define PCI_DEVICE_ID_APPLE_K2_PCI4      0x0048
+ #define PCI_DEVICE_ID_APPLE_K2_PCI5      0x0049
+ #define PCI_DEVICE_ID_APPLE_U3_HT        0x004a
++#define PCI_DEVICE_ID_APPLE_K2_GMAC      0x004c
+ #define PCI_DEVICE_ID_APPLE_U3_AGP       0x004b
+ 
+ #define PCI_VENDOR_ID_SUN                0x108e
+-- 
+2.55.0
+
