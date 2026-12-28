@@ -64,6 +64,28 @@ jobs:
           mkdir u && tar -x --zstd -f in/userland/userland.tar.zst -C u
           /home/runner/w/tools/bin/powerpc64--netbsd-gcc \
               --sysroot=$PWD/u/destdir -O2 -Wall -o u/jmp tests/jmp.c
+          raw=https://raw.githubusercontent.com
+          up=$raw/NetBSD/src/40f58ebacd10c2fc68ca2c5a4ecec44e58a94152
+          fix=$raw/zakinko/NetBSD-src/d26e714164cd94bc9d692def61ae0eecb2eae52a
+          curl -sSfo tests/atf/h_macros.h $up/tests/h_macros.h
+          for t in t_setjmp t_sigstack t_threadjmp; do
+              curl -sSfo tests/atf/$t.c $up/tests/lib/libc/setjmp/$t.c
+              /home/runner/w/tools/bin/powerpc64--netbsd-gcc \
+                  --sysroot=$PWD/u/destdir -O2 -Itests/atf \
+                  -o u/$t tests/atf/$t.c -lpthread
+          done
+          echo WARN-BEGIN
+          l=lib/libc/arch/powerpc64
+          curl -sSfo SYS.h $fix/$l/SYS.h
+          for f in __setjmp14 __sigsetjmp14; do
+              curl -sSfo $f.S $fix/$l/gen/$f.S
+              /home/runner/w/tools/bin/powerpc64--netbsd-gcc \
+                  --sysroot=$PWD/u/destdir -I. -Wall -Wextra -Werror \
+                  -Wa,--warn,--fatal-warnings -c $f.S
+              echo "$f.S: no warnings"
+              /home/runner/w/tools/bin/powerpc64--netbsd-objdump -dr $f.o
+          done
+          echo WARN-END
           sh scripts/mkdisk.sh u/destdir u/tools u in/kernel/netbsd \
               in/kernel/ofwboot.xcf g5.img
       - name: boot
