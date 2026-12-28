@@ -8,6 +8,9 @@ on:
         description: make a root for the real machine, and keep it
         type: boolean
         default: false
+      build:
+        description: the build run to take QEMU and OpenBIOS from
+        default: ''
   workflow_run:
     workflows: [build, netbsd]
     types: [completed]
@@ -42,10 +45,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: fetch the builds
         id: fetch
+        env:
+          BUILD: ${{ inputs.build }}
         run: |
           for w in build netbsd; do
-              id=$(gh run list -w $w.yml -b main -s success -L 1 \
+              # the firmware and QEMU of this branch, the NetBSD of main
+              b=main; [ $w = build ] && b=$GITHUB_REF_NAME
+              id=$(gh run list -w $w.yml -b $b -s success -L 1 \
                   --json databaseId -q '.[].databaseId')
+              [ $w = build ] && [ -n "$BUILD" ] && id=$BUILD
               if [ -z "$id" ]; then
                   echo "::notice::no good run of $w yet, nothing to boot"
                   exit 0
@@ -116,6 +124,20 @@ jobs:
             ofwboot.xcf
           compression-level: 0
           retention-days: 7
+      - name: boot with the screen as console
+        if: always() && steps.fetch.outputs.ready == 'yes'
+        run: |
+          chmod +x in/qemu/build/qemu-system-ppc64
+          timeout 700 python3 -u scripts/boot_screen.py \
+              in/qemu/build/qemu-system-ppc64 \
+              in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img \
+              shots 600
+          cat shots/trace.txt shots/serial.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
       - name: again with the sanitizers
         # slow, and only of use when QEMU itself went wrong
         if: failure() && steps.boot.outputs.qemu-died == 'yes'
