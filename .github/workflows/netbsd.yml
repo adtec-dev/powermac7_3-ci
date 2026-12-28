@@ -1,0 +1,122 @@
+name: netbsd
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - patches/netbsd/**
+      - scripts/getsrc.sh
+      - .github/workflows/netbsd.yml
+
+concurrency:
+  group: netbsd-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SRC: 9f59715848f64b5507dbffe45e3bfc4cf608b5d5
+  W: /home/runner/w
+
+jobs:
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: tools
+        with:
+          path: /home/runner/w/tools
+          key: tools-9f5971584-1
+      - name: build the tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy zlib1g-dev
+          sh scripts/getsrc.sh $W/src
+          cd $W/src
+          ./build.sh -m ofppc64 -j4 -U -O $W/obj -T $W/tools \
+              -V MKDEBUG=no tools > $W/tools.log 2>&1 ||
+              { grep -n -B5 '\*\*\*' $W/tools.log | head -40; tail -20 $W/tools.log; exit 1; }
+
+  kernel:
+    needs: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/w/tools
+          key: tools-9f5971584-1
+          fail-on-cache-miss: true
+      - name: patch
+        run: |
+          sh scripts/getsrc.sh $W/src
+          cd $W/src
+          git am -q $GITHUB_WORKSPACE/patches/netbsd/*.patch
+      - name: kernel
+        run: |
+          cd $W/src
+          ./build.sh -m macppc64 -j4 -U -u -O $W/obj -T $W/tools \
+              kernel=GENERIC64.SLB > $W/kernel.log 2>&1 ||
+              { tail -40 $W/kernel.log; exit 1; }
+          mkdir $W/out
+          cp $W/obj/sys/arch/macppc/compile/GENERIC64.SLB/netbsd $W/out/
+      - name: ofwboot
+        run: |
+          cd $W/src/sys/arch/macppc/stand
+          { $W/tools/bin/nbmake-macppc64 obj && \
+            $W/tools/bin/nbmake-macppc64 dependall; } > $W/stand.log 2>&1 ||
+              { tail -40 $W/stand.log; exit 1; }
+          cp $(find $W/obj -name ofwboot.xcf) $W/out/
+          ls -l $W/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: /home/runner/w/out
+
+  userland:
+    needs: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: user
+        with:
+          path: /home/runner/w/userland.tar.zst
+          key: userland-9f5971584-1
+      - uses: actions/cache/restore@v4
+        if: steps.user.outputs.cache-hit != 'true'
+        with:
+          path: /home/runner/w/tools
+          key: tools-9f5971584-1
+          fail-on-cache-miss: true
+      - name: build the userland
+        if: steps.user.outputs.cache-hit != 'true'
+        run: |
+          sh scripts/getsrc.sh $W/src
+          cd $W/src
+          ./build.sh -m ofppc64 -j4 -U -u -O $W/obj -T $W/tools -D $W/destdir \
+              -V MKDEBUG=no -V MKATF=no -V MKMAN=no -V MKINFO=no -V MKHTML=no \
+              -V MKDOC=no -V MKNLS=no -V MKLINT=no -V MKPROFILE=no \
+              -V MKGCCCMDS=no -V MKGDB=no -V MKBINUTILS=no -V MKGROFF=no \
+              distribution > $W/user.log 2>&1 ||
+              { grep -n -B12 '\*\*\*' $W/user.log | head -80; tail -20 $W/user.log; exit 1; }
+          (cd distrib/sets && $W/tools/bin/nbmake-ofppc64 sanitise_METALOG)
+          ls -l $W/destdir/METALOG*
+          mkdir $W/etc
+          cp etc/group etc/master.passwd $W/etc/
+          cd $W
+          tar -c --zstd -f userland.tar.zst destdir etc \
+              tools/bin/nbmakefs tools/bin/nbmknod
+          ls -l userland.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland
+          path: /home/runner/w/userland.tar.zst
+          compression-level: 0

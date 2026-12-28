@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""boot.py qemu bios datadir disk [seconds]
+
+Boot NetBSD on powermac7_3 up to the login prompt and check that it found the
+temperature sensors and the fans.
+"""
+import os
+import pty
+import re
+import select
+import signal
+import sys
+import time
+
+STEPS = [
+    (r'0 > $', 'boot hd:2,\\ofwboot.xcf\r'),
+    (r'root device[^\n]*: $', 'wd0a\r'),
+    (r'dump device[^\n]*: $', '\r'),
+    (r'file system[^\n]*: $', '\r'),
+    (r'init path[^\n]*: $', '\r'),
+]
+END = r'login: |panic: |Enter pathname of shell'
+
+
+def boot(args, limit):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(args[0], args)
+    buf = ''
+    pos = 0
+    start = time.time()
+    while time.time() - start < limit:
+        if select.select([fd], [], [], 0.5)[0]:
+            try:
+                data = os.read(fd, 65536).decode('latin1').replace('\r', '')
+            except OSError:
+                break
+            if not data:
+                break
+            sys.stdout.write(data)
+            sys.stdout.flush()
+            buf += data
+        for prompt, answer in STEPS:
+            if re.search(prompt, buf[pos:]):
+                pos = len(buf)
+                time.sleep(0.3)
+                # the firmware loses characters that arrive too fast
+                for c in answer:
+                    os.write(fd, c.encode())
+                    time.sleep(0.15)
+                break
+        if re.search(END, buf):
+            break
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    print('\n== stopped after %d s' % (time.time() - start))
+    return buf
+
+
+def main():
+    qemu, bios, data, disk = sys.argv[1:5]
+    limit = int(sys.argv[5]) if len(sys.argv) > 5 else 600
+    buf = boot([os.path.abspath(qemu), '-L', data, '-bios', bios,
+                '-M', 'powermac7_3', '-m', '512', '-nographic', '-snapshot',
+                '-nic', 'none', '-prom-env', 'auto-boot?=false',
+                '-drive', 'file=%s,format=raw,if=ide' % disk], limit)
+    env = re.search(r'ENVSTAT-BEGIN\n(.*?)ENVSTAT-END', buf, re.S)
+    env = env.group(1) if env else ''
+    checks = [
+        ('reached the login prompt', 'login: ' in buf),
+        ('no panic', 'panic: ' not in buf),
+        ('a temperature', re.search(r'\d+\.\d+.*degC', env)),
+        ('a fan', re.search(r'\d+.*RPM', env)),
+    ]
+    for name, ok in checks:
+        print('%-4s %s' % ('ok' if ok else 'FAIL', name))
+    return 0 if all(ok for _, ok in checks) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

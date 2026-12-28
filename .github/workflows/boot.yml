@@ -1,0 +1,64 @@
+name: boot
+
+# Boot what the last good runs of the other two workflows built.
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [build, netbsd]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - scripts/mkdisk.sh
+      - scripts/apm.py
+      - scripts/boot.py
+      - .github/workflows/boot.yml
+
+concurrency:
+  group: boot-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  boot:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch the builds
+        id: fetch
+        run: |
+          for w in build netbsd; do
+              id=$(gh run list -w $w.yml -b main -s success -L 1 \
+                  --json databaseId -q '.[].databaseId')
+              if [ -z "$id" ]; then
+                  echo "::notice::no good run of $w yet, nothing to boot"
+                  exit 0
+              fi
+              echo "$w: run $id"
+              gh run download $id -D in
+          done
+          echo ready=yes >> $GITHUB_OUTPUT
+      - name: make the disk
+        if: steps.fetch.outputs.ready == 'yes'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy hfsutils libglib2.0-0t64 libpixman-1-0 \
+              libfdt1 libslirp0 libasan8 libubsan1
+          mkdir u && tar -x --zstd -f in/userland/userland.tar.zst -C u
+          sh scripts/mkdisk.sh u/destdir u/tools u in/kernel/netbsd \
+              in/kernel/ofwboot.xcf g5.img
+      - name: boot
+        if: steps.fetch.outputs.ready == 'yes'
+        run: |
+          chmod +x in/qemu/build/qemu-system-ppc64
+          python3 scripts/boot.py in/qemu/build/qemu-system-ppc64 \
+              in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img 900

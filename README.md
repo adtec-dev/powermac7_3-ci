@@ -13,5 +13,11 @@ does not accept.
 - `patches/netbsd`: on zakinko/NetBSD-src 9f59715848f64b5507dbffe45e3bfc4cf608b5d5
 - `tests/u3_i2c.py`: reads the sensors and the fan controller over the I2C
   controller, without a firmware or an OS
+- `scripts/mkdisk.sh`: makes a disk with the partition map of the real machine
+- `scripts/boot.py`: boots NetBSD from that disk and looks for the temperatures
+  and the fans in `envstat`
+
+`build.yml` builds OpenBIOS and QEMU, `netbsd.yml` the NetBSD kernel and
+userland, and `boot.yml` boots the last good builds of the two.
 
 The patches are under the licences of the projects they change.
