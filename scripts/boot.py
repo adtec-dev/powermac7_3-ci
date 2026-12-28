@@ -83,6 +83,7 @@ def main():
         ('no panic', not re.search(PANIC, buf)),
         ('a temperature', re.search(r'\d+\.\d+.*degC', env)),
         ('a fan', re.search(r'\d+.*RPM', env)),
+        ('setjmp', 'JMP-END good' in buf),
         ('nothing dumped core', 'core dumped' not in buf),
     ]
     for name, ok in checks:

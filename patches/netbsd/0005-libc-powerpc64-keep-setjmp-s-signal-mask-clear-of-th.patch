@@ -1,0 +1,121 @@
+From d439d8cf44c8ab0fb2a798a0a1fcebf54b52b2e9 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 06:19:06 +0900
+Subject: [PATCH] libc/powerpc64: keep setjmp's signal mask clear of the
+ registers
+
+The mask was stored at byte 100 of the jmp_buf, which is where it goes
+after 25 registers of 4 bytes.  Here they are 8 bytes each, so the saves
+of r19 and up overwrote it, and siglongjmp set whatever they left as the
+mask.  libcrypto looks for processor features by catching SIGILL and
+jumping out of the handler; with SIGILL blocked by that, the next one
+killed syslogd at startup.
+
+__longjmp14 also loaded the registers through r6, which nothing had set
+at that point, instead of its argument in r3.
+---
+ lib/libc/arch/powerpc64/gen/__setjmp14.S    | 52 ++++++++++-----------
+ lib/libc/arch/powerpc64/gen/__sigsetjmp14.S |  4 +-
+ 2 files changed, 28 insertions(+), 28 deletions(-)
+
+diff --git a/lib/libc/arch/powerpc64/gen/__setjmp14.S b/lib/libc/arch/powerpc64/gen/__setjmp14.S
+index 616449c..1bdb03d 100644
+--- a/lib/libc/arch/powerpc64/gen/__setjmp14.S
++++ b/lib/libc/arch/powerpc64/gen/__setjmp14.S
+@@ -20,7 +20,7 @@ ENTRY(__setjmp14)
+ 	mr	%r6,%r3
+ 	li	%r3,0
+ 	li	%r4,0
+-	addi	%r5,%r6,100		# &sigmask
++	addi	%r5,%r6,8*(1+24)	# &sigmask
+ 	_DOSYSCALL(__sigprocmask14)	# assume no error	XXX
+ 	mflr	%r11
+ 	mfcr	%r12
+@@ -57,37 +57,37 @@ ENTRY(__setjmp14)
+ END(__setjmp14)
+ 
+ ENTRY(__longjmp14)
+-	ld	%r8,8(%r6)		# load r8-r31
+-	ld	%r9,16(%r6)
+-	ld	%r10,24(%r6)
+-	ld	%r11,32(%r6)
+-	ld	%r12,40(%r6)
+-	ld	%r13,48(%r6)
+-	ld	%r14,56(%r6)
+-	ld	%r15,64(%r6)
+-	ld	%r16,72(%r6)
+-	ld	%r17,80(%r6)
+-	ld	%r18,88(%r6)
+-	ld	%r19,96(%r6)
+-	ld	%r20,104(%r6)
+-	ld	%r21,112(%r6)
+-	ld	%r22,120(%r6)
+-	ld	%r23,128(%r6)
+-	ld	%r24,136(%r6)
+-	ld	%r25,144(%r6)
+-	ld	%r26,152(%r6)
+-	ld	%r27,160(%r6)
+-	ld	%r28,168(%r6)
+-	ld	%r29,176(%r6)
+-	ld	%r30,184(%r6)
+-	ld	%r31,192(%r6)
++	ld	%r8,8(%r3)		# load r8-r31
++	ld	%r9,16(%r3)
++	ld	%r10,24(%r3)
++	ld	%r11,32(%r3)
++	ld	%r12,40(%r3)
++	ld	%r13,48(%r3)
++	ld	%r14,56(%r3)
++	ld	%r15,64(%r3)
++	ld	%r16,72(%r3)
++	ld	%r17,80(%r3)
++	ld	%r18,88(%r3)
++	ld	%r19,96(%r3)
++	ld	%r20,104(%r3)
++	ld	%r21,112(%r3)
++	ld	%r22,120(%r3)
++	ld	%r23,128(%r3)
++	ld	%r24,136(%r3)
++	ld	%r25,144(%r3)
++	ld	%r26,152(%r3)
++	ld	%r27,160(%r3)
++	ld	%r28,168(%r3)
++	ld	%r29,176(%r3)
++	ld	%r30,184(%r3)
++	ld	%r31,192(%r3)
+ 
+ 	mr	%r6,%r4
+ 	mtlr	%r11
+ 	mtcr	%r12
+ 	mr	%r2,%r9
+ 	mr	%r1,%r10
+-	addi	%r4,%r3,100		# &sigmask
++	addi	%r4,%r3,8*(1+24)	# &sigmask
+ 	li	%r3,3			# SIG_SETMASK
+ 	li	%r5,0
+ 	_DOSYSCALL(__sigprocmask14)	# assume no error	XXX
+diff --git a/lib/libc/arch/powerpc64/gen/__sigsetjmp14.S b/lib/libc/arch/powerpc64/gen/__sigsetjmp14.S
+index 65a0079..ab8435c 100644
+--- a/lib/libc/arch/powerpc64/gen/__sigsetjmp14.S
++++ b/lib/libc/arch/powerpc64/gen/__sigsetjmp14.S
+@@ -13,7 +13,7 @@ ENTRY(__sigsetjmp14)
+ 	beq	1f
+ 	li	%r3,0			# how is ignored
+ 	li	%r4,0			# set = NULL
+-	addi	%r5,%r6,100		# &sigmask
++	addi	%r5,%r6,8*(1+24)	# &sigmask
+ 	_DOSYSCALL(__sigprocmask14)	# assume no error	XXX
+ 1:
+ 	mflr	%r11
+@@ -42,7 +42,7 @@ ENTRY(__siglongjmp14)
+ 	mr	%r1,%r10
+ 	or.	%r7,%r7,%r7
+ 	beq	1f
+-	addi	%r4,%r3,100		# &sigmask
++	addi	%r4,%r3,8*(1+24)	# &sigmask
+ 	li	%r3,3			# SIG_SETMASK
+ 	li	%r5,0
+ 	_DOSYSCALL(__sigprocmask14)	# assume no error	XXX
+-- 
+2.54.0 (Apple Git-157)
+

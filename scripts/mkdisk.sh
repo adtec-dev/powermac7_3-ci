@@ -13,6 +13,7 @@ cp -a "$D" "$X/root"
 R=$X/root
 mkdir -p "$R/kern" "$R/proc"
 cp "$K" "$R/netbsd"
+cp "$SRC/jmp" "$R/jmp"
 cat > "$R/etc/fstab" <<'EOF'
 ROOT.a		/		ffs	rw	1 1
 kernfs		/kern		kernfs	rw
@@ -32,6 +33,7 @@ cat > "$R/etc/rc.local" <<'EOF'
 echo ENVSTAT-BEGIN
 envstat
 echo ENVSTAT-END
+/jmp
 for c in /*.core; do
 	[ -f "$c" ] || continue
 	# there is no debugger in the image: the kernel says where it was
@@ -48,6 +50,7 @@ EOF
 	echo './kern type=dir uname=root gname=wheel mode=0755'
 	echo './proc type=dir uname=root gname=wheel mode=0755'
 	echo './netbsd type=file uname=root gname=wheel mode=0755'
+	echo './jmp type=file uname=root gname=wheel mode=0755'
 	(cd "$D" && TOOL_MKNOD=$T/bin/nbmknod sh dev/MAKEDEV -s all) |
 	    sed -e 's|^\.|./dev|'
 } > "$X/spec"
