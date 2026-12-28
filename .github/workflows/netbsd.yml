@@ -69,6 +69,10 @@ jobs:
       - name: ofwboot
         run: |
           cd $W/src/sys/arch/macppc/stand
+          # the tools were built for ofppc64, which has no use for this one
+          cc -w -include endian.h -include err.h -include string.h \
+              '-Dgetprogname()="fixcoff"' -o $W/tools/bin/nbmacppc-fixcoff \
+              fixcoff/fixcoff.c
           { $W/tools/bin/nbmake-macppc64 obj && \
             $W/tools/bin/nbmake-macppc64 dependall; } > $W/stand.log 2>&1 ||
               { tail -40 $W/stand.log; exit 1; }
