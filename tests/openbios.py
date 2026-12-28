@@ -49,8 +49,8 @@ def main():
     print("prompt after %.0f s" % (time.time() - start))
     for bad in ("Warning: no calibration", "NULL phandle"):
         if bad in text:
-            print("note: '%s' in the output" % bad)
-            ok &= bad == "NULL phandle"     # known, from before this
+            print("FAIL '%s' in the output" % bad)
+            ok = False
     for cmd, wants in COMMANDS:
         p.stdin.write(cmd.encode() + b"\r")
         p.stdin.flush()

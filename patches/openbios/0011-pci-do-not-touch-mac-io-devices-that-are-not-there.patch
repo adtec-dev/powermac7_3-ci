@@ -1,0 +1,47 @@
+From de57e456824367e284d5a522a0f10fbf54b71425 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 04:44:12 +0900
+Subject: [PATCH] pci: do not touch mac-io devices that are not there
+
+The mac-io of the Power Mac G5 has neither the two ata-3 buses nor a
+via-cuda, and setting their "interrupt-parent" printed "set_property: NULL
+phandle" three times. Look before writing, as is done for via-pmu and the
+GPIOs.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/pci.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/pci.c b/drivers/pci.c
+index 251baeb..071909d 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -2064,15 +2064,21 @@ static void macio_set_interrupt_parents(const char *path, phandle_t dnode)
+      * at least the clients we care about */
+     snprintf(buf, sizeof(buf), "%s/ata-3@20000", path);
+     target_node = find_dev(buf);
+-    set_int_property(target_node, "interrupt-parent", dnode);
++    if (target_node) {
++        set_int_property(target_node, "interrupt-parent", dnode);
++    }
+ 
+     snprintf(buf, sizeof(buf), "%s/ata-3@21000", path);
+     target_node = find_dev(buf);
+-    set_int_property(target_node, "interrupt-parent", dnode);
++    if (target_node) {
++        set_int_property(target_node, "interrupt-parent", dnode);
++    }
+ 
+     snprintf(buf, sizeof(buf), "%s/via-cuda", path);
+     target_node = find_dev(buf);
+-    set_int_property(target_node, "interrupt-parent", dnode);
++    if (target_node) {
++        set_int_property(target_node, "interrupt-parent", dnode);
++    }
+ 
+     snprintf(buf, sizeof(buf), "%s/via-pmu", path);
+     target_node = find_dev(buf);
+-- 
+2.54.0 (Apple Git-157)
+
