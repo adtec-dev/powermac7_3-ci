@@ -1,0 +1,520 @@
+From 59d70c582085e274c5e23751ab6cdc2c3ffab61c Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:24:22 +0900
+Subject: [PATCH 13/13] ppc: complete the K2 in the device tree of the Power
+ Mac G5
+
+The drivers shared with older machines describe a KeyLargo.  The interrupts
+of the DMA channels of the serial ports were one off, for one, and mac-io
+said that interrupts take one cell when they take two.  Compared with the
+tree that Open Firmware builds on a PowerMac7,3, the I2C bus, the timer, the
+fan of the power supply and all but two of the GPIOs were missing, as were
+the PHY and most of the aliases.
+
+Put all of this in a table, and apply it once the buses have been scanned.
+The nodes of older machines stay as they are.  What QEMU has no hardware for
+is left out: sound, modem, AirPort and the I2C bus of the PMU.
+
+With one caller left, the compiler inlines macio_set_interrupt_parents() and
+sees that the path it is given may fill the buffer, so make that larger.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c      |   9 ++
+ drivers/build.xml         |   1 +
+ drivers/k2.c              | 309 ++++++++++++++++++++++++++++++++++++++
+ drivers/macio.c           |   6 +-
+ drivers/pci.c             |  15 +-
+ drivers/u3.c              |   2 +-
+ drivers/u3.h              |   1 +
+ include/drivers/drivers.h |   1 +
+ 8 files changed, 334 insertions(+), 10 deletions(-)
+ create mode 100644 drivers/k2.c
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index b1982ba..eedcf0f 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -1024,6 +1024,7 @@ arch_of_init(void)
+         macio_nvram_init("/", 0);
+         ob_pci_init_u3(&powermac7_3_agp, &known_arch[ARCH_POWERMAC7_3]);
+         ob_u3_init();
++        ob_k2_init();
+         break;
+     default:
+         ob_pci_init();
+@@ -1130,6 +1131,9 @@ arch_of_init(void)
+         fword("encode-int");
+         push_str("clock-frequency");
+         fword("property");
++
++        set_property(find_dev("/openprom"), "model", "OpenFirmware 4",
++                     sizeof("OpenFirmware 4"));
+         break;
+ 
+     case ARCH_MAC99:
+@@ -1201,6 +1205,11 @@ arch_of_init(void)
+     snprintf(buf, sizeof(buf), "/cpus/%s", cpu->name);
+     ofmem_register(find_dev("/memory"), find_dev(buf));
+     node_methods_init(buf);
++    if (machine_id == ARCH_POWERMAC7_3) {
++        /* Both are the same there */
++        set_int_property(find_dev("/chosen"), "cpu",
++                         get_int_property(find_dev("/chosen"), "mmu", NULL));
++    }
+ 
+ #ifdef CONFIG_RTAS
+     /* OldWorld Macs don't have an /rtas node. */
+diff --git a/drivers/build.xml b/drivers/build.xml
+index c2d4330..b2d981a 100644
+--- a/drivers/build.xml
++++ b/drivers/build.xml
+@@ -19,6 +19,7 @@
+   <object source="vga_load_regs.c" condition="DRIVER_VGA"/>
+   <object source="vga_set_mode.c" condition="DRIVER_VGA"/>
+   <object source="macio.c" condition="DRIVER_MACIO"/>
++  <object source="k2.c" condition="DRIVER_MACIO"/>
+   <object source="u3.c" condition="DRIVER_MACIO"/>
+   <object source="pc_kbd.c" condition="DRIVER_PC_KBD"/>
+   <object source="pc_serial.c" condition="DRIVER_PC_SERIAL"/>
+diff --git a/drivers/k2.c b/drivers/k2.c
+new file mode 100644
+index 0000000..1c6317c
+--- /dev/null
++++ b/drivers/k2.c
+@@ -0,0 +1,309 @@
++/*
++ *   The K2 I/O chip of the Power Mac G5: what the drivers that are shared
++ *   with older machines do not know about it
++ *
++ *   The nodes and their properties are those that Open Firmware 5.1.8f7 has
++ *   on a PowerMac7,3.  Left out are the "platform-..." properties, which are
++ *   scripts for the drivers of Mac OS X, and the devices QEMU does not have:
++ *   the sound and modem interfaces, AirPort and the I2C bus of the PMU.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/vsprintf.h"
++
++#include "drivers/drivers.h"
++#include "u3.h"
++
++#define K2_MACIO            "/ht/pci@3/mac-io"
++#define K2_UATA             "/ht/pci@5/ata-6"
++#define K2_GMAC             "/ht/pci@6/ethernet"
++#define K2_SATA             "/ht/pci@7/k2-sata-root"
++
++/* An interrupt of the controller in K2, and whether it is active low */
++#define IRQ(n, low)         INTS("interrupts", n, low)
++
++/* The registers of the pins come after eight with the levels of all */
++#define GPIO_REG(num)       (8 + (num))
++#define GPIO_NODE(n, num, s, ...) \
++    { n, PROPS(INTS("reg", GPIO_REG(num)), STRS("device_type", "gpio"), \
++               STRS("compatible", n "\0" s), FLAG("built-in"), \
++               ## __VA_ARGS__), NULL }
++#define GPIO(n, num, s, ...) \
++    GPIO_NODE(n, num, s "\0gpio", ## __VA_ARGS__)
++
++static const u3_node_t k2_macio_nodes[] = {
++    {
++        "gpio",
++        PROPS(INTS("reg", 0x50, 0x3b), STRS("device_type", "gpio"),
++              STRS("compatible", "mac-io-gpio"),
++              INTS("#address-cells", 1), INTS("#size-cells", 0),
++              FLAG("built-in")),
++        NODES(GPIO_NODE("pmu-interrupt", 1, "gpio01", IRQ(0x2f, 1)),
++              GPIO_NODE("programmer-switch", 9, "gpio09", IRQ(0x37, 0)),
++              GPIO("modem-reset", 21, "gpio21"),
++              GPIO("modem-power", 22, "gpio22"),
++              GPIO("chip-fault", 20, "gpio20", IRQ(0x42, 1)),
++              GPIO("fcu-interrupt", 13, "gpio13", IRQ(0x3b, 0)),
++              GPIO("fcu-hw-reset", 50, "gpio50"),
++              GPIO("slewing-done", 27, "gpio27", IRQ(0x49, 0)),
++              GPIO("codec-input-data-mux", 3, "gpio03", IRQ(0x31, 0)),
++              GPIO("line-input-detect", 4, "gpio04", IRQ(0x32, 0)),
++              GPIO("codec-error-irq", 5, "gpio05"),
++              GPIO("dig-hw-reset", 12, "gpio12"),
++              GPIO("line-output-detect", 14, "gpio14", IRQ(0x3c, 0)),
++              GPIO("headphone-detect", 15, "gpio15", IRQ(0x3d, 0)),
++              GPIO("codec-irq", 16, "gpio16", IRQ(0x3e, 1)),
++              GPIO("headphone-mute", 23, "gpio23"),
++              GPIO("amp-mute", 24, "gpio24"),
++              GPIO("hw-reset", 28, "gpio28"),
++              GPIO("line-output-mute", 29, "gpio29"),
++              GPIO("codec-clock-mux", 30, "gpio30")),
++    },
++    {
++        "i2c",
++        PROPS(INTS("reg", 0x18000, 0x1000), STRS("device_type", "i2c"),
++              STRS("compatible", "k2-i2c\0keywest-i2c"),
++              INTS("#address-cells", 1), INTS("#size-cells", 0),
++              INTS("AAPL,address", 0x80018000),
++              INTS("AAPL,address-step", 0x10), INTS("AAPL,i2c-rate", 100),
++              STRS("AAPL,driver-name", ".i2c-mac-io"),
++              IRQ(0x1a, 1), FLAG("built-in")),
++        NODES({ "deq", PROPS(INTS("reg", 0x6a), INTS("i2c-address", 0x6a),
++                             STRS("device_type", "deq")), NULL }),
++    },
++    {
++        "timer",
++        PROPS(INTS("reg", 0x15000, 0x1000), STRS("device_type", "timer"),
++              STRS("compatible", "keywest-timer"),
++              INTS("clock-frequency", 0x01194000),
++              IRQ(0x20, 1), FLAG("built-in")),
++        NULL,
++    },
++    {
++        "fans",
++        PROPS(INTS("reg", 0x4c, 4, 0x34, 4, 0x30, 4, 0x2c, 4),
++              STRS("device_type", "k2-keylargo-pwm-fan"),
++              STRS("compatible", "k2-keylargo-pwm-fan"),
++              INTS("#address-cells", 1), INTS("#size-cells", 0),
++              FLAG("built-in")),
++        NODES({ "fan", PROPS(INTS("reg", 3), STRS("device_type", "fan-pwm"),
++                             STRS("compatible", "k2-keylargo-pwm-fan"),
++                             STRS("location", "PWR SUPPLY"),
++                             INTS("control-id", 0x2300), INTS("zone", 3),
++                             INTS("version", 2),
++                             INTS("hwctrl-params-version", 1),
++                             INTS("hwctrl-id", 0x2300),
++                             INTS("hwctrl-zone", 3),
++                             STRS("hwctrl-type", "fan-pwm"),
++                             STRS("hwctrl-location", "PWR SUPPLY"),
++                             FLAG("built-in")), NULL }),
++    },
++    { NULL, NULL, NULL },
++};
++
++static const u3_node_t k2_phy_nodes[] = {
++    {
++        "ethernet-phy",
++        PROPS(STRS("device_type", "ethernet-phy"), STRS("compatible", "5421"),
++              INTS("phy-id", 0x62e0), FLAG("no-autolowpower"),
++              IRQ(0x18, 0)),
++        NULL,
++    },
++    { NULL, NULL, NULL },
++};
++
++/* The registers: those of the DMA are of the port A, and then of the port B */
++#define ESCC_IRQ(n, dma)    INTS("interrupts", n, 1, dma, 0, (dma) + 1, 0)
++#define ESCC_REG(base)      INTS("reg", base, 0x1000, 0x8400, 0x100, \
++                                 0x8500, 0x100, 0x8600, 0x100, 0x8700, 0x100)
++
++/* What to change in nodes that are there; here the names are paths */
++static const u3_node_t k2_changes[] = {
++    { K2_MACIO, PROPS(INTS("#interrupt-cells", 2)), NULL },
++    { K2_MACIO "/escc",
++      PROPS(ESCC_REG(0x13000), STRS("compatible", "chrp,es0"),
++            FLAG("built-in")), NULL },
++    { K2_MACIO "/escc/ch-a",
++      PROPS(ESCC_IRQ(0x16, 5), FLAG("built-in"),
++            STRS("AAPL,clock-id", "sccasa31sa45"),
++            INTS("AAPL,clock-data",
++                 0x01de2000, 0x38, 0x54, 0, 0, 0x44, 0x800, 0x44, 0x10,
++                 0x73613435, 0x73623331,
++                 0x012ad400, 0x02b11000, 0x38, 0x50, 0x38, 4, 0x44, 0x400,
++                 0x44, 4, 0x73613331, 0x73623435, 0)), NULL },
++    { K2_MACIO "/escc/ch-b",
++      PROPS(ESCC_IRQ(0x17, 7), FLAG("built-in")), NULL },
++    { K2_MACIO "/escc-legacy",
++      PROPS(ESCC_REG(0x12000), FLAG("built-in")), NULL },
++    /* The order of the registers is not the one of older chips */
++    { K2_MACIO "/escc-legacy/ch-a",
++      PROPS(INTS("reg", 0x12004, 1, 0x12006, 1, 0x1200a, 1,
++                 0x8400, 0x100, 0x8500, 0x100),
++            ESCC_IRQ(0x16, 5), FLAG("built-in")), NULL },
++    { K2_MACIO "/escc-legacy/ch-b",
++      PROPS(INTS("reg", 0x12000, 1, 0x12002, 1, 0x12008, 1,
++                 0x8600, 0x100, 0x8700, 0x100),
++            ESCC_IRQ(0x17, 7), FLAG("built-in")), NULL },
++    { K2_MACIO "/via-pmu",
++      PROPS(IRQ(0x19, 1), INTS("pmu-version", 0x00d07f0c),
++            STRS("AAPL,clock-id", "spi sp31"),
++            INTS("AAPL,clock-data",
++                 0x01de2000, 0x44, 0x8000, 0, 0, 0x44, 0x8000, 0x44, 0x10,
++                 0x6e756c6c, 0x6e756c6c, 0x012ad400)), NULL },
++    { K2_MACIO "/via-pmu/power-mgt", PROPS(INTS("max-aux-power", 0)), NULL },
++    { K2_UATA,
++      PROPS(INTS("#size-cells", 0), FLAG("lba-48"),
++            STRS("cable-type", "40-conductor"),
++            INTS("AAPL,requested-priorities", 2, 4)), NULL },
++    /* Like the disks it does not go through "interrupt-map" */
++    { K2_GMAC,
++      PROPS(STRS("compatible", "K2-GMAC"), FLAG("built-in"), FLAG("gbit-phy"),
++            IRQ(0x29, 1), INTS("address-bits", 48),
++            INTS("max-frame-size", 1518),
++            STRS("network-type", "ethernet"), STRS("category", "net"),
++            STRS("removable", "network")), NULL },
++    { K2_SATA,
++      PROPS(INTS("#size-cells", 0), FLAG("interrupt-controller"),
++            INTS("#interrupt-cells", 1)), NULL },
++    { K2_SATA "/k2-sata@0",
++      PROPS(STRS("location", "A (upper)"),
++            STRS("io-device-location", "A (upper)")), NULL },
++    { K2_SATA "/k2-sata@1",
++      PROPS(STRS("location", "B (lower)"),
++            STRS("io-device-location", "B (lower)")), NULL },
++    { NULL, NULL, NULL },
++};
++
++/* What the shared drivers have that is not there on this machine */
++static const struct {
++    const char *path;
++    const char *name;
++} k2_removals[] = {
++    { K2_MACIO "/escc/ch-a", "slot-names" },
++    { K2_MACIO "/escc/ch-b", "slot-names" },
++    { K2_MACIO "/escc-legacy/ch-a", "slot-names" },
++    { K2_MACIO "/escc-legacy/ch-b", "slot-names" },
++    /* Only Mac OS 9 wants this one, and no G5 can run that */
++    { K2_MACIO "/via-pmu/power-mgt", "prim-info" },
++};
++
++/* The ones of the disks are set when these are found */
++static const struct {
++    const char *name;
++    const char *path;
++} k2_aliases[] = {
++    { "u3", "/u3" },
++    { "uni-n", "/u3" },
++    { "uni-mpic", "/u3/mpic" },
++    { "ui2c", "/u3/i2c" },
++    { "dart", "/u3/dart" },
++    { "pci0", "/pci@0,f0000000" },
++    { "pci1", "/ht/pci@1" },
++    { "pci2", "/ht/pci@2" },
++    { "pci3", "/ht/pci@3" },
++    { "pci4", "/ht/pci@4" },
++    { "pci", "/ht/pci@4" },
++    { "pci5", "/ht/pci@5" },
++    { "pci6", "/ht/pci@6" },
++    { "pci7", "/ht/pci@7" },
++    { "k2-mac-io", K2_MACIO },
++    { "macio-mpic", K2_MACIO "/mpic" },
++    { "ki2c", K2_MACIO "/i2c" },
++    { "usb0", "/ht/pci@3/@8" },
++    { "usb-1a", "/ht/pci@3/@8" },
++    { "usb1", "/ht/pci@3/@9" },
++    { "usb-1b", "/ht/pci@3/@9" },
++    { "usb2", "/ht/pci@4/@b" },
++    { "usb-2a", "/ht/pci@4/@b" },
++    { "usb3", "/ht/pci@4/@b,1" },
++    { "usb-2b", "/ht/pci@4/@b,1" },
++    { "usb-2c", "/ht/pci@4/@b,2" },
++    { "uata", K2_UATA },
++    { "k2-uata", K2_UATA },
++    { "fw", "/ht/pci@5/firewire" },
++    { "k2-fw", "/ht/pci@5/firewire" },
++    { "enet", K2_GMAC },
++    { "k2-enet", K2_GMAC },
++    { "sata", K2_SATA },
++    { "k2-sata", K2_SATA },
++};
++
++static void
++k2_change_nodes(phandle_t mpic)
++{
++    const u3_node_t *node;
++    const u3_prop_t *prop;
++    phandle_t ph;
++    int i;
++
++    /* The Ethernet is not there with "-nic none" */
++    for (node = k2_changes; node->name; node++) {
++        ph = find_dev(node->name);
++        for (prop = node->props; ph && prop->name; prop++)
++            set_property(ph, prop->name, prop->data, prop->len);
++        if (ph && u3_has_prop(node, "interrupts"))
++            set_int_property(ph, "interrupt-parent", mpic);
++    }
++
++    for (i = 0; i < sizeof(k2_removals) / sizeof(k2_removals[0]); i++) {
++        if (!find_dev(k2_removals[i].path))
++            continue;
++        push_str(k2_removals[i].path);
++        fword("find-device");
++        push_str(k2_removals[i].name);
++        fword("delete-property");
++    }
++}
++
++static void
++k2_add_nodes(const char *parent, const u3_node_t *nodes, phandle_t mpic)
++{
++    if (!find_dev(parent))
++        return;
++    push_str(parent);
++    fword("find-device");
++    u3_add_devices(nodes, mpic);
++}
++
++static void
++k2_set_aliases(void)
++{
++    phandle_t aliases = find_dev("/aliases");
++    int i;
++
++    for (i = 0; i < sizeof(k2_aliases) / sizeof(k2_aliases[0]); i++) {
++        const char *path = k2_aliases[i].path;
++
++        if (find_dev(path))
++            set_property(aliases, k2_aliases[i].name, path, strlen(path) + 1);
++    }
++}
++
++/* All the buses have been looked at by now, and U3 has its node */
++void
++ob_k2_init(void)
++{
++    phandle_t mpic = find_dev(K2_MACIO "/mpic");
++
++    if (!mpic) {
++        printk("Warning: no K2 in this machine\n");
++        return;
++    }
++    k2_change_nodes(mpic);
++    k2_add_nodes(K2_MACIO, k2_macio_nodes, mpic);
++    k2_add_nodes(K2_GMAC, k2_phy_nodes, mpic);
++    k2_set_aliases();
++
++    push_str("/");
++    fword("find-device");
++
++    push_str(K2_MACIO "/via-pmu");
++    fword("open-dev");
++    set_int_property(find_dev("/chosen"), "pmu", POP());
++}
+diff --git a/drivers/macio.c b/drivers/macio.c
+index 54de00f..8f070ef 100644
+--- a/drivers/macio.c
++++ b/drivers/macio.c
+@@ -399,7 +399,10 @@ ob_macio_keylargo_init(const char *path, phys_addr_t addr)
+     set_property(aliases, "mac-io", path, strlen(path) + 1);
+ }
+ 
+-/* The disks of K2 are not in here, but PCI devices of their own */
++/*
++ * The disks of K2 are not in here, but PCI devices of their own.  For the
++ * rest see ob_k2_init().
++ */
+ void
+ ob_macio_k2_init(const char *path, phys_addr_t addr)
+ {
+@@ -407,7 +410,6 @@ ob_macio_k2_init(const char *path, phys_addr_t addr)
+ 
+     BIND_NODE_METHODS(get_cur_dev(), ob_macio);
+ 
+-    macio_gpio_init(path);
+     pmu_init(path, addr);
+     escc_init(path, addr, 0x16, 0x17);
+     openpic_init(path, "mpic", 25000000);
+diff --git a/drivers/pci.c b/drivers/pci.c
+index 071909d..f4d961f 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -999,6 +999,8 @@ static void pci_set_ranges(const pci_config_t *config)
+ 
+ 		pci_decode_pci_addr(config->assigned[i],
+ 				    &flags, &space_code, &mask);
++		if (arch->is_g5)
++			flags |= IS_NOT_RELOCATABLE;
+ 		ncells += pci_encode_phys_addr(props + ncells, flags, space_code,
+ 				     config->dev, 0x10 + i * 4,
+ 				     config->assigned[i] & ~mask);
+@@ -1381,8 +1383,9 @@ static void ob_pci_add_properties(phandle_t phandle,
+ 
+ 	status=pci_config_read16(addr, PCI_STATUS);
+ 
++	/* The field starts at bit 9; other machines have it wrong as before */
+ 	set_int_property(dev, "devsel-speed",
+-			(status&PCI_STATUS_DEVSEL_MASK)>>10);
++			(status&PCI_STATUS_DEVSEL_MASK)>>(arch->is_g5 ? 9 : 10));
+ 
+ 	if(status&PCI_STATUS_FAST_BACK)
+ 		set_bool_property(dev, "fast-back-to-back");
+@@ -1398,8 +1401,9 @@ static void ob_pci_add_properties(phandle_t phandle,
+ 	if(id)
+ 		set_int_property(dev, "subsystem-id", id);
+ 
+-	set_int_property(dev, "cache-line-size",
+-			pci_config_read16(addr, PCI_CACHE_LINE_SIZE));
++	if (!arch->is_g5)
++		set_int_property(dev, "cache-line-size",
++				pci_config_read16(addr, PCI_CACHE_LINE_SIZE));
+ 
+ 	if (pci_dev) {
+ 		if (pci_dev->type) {
+@@ -2033,7 +2037,7 @@ static void ob_pci_set_available(phandle_t host, unsigned long mem_base, unsigne
+ static void macio_set_interrupt_parents(const char *path, phandle_t dnode)
+ {
+     phandle_t target_node;
+-    char buf[256];
++    char buf[288]; /* a path of 256 bytes and the names below */
+ 
+     /* patch in openpic interrupt-parent properties */
+     snprintf(buf, sizeof(buf), "%s", path);
+@@ -2325,7 +2329,6 @@ int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht)
+ {
+     phandle_t agp_host, ht_host, intc;
+     char *agp_path, *ht_path;
+-    char buf[256];
+ 
+     arch = agp;
+     agp_host = ob_pci_scan_host();
+@@ -2339,8 +2342,6 @@ int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht)
+     }
+ 
+     ht_path = get_path_from_ph(ht_host);
+-    snprintf(buf, sizeof(buf), "%s/pci@3/mac-io", ht_path);
+-    macio_set_interrupt_parents(buf, intc);
+     ob_pci_set_slot_interrupt_map(ht_path, intc);
+     free(ht_path);
+ 
+diff --git a/drivers/u3.c b/drivers/u3.c
+index 4eb0154..830eecd 100644
+--- a/drivers/u3.c
++++ b/drivers/u3.c
+@@ -266,7 +266,7 @@ u3_begin_node(const u3_node_t *node)
+     return ph;
+ }
+ 
+-static int
++int
+ u3_has_prop(const u3_node_t *node, const char *name)
+ {
+     const u3_prop_t *prop;
+diff --git a/drivers/u3.h b/drivers/u3.h
+index fdd0183..953ba50 100644
+--- a/drivers/u3.h
++++ b/drivers/u3.h
+@@ -34,6 +34,7 @@ typedef struct u3_node {
+                                                  { NULL, NULL, NULL } }
+ 
+ phandle_t u3_begin_node(const u3_node_t *node);
++int u3_has_prop(const u3_node_t *node, const char *name);
+ void u3_add_devices(const u3_node_t *node, phandle_t intc);
+ 
+ #endif   /* _H_U3 */
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index d50158a..8f59177 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -154,6 +154,7 @@ void macio_nvram_get(char *buf);
+ void macio_nvram_init(const char *path, phys_addr_t addr);
+ void ob_unin_init(void);
+ void ob_u3_init(void);
++void ob_k2_init(void);
+ 
+ /* drivers/timer.c */
+ void setup_timers(void);
+-- 
+2.54.0 (Apple Git-157)
+

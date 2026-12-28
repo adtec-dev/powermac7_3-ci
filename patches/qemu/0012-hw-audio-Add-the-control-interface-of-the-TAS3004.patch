@@ -1,0 +1,150 @@
+From 71dfc61a3c86395a71c0167a544f6c927f0bd796 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:37:06 +0900
+Subject: [PATCH 12/15] hw/audio: Add the control interface of the TAS3004
+
+A Power Mac G5 has this audio processor on the I2C bus of the K2. Its
+drivers want to set it up before they do anything else. There is nothing
+yet for the sound to come from, so this is only the I2C side of the chip.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/audio/Kconfig     |   4 ++
+ hw/audio/meson.build |   1 +
+ hw/audio/tas3004.c   | 100 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 105 insertions(+)
+ create mode 100644 hw/audio/tas3004.c
+
+diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
+index ba6f6634..ffaf6d0f 100644
+--- a/hw/audio/Kconfig
++++ b/hw/audio/Kconfig
+@@ -54,3 +54,7 @@ config VIRTIO_SND
+ 
+ config HARMONY
+     bool
++
++config TAS3004
++    bool
++    select I2C
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index f440324c..5e6135e2 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -11,6 +11,7 @@ system_ss.add(when: 'CONFIG_HDA', if_true: files('intel-hda.c', 'hda-codec.c'))
+ system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
+ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
++system_ss.add(when: 'CONFIG_TAS3004', if_true: files('tas3004.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
+diff --git a/hw/audio/tas3004.c b/hw/audio/tas3004.c
+new file mode 100644
+index 00000000..1f5eeb5e
+--- /dev/null
++++ b/hw/audio/tas3004.c
+@@ -0,0 +1,100 @@
++/*
++ * Texas Instruments TAS3004 digital audio processor, as far as I2C goes
++ *
++ * Section numbers are those of the TAS3004 data manual of 2001. There is no
++ * sound behind this: what is written is acknowledged, and all that a driver
++ * can see of it is what the chip itself gives back, the last seven bytes.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_TAS3004 "tas3004"
++OBJECT_DECLARE_SIMPLE_TYPE(TAS3004State, TAS3004)
++
++#define TAS3004_FIFO_SIZE   7       /* 6.3.2: a subaddress and six of data */
++
++struct TAS3004State {
++    I2CSlave parent_obj;
++
++    uint8_t fifo[TAS3004_FIFO_SIZE];
++    uint8_t pos;                    /* of the next byte to read */
++};
++
++static int tas3004_event(I2CSlave *i2c, enum i2c_event event)
++{
++    if (event == I2C_START_RECV) {
++        TAS3004(i2c)->pos = 0;
++    }
++    return 0;
++}
++
++static uint8_t tas3004_recv(I2CSlave *i2c)
++{
++    TAS3004State *s = TAS3004(i2c);
++
++    if (s->pos >= TAS3004_FIFO_SIZE) {
++        /* A real one locks up when it is asked for more (6.3.2, note 1) */
++        return 0xff;
++    }
++    return s->fifo[s->pos++];
++}
++
++static int tas3004_send(I2CSlave *i2c, uint8_t data)
++{
++    TAS3004State *s = TAS3004(i2c);
++
++    memmove(s->fifo, s->fifo + 1, TAS3004_FIFO_SIZE - 1);
++    s->fifo[TAS3004_FIFO_SIZE - 1] = data;
++    return 0;
++}
++
++static void tas3004_reset_hold(Object *obj, ResetType type)
++{
++    TAS3004State *s = TAS3004(obj);
++
++    memset(s->fifo, 0, sizeof(s->fifo));
++    s->pos = 0;
++}
++
++static const VMStateDescription vmstate_tas3004 = {
++    .name = TYPE_TAS3004,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, TAS3004State),
++        VMSTATE_UINT8_ARRAY(fifo, TAS3004State, TAS3004_FIFO_SIZE),
++        VMSTATE_UINT8(pos, TAS3004State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void tas3004_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    dc->desc = "TAS3004 digital audio processor (control interface only)";
++    dc->vmsd = &vmstate_tas3004;
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    RESETTABLE_CLASS(oc)->phases.hold = tas3004_reset_hold;
++    k->event = tas3004_event;
++    k->recv = tas3004_recv;
++    k->send = tas3004_send;
++}
++
++static const TypeInfo tas3004_types[] = {
++    {
++        .name = TYPE_TAS3004,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(TAS3004State),
++        .class_init = tas3004_class_init,
++    },
++};
++
++DEFINE_TYPES(tas3004_types)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tree.py qemu openbios-ppc pc-bios: print the whole device tree of OpenBIOS"""
+"""tree.py qemu openbios-ppc pc-bios [machine]: print the device tree"""
 import re
 import select
 import subprocess
@@ -10,9 +10,9 @@ TIMEOUT = 60
 
 
 class OpenBIOS:
-    def __init__(self, qemu, bios, datadir):
+    def __init__(self, qemu, bios, datadir, machine="powermac7_3"):
         self.proc = subprocess.Popen(
-            [qemu, "-M", "powermac7_3", "-L", datadir, "-bios", bios,
+            [qemu, "-M", machine, "-L", datadir, "-bios", bios,
              "-nographic", "-monitor", "none", "-serial", "stdio",
              "-prom-env", "auto-boot?=false"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -39,7 +39,7 @@ class OpenBIOS:
 
 
 def main():
-    ob = OpenBIOS(*sys.argv[1:4])
+    ob = OpenBIOS(*sys.argv[1:5])
     for dev in ob.devices():
         print("==", dev)
         text = ob.cmd("dev %s .properties" % dev)

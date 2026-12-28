@@ -39,7 +39,7 @@ jobs:
           cd openbios
           CROSS_COMPILE=powerpc-linux-gnu- ./config/scripts/switch-arch qemu-ppc
           make V=1 build-verbose > ../build.log 2>&1 || { tail -40 ../build.log; exit 1; }
-          grep -nE 'u3\.c.*(warning|error)' ../build.log || echo "no warnings in u3.c"
+          grep -nE '(u3|k2)\.[ch].*(warning|error)' ../build.log || echo "no warnings in u3.c and k2.c"
       - uses: actions/upload-artifact@v4
         with:
           name: openbios
@@ -81,6 +81,11 @@ jobs:
           git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git $BASE
           git checkout -q FETCH_HEAD
           git am -q ../patches/qemu/*.patch
+          # mac99 stays as it is
+          git diff --exit-code $BASE -- hw/misc/macio/macio.c \
+              hw/misc/macio/gpio.c hw/misc/macio/pmu.c hw/net/sungem.c \
+              hw/intc/openpic.c include/hw/misc/macio/macio.h \
+              include/hw/misc/macio/gpio.h
           ./scripts/checkpatch.pl $BASE.. | tail -30 || true
       - name: build
         run: |
@@ -98,6 +103,8 @@ jobs:
           key: ccache-${{ matrix.name }}-${{ github.run_id }}
       - name: I2C test
         run: python3 tests/u3_i2c.py qemu/build/qemu-system-ppc64
+      - name: K2 test
+        run: python3 tests/k2.py qemu/build/qemu-system-ppc64
       - name: mac99 still starts
         run: |
           echo quit | timeout 60 qemu/build/qemu-system-ppc64 -M mac99 \

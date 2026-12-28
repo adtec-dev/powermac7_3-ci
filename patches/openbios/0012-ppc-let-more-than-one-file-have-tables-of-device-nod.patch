@@ -1,0 +1,160 @@
+From 4eef0161079b9be7f0ed87efe7e40bf00391da11 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:22:12 +0900
+Subject: [PATCH 12/13] ppc: let more than one file have tables of device nodes
+
+The device tree of a Power Mac G5 has as many nodes for the K2 as it has
+for the U3.  Move what the tables are made of to a header, and let a table
+be of any depth and have nodes with interrupts.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/u3.c | 52 ++++++++++++++++++++++------------------------------
+ drivers/u3.h | 39 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 30 deletions(-)
+ create mode 100644 drivers/u3.h
+
+diff --git a/drivers/u3.c b/drivers/u3.c
+index 090be6c..4eb0154 100644
+--- a/drivers/u3.c
++++ b/drivers/u3.c
+@@ -19,6 +19,7 @@
+ 
+ #include "drivers/drivers.h"
+ #include "timer.h"
++#include "u3.h"
+ 
+ #define U3_BASE             0xf8000000
+ #define U3_I2C_BASE         0xf8001000
+@@ -49,27 +50,6 @@
+ 
+ #define CPUID_SIZE          160
+ 
+-typedef struct {
+-    const char *name;
+-    const void *data;
+-    int len;
+-} u3_prop_t;
+-
+-typedef struct u3_node {
+-    const char *name;
+-    const u3_prop_t *props;
+-    const struct u3_node *children;
+-} u3_node_t;
+-
+-/* More than one string: "a\0b" */
+-#define STRS(n, s)          { n, s, sizeof(s) }
+-#define INTS(n, ...)        { n, (const u32[]){ __VA_ARGS__ }, \
+-                              sizeof((const u32[]){ __VA_ARGS__ }) }
+-#define FLAG(n)             { n, "", 0 }
+-#define PROPS(...)          (const u3_prop_t[]){ __VA_ARGS__, { NULL, NULL, 0 } }
+-#define NODES(...)          (const u3_node_t[]){ __VA_ARGS__, \
+-                                                 { NULL, NULL, NULL } }
+-
+ /* A sensor or a fan below one of the devices */
+ #define SENSOR(n, r, t, l, i, z, ...) \
+     { n, PROPS(INTS("reg", r), STRS("device_type", t), \
+@@ -270,7 +250,7 @@ NODE_METHODS(ob_u3) = {
+ };
+ 
+ /* Opens a node below the current one: the caller finishes it */
+-static phandle_t
++phandle_t
+ u3_begin_node(const u3_node_t *node)
+ {
+     const u3_prop_t *prop;
+@@ -286,18 +266,30 @@ u3_begin_node(const u3_node_t *node)
+     return ph;
+ }
+ 
+-static void
+-u3_add_devices(const u3_node_t *node)
++static int
++u3_has_prop(const u3_node_t *node, const char *name)
+ {
+-    const u3_node_t *child;
++    const u3_prop_t *prop;
++
++    for (prop = node->props; prop->name; prop++) {
++        if (strcmp(prop->name, name) == 0)
++            return 1;
++    }
++    return 0;
++}
+ 
++/* "intc" is for the nodes that have interrupts */
++void
++u3_add_devices(const u3_node_t *node, phandle_t intc)
++{
+     for (; node->name; node++) {
+         phandle_t ph = u3_begin_node(node);
+ 
+-        BIND_NODE_METHODS(ph, ob_u3);
+-        for (child = node->children; child && child->name; child++) {
+-            u3_begin_node(child);
+-            fword("finish-device");
++        if (u3_has_prop(node, "interrupts"))
++            set_int_property(ph, "interrupt-parent", intc);
++        if (node->children) {
++            BIND_NODE_METHODS(ph, ob_u3);
++            u3_add_devices(node->children, intc);
+         }
+         fword("finish-device");
+     }
+@@ -434,7 +426,7 @@ ob_u3_init(void)
+     ph = u3_begin_node(&u3_i2c_node);
+     BIND_NODE_METHODS(ph, ob_u3);
+     set_int_property(ph, "interrupt-parent", mpic);
+-    u3_add_devices(u3_i2c_devices);
++    u3_add_devices(u3_i2c_devices, mpic);
+     u3_add_cpuid();
+     fword("finish-device");
+ 
+diff --git a/drivers/u3.h b/drivers/u3.h
+new file mode 100644
+index 0000000..fdd0183
+--- /dev/null
++++ b/drivers/u3.h
+@@ -0,0 +1,39 @@
++/*
++ *   Tables of device nodes, for the chips of the Power Mac G5
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#ifndef _H_U3
++#define _H_U3
++
++#include "libopenbios/bindings.h"
++
++typedef struct {
++    const char *name;
++    const void *data;
++    int len;
++} u3_prop_t;
++
++typedef struct u3_node {
++    const char *name;
++    const u3_prop_t *props;
++    const struct u3_node *children;
++} u3_node_t;
++
++/* More than one string: "a\0b" */
++#define STRS(n, s)          { n, s, sizeof(s) }
++#define INTS(n, ...)        { n, (const u32[]){ __VA_ARGS__ }, \
++                              sizeof((const u32[]){ __VA_ARGS__ }) }
++#define FLAG(n)             { n, "", 0 }
++#define PROPS(...)          (const u3_prop_t[]){ __VA_ARGS__, { NULL, NULL, 0 } }
++#define NODES(...)          (const u3_node_t[]){ __VA_ARGS__, \
++                                                 { NULL, NULL, NULL } }
++
++phandle_t u3_begin_node(const u3_node_t *node);
++void u3_add_devices(const u3_node_t *node, phandle_t intc);
++
++#endif   /* _H_U3 */
+-- 
+2.54.0 (Apple Git-157)
+

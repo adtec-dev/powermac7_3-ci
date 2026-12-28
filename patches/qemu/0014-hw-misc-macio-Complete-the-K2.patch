@@ -1,0 +1,159 @@
+From 879a3bba56dd4937b141d47915a550b34f632ec2 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:43:05 +0900
+Subject: [PATCH 14/15] hw/misc/macio: Complete the K2
+
+Give it its own GPIOs in place of those of a KeyLargo, and add the feature
+control registers and the I2C controller, which is of the same kind as the
+one in U3.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/Kconfig            |  3 ++
+ hw/misc/macio/k2_macio.c         | 49 ++++++++++++++++++++++++++------
+ include/hw/misc/macio/k2_macio.h | 10 +++++--
+ 3 files changed, 52 insertions(+), 10 deletions(-)
+
+diff --git a/hw/misc/macio/Kconfig b/hw/misc/macio/Kconfig
+index c29a3981..abe84466 100644
+--- a/hw/misc/macio/Kconfig
++++ b/hw/misc/macio/Kconfig
+@@ -14,6 +14,9 @@ config K2_MACIO
+     bool
+     select ESCC
+     select G5_MPIC
++    select K2_FCR
++    select K2_GPIO
++    select KEYWEST_I2C
+     select MAC_DBDMA
+     select MACIO
+     select MACIO_GPIO
+diff --git a/hw/misc/macio/k2_macio.c b/hw/misc/macio/k2_macio.c
+index b394ed93..1f096c54 100644
+--- a/hw/misc/macio/k2_macio.c
++++ b/hw/misc/macio/k2_macio.c
+@@ -28,13 +28,14 @@
+ #define K2_ESCC_BASE            0x13000
+ #define K2_TIMER_BASE           0x15000
+ #define K2_PMU_BASE             0x16000
++#define K2_I2C_BASE             0x18000
+ #define K2_MPIC_BASE            0x40000
+ 
+ #define K2_ESCCA_IRQ            0x16
+ #define K2_ESCCB_IRQ            0x17
+ #define K2_PMU_IRQ              0x19
+-#define K2_GPIO1_IRQ            0x2f    /* "extint-gpio1", of the PMU */
+-#define K2_GPIO9_IRQ            0x37    /* the programmer switch */
++#define K2_I2C_IRQ              0x1a
++#define K2_GPIO_FIRST_IRQ       0x2e
+ 
+ #define K2_ESCC_CLOCK           3686400
+ 
+@@ -149,15 +150,40 @@ static bool k2_macio_add_escc(K2MacIOState *s, Error **errp)
+     return true;
+ }
+ 
+-static bool k2_macio_add_pmu(K2MacIOState *s, Error **errp)
++/* The other pins share their interrupts with PCI slots, and are quiet */
++static bool k2_macio_add_gpio(K2MacIOState *s, Error **errp)
+ {
++    static const int pins[] = { K2_GPIO_PMU, K2_GPIO_PROG_SWITCH };
++    int i;
++
+     if (!k2_macio_add(s, &s->gpio, K2_GPIO_BASE, errp)) {
+         return false;
+     }
+-    k2_macio_connect(s, &s->gpio, 1, K2_GPIO1_IRQ);
+-    k2_macio_connect(s, &s->gpio, 9, K2_GPIO9_IRQ);
++    for (i = 0; i < ARRAY_SIZE(pins); i++) {
++        qdev_connect_gpio_out_named(DEVICE(&s->gpio), K2_GPIO_IRQ, pins[i],
++                                    qdev_get_gpio_in(DEVICE(&s->pic),
++                                                     K2_GPIO_FIRST_IRQ +
++                                                     pins[i]));
++    }
++    return true;
++}
++
++/*
++ * The PMU only knows how to pull a pin of the GPIOs of a KeyLargo. Give it
++ * some that the guest does not see, and pass the pin on: the interrupt line
++ * for it is up when the pin is down.
++ */
++static bool k2_macio_add_pmu(K2MacIOState *s, Error **errp)
++{
++    qemu_irq pin = qdev_get_gpio_in(DEVICE(&s->gpio), K2_GPIO_PMU);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(&s->pmu_gpio);
++
++    if (!sysbus_realize(sbd, errp)) {
++        return false;
++    }
++    sysbus_connect_irq(sbd, K2_GPIO_PMU, qemu_irq_invert(pin));
+ 
+-    object_property_set_link(OBJECT(&s->pmu), "gpio", OBJECT(&s->gpio),
++    object_property_set_link(OBJECT(&s->pmu), "gpio", OBJECT(&s->pmu_gpio),
+                              &error_abort);
+     /* The keyboard and the mouse of a G5 are on the USB */
+     qdev_prop_set_bit(DEVICE(&s->pmu), "has-adb", false);
+@@ -175,9 +201,13 @@ static void k2_macio_realize(PCIDevice *pci, Error **errp)
+     if (!k2_macio_add(s, &s->pic, K2_MPIC_BASE, errp) ||
+         !k2_macio_add(s, &s->dbdma, K2_DBDMA_BASE, errp) ||
+         !k2_macio_add_escc(s, errp) ||
+-        !k2_macio_add_pmu(s, errp)) {
++        !k2_macio_add(s, &s->fcr, K2_FCR_BASE, errp) ||
++        !k2_macio_add_gpio(s, errp) ||
++        !k2_macio_add_pmu(s, errp) ||
++        !k2_macio_add(s, &s->i2c, K2_I2C_BASE, errp)) {
+         return;
+     }
++    k2_macio_connect(s, &s->i2c, 0, K2_I2C_IRQ);
+ 
+     memory_region_init_io(&s->timer, OBJECT(s), &k2_timer_ops, s, "k2-timer",
+                           K2_TIMER_SIZE);
+@@ -195,7 +225,10 @@ static void k2_macio_init(Object *obj)
+     object_initialize_child(obj, "pic", &s->pic, TYPE_G5_MPIC);
+     object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
+     object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
+-    object_initialize_child(obj, "gpio", &s->gpio, TYPE_MACIO_GPIO);
++    object_initialize_child(obj, "gpio", &s->gpio, TYPE_K2_GPIO);
++    object_initialize_child(obj, "fcr", &s->fcr, TYPE_K2_FCR_REGS);
++    object_initialize_child(obj, "i2c", &s->i2c, TYPE_KEYWEST_I2C);
++    object_initialize_child(obj, "pmu-gpio", &s->pmu_gpio, TYPE_MACIO_GPIO);
+     object_initialize_child(obj, "pmu", &s->pmu, TYPE_VIA_PMU);
+ }
+ 
+diff --git a/include/hw/misc/macio/k2_macio.h b/include/hw/misc/macio/k2_macio.h
+index d42a4dca..88d97318 100644
+--- a/include/hw/misc/macio/k2_macio.h
++++ b/include/hw/misc/macio/k2_macio.h
+@@ -8,8 +8,11 @@
+ #define HW_MISC_MACIO_K2_MACIO_H
+ 
+ #include "hw/char/escc.h"
++#include "hw/gpio/k2_gpio.h"
++#include "hw/i2c/keywest_i2c.h"
+ #include "hw/intc/g5_mpic.h"
+ #include "hw/misc/macio/gpio.h"
++#include "hw/misc/macio/k2_fcr.h"
+ #include "hw/misc/macio/pmu.h"
+ #include "hw/pci/pci_device.h"
+ #include "hw/ppc/mac_dbdma.h"
+@@ -26,11 +29,14 @@ struct K2MacIOState {
+     MemoryRegion escc_legacy_port[10];
+     MemoryRegion timer;
+ 
+-    /* The children "pic" and "escc" are for the machine to connect */
++    /* "pic", "escc", "gpio" and "i2c" are for the machine to connect */
+     G5MPICState pic;
+     ESCCState escc;
+     DBDMAState dbdma;
+-    MacIOGPIOState gpio;
++    K2GPIOState gpio;
++    K2FCRState fcr;
++    KeywestI2CState i2c;
++    MacIOGPIOState pmu_gpio;
+     PMUState pmu;
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+

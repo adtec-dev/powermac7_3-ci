@@ -12,14 +12,48 @@ COMMANDS = [
                    r"/u3@0,f8000000/i2c@f8001000/fan@15e/rpm0@10",
                    r"/u3@0,f8000000/i2c@f8001000/cpuid@a0",
                    r"/u3@0,f8000000/i2c@f8001000/supply-monitor@58/ain1@1",
-                   r"/ht@0,f2000000"]),
+                   r"/ht@0,f2000000",
+                   r"/mac-io@7/gpio@50/pmu-interrupt@9",
+                   r"/mac-io@7/gpio@50/programmer-switch@11",
+                   r"/mac-io@7/gpio@50/fcu-hw-reset@3a",
+                   r"/mac-io@7/i2c@18000/deq@6a",
+                   r"/mac-io@7/timer@15000",
+                   r"/mac-io@7/fans@4c/fan@3",
+                   r"/mac-io@7/escc-legacy@12000/ch-a@12004",
+                   r"\A(?![\s\S]*extint-gpio1)"]),
     ("dev /u3/i2c/cpuid .properties", [r"cpuid", r"6f ?a0 ?0f ?09"]),
     ("dev /u3/i2c .properties", [r"keywest-i2c", r"f8001003"]),
     ("dev /u3/mpic .properties", [r"big-endian", r"interrupt-parent"]),
     ("dev /pci@0,f0000000 .properties", [r"AAPL,U3", r"u3-agp",
                                          r"\A(?![\s\S]*available)"]),
     ("dev /ht/pci@3/mac-io .properties", [r"assigned-addresses\s+82"]),
-    ("dev /chosen .properties", [r"uni-interrupt-controller"]),
+    ("dev /chosen .properties", [r"uni-interrupt-controller", r"pmu +[1-9a-f]",
+                                 r"cpu +[1-9a-f]"]),
+    ("dev /openprom .properties", [r"OpenFirmware 4"]),
+    ("dev /aliases .properties", [
+        r'uni-n +"/u3"', r'usb0 +"/ht/pci@3/@8"', r'pci7 +"/ht/pci@7"',
+        r'ki2c +"/ht/pci@3/mac-io/i2c"', r'sata +"/ht/pci@7/k2-sata-root"',
+        # -nic none: there is no Ethernet
+        r"\A(?![\s\S]*k2-enet)"]),
+    ("dev /ht/pci@3/mac-io .properties", [
+        r"#interrupt-cells +2", r"ranges.*82 01 38 10", r"devsel-speed +1",
+        r"\A(?![\s\S]*(subsystem|interrupt-parent|cache-line))"]),
+    ("dev /ht/pci@3/mac-io/gpio/headphone-detect .properties", [
+        r'"headphone-detect", "gpio15", "gpio"', r"3d 00 00 00 00",
+        r"interrupt-parent", r"built-in"]),
+    ("dev /ht/pci@3/mac-io/gpio/pmu-interrupt .properties", [
+        r'"pmu-interrupt", "gpio01"\}', r"2f 00 00 00 01"]),
+    ("dev /ht/pci@3/mac-io/i2c/deq .properties", [r"i2c-address +6a"]),
+    ("dev /ht/pci@3/mac-io/fans/fan .properties", [r"PWR SUPPLY"]),
+    ("dev /ht/pci@3/mac-io/escc/ch-a .properties", [
+        r"16 00 00 00 01 00 00 00 05 00 00 00 00 00 00 00 06",
+        r"\A(?![\s\S]*slot-names)"]),
+    ("dev /ht/pci@3/mac-io/via-pmu .properties", [r"pmu-version +d07f0c",
+                                                  r"interrupt-parent"]),
+    ("dev /ht/pci@3/mac-io/via-pmu/power-mgt .properties", [
+        r"max-aux-power", r"\A(?![\s\S]*prim-info)"]),
+    ("dev /ht/pci@5/ata-6 .properties", [r"40-conductor", r"lba-48"]),
+    ("dev /ht/pci@7/k2-sata-root/k2-sata@1 .properties", [r"B \(lower\)"]),
 ]
 
 

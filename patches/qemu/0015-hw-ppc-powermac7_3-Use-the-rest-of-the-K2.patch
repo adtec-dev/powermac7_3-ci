@@ -1,0 +1,121 @@
+From 525a269968789235c3eeb8b6733c24101bf12f77 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:43:34 +0900
+Subject: [PATCH 15/15] hw/ppc/powermac7_3: Use the rest of the K2
+
+Put the audio processor on the I2C bus of the K2, and use the Ethernet that
+is made for it. What the device tree calls "cereal" is on the second bus,
+and is left out: nothing says what it is.
+
+The functions also had the subsystem ID that is QEMU's default, and a status
+that a K2 does not have.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |  3 ++-
+ hw/ppc/powermac7_3.c | 30 +++++++++++++++++++++---------
+ 2 files changed, 23 insertions(+), 10 deletions(-)
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 445b1fcc..b484ee6c 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -153,17 +153,18 @@ config POWERMAC7_3
+     default y
+     depends on PPC64
+     imply PCI_DEVICES
+-    imply SUNGEM
+     imply TEST_DEVICES
+     imply USB_OHCI_PCI
+     select AD7417
+     select AT24C
+     select DS1631
+     select IDE_K2
++    select K2_GMAC
+     select K2_MACIO
+     select KEYWEST_I2C
+     select MAC_FCU
+     select MAX6690
++    select TAS3004
+     select TMP105
+     select UNIN_PCI
+     select U3_HT
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 19a1508d..b3d567c1 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -88,7 +88,6 @@
+ 
+ /* IDs of what is in K2 */
+ #define G5_USB_DEVICE_ID    0x0040
+-#define G5_GMAC_DEVICE_ID   0x004c
+ 
+ #define G5_ATA_DMA_IRQ      0x26
+ 
+@@ -315,6 +314,20 @@ static PCIBus *g5_init_ht(DeviceState **ht, PCIBus *buses[G5_NUM_BRIDGES])
+     return bus;
+ }
+ 
++/*
++ * The status is what the device tree has for a function of K2. They have no
++ * subsystem ID there, apart from the SATA one.
++ */
++static void g5_set_k2_config(PCIDevice *pci)
++{
++    pci_set_word(pci->config + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
++    pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, 0);
++    pci_set_word(pci->config + PCI_SUBSYSTEM_ID, 0);
++}
++
++/* "deq" on the first I2C bus of K2; not here is "cereal", 0xc0 on the other */
++#define G5_I2C_ADDR_DEQ         (0x6a >> 1)
++
+ static DeviceState *g5_init_macio(PowerPCCPU *cpu, PCIBus *bus)
+ {
+     K2MacIOState *macio = K2_MACIO(pci_new(PCI_DEVFN(7, 0), TYPE_K2_MACIO));
+@@ -323,6 +336,8 @@ static DeviceState *g5_init_macio(PowerPCCPU *cpu, PCIBus *bus)
+     qdev_prop_set_chr(DEVICE(&macio->escc), "chrA", serial_hd(0));
+     qdev_prop_set_chr(DEVICE(&macio->escc), "chrB", serial_hd(1));
+     pci_realize_and_unref(PCI_DEVICE(macio), bus, &error_fatal);
++    g5_set_k2_config(PCI_DEVICE(macio));
++    i2c_slave_create_simple(macio->i2c.bus[0], "tas3004", G5_I2C_ADDR_DEQ);
+ 
+     sysbus_connect_irq(SYS_BUS_DEVICE(pic), 0,
+                        qdev_get_gpio_in(DEVICE(cpu), PPC970_INPUT_INT));
+@@ -339,6 +354,8 @@ static void g5_init_disks(PCIBus *buses[G5_NUM_BRIDGES], DeviceState *pic)
+                              TYPE_K2_SATA);
+     ata = pci_create_simple(buses[G5_BRIDGE_ATA], PCI_DEVFN(13, 0),
+                             TYPE_K2_UATA);
++    pci_set_word(sata->config + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
++    g5_set_k2_config(ata);
+     qdev_connect_gpio_out_named(DEVICE(ata), K2_UATA_DMA_IRQ, 0,
+                                 qdev_get_gpio_in(pic, G5_ATA_DMA_IRQ));
+ 
+@@ -374,13 +391,8 @@ static PCIDevice *g5_init_usb(PCIBus *bus, int slot)
+ 
+ static void g5_init_gmac(PCIBus *bus)
+ {
+-    PCIDevice *gmac;
+-
+-    pci_init_nic_in_slot(bus, "sungem", NULL, "f");
+-    gmac = pci_find_device(bus, pci_bus_num(bus), PCI_DEVFN(15, 0));
+-    if (gmac) {
+-        pci_config_set_device_id(gmac->config, G5_GMAC_DEVICE_ID);
+-    }
++    /* It was a "sungem" before it had a model of its own */
++    pci_init_nic_in_slot(bus, "k2-gmac", "sungem", "f");
+ }
+ 
+ static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
+@@ -636,7 +648,7 @@ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
+     mc->max_cpus = 1;
+     mc->default_boot_order = "cd";
+     mc->default_display = "std";
+-    mc->default_nic = "sungem";
++    mc->default_nic = "k2-gmac";
+     mc->default_cpu_type = POWERPC_CPU_TYPE_NAME("970fx_v3.0");
+     mc->default_ram_id = "powermac7_3.ram";
+     mc->default_ram_size = 512 * MiB;
+-- 
+2.54.0 (Apple Git-157)
+

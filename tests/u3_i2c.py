@@ -18,7 +18,8 @@ MPIC_SRC0 = 0xF8040000 + 0x10000
 
 
 class QTest:
-    def __init__(self, qemu):
+    def __init__(self, qemu, base=BASE, args=("-nic", "none")):
+        self.base = base
         self.dir = tempfile.TemporaryDirectory()
         path = os.path.join(self.dir.name, "q")
         srv = socket.socket(socket.AF_UNIX)
@@ -32,7 +33,7 @@ class QTest:
         self.proc = subprocess.Popen(
             [qemu, "-M", "powermac7_3", "-accel", "qtest", "-display", "none",
              "-qtest", "unix:" + path, "-qtest-log", "/dev/null",
-             "-bios", bios, "-nic", "none"])
+             "-bios", bios, *args])
         self.file = srv.accept()[0].makefile("rw")
 
     def cmd(self, line):
@@ -47,10 +48,10 @@ class QTest:
                 return reply
 
     def rd(self, reg):
-        return int(self.cmd("readb 0x%x" % (BASE + reg * 16))[1], 0)
+        return int(self.cmd("readb 0x%x" % (self.base + reg * 16))[1], 0)
 
     def wr(self, reg, val):
-        self.cmd("writeb 0x%x 0x%x" % (BASE + reg * 16, val))
+        self.cmd("writeb 0x%x 0x%x" % (self.base + reg * 16, val))
 
     def wait(self, bit):
         for _ in range(100):
@@ -191,4 +192,5 @@ def main():
     sys.exit(not ok)
 
 
-main()
+if __name__ == "__main__":
+    main()
