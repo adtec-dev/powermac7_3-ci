@@ -16,6 +16,9 @@ COMMANDS = [
     ("dev /u3/i2c/cpuid .properties", [r"cpuid", r"6f ?a0 ?0f ?09"]),
     ("dev /u3/i2c .properties", [r"keywest-i2c", r"f8001003"]),
     ("dev /u3/mpic .properties", [r"big-endian", r"interrupt-parent"]),
+    ("dev /pci@0,f0000000 .properties", [r"AAPL,U3", r"u3-agp",
+                                         r"\A(?![\s\S]*available)"]),
+    ("dev /ht/pci@3/mac-io .properties", [r"assigned-addresses\s+82"]),
     ("dev /chosen .properties", [r"uni-interrupt-controller"]),
 ]
 
