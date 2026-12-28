@@ -84,7 +84,9 @@ jobs:
           # mac99 stays as it is
           git diff --exit-code $BASE -- hw/misc/macio/macio.c \
               hw/misc/macio/gpio.c hw/misc/macio/pmu.c hw/net/sungem.c \
-              hw/intc/openpic.c include/hw/misc/macio/macio.h \
+              hw/misc/macio/mac_dbdma.c hw/ide/macio.c \
+              hw/pci-host/uninorth.c hw/intc/openpic.c \
+              include/hw/ppc/mac_dbdma.h include/hw/misc/macio/macio.h \
               include/hw/misc/macio/gpio.h
           ./scripts/checkpatch.pl $BASE.. | tail -30 || true
       - name: build
@@ -105,6 +107,10 @@ jobs:
         run: python3 tests/u3_i2c.py qemu/build/qemu-system-ppc64
       - name: K2 test
         run: python3 tests/k2.py qemu/build/qemu-system-ppc64
+      - name: DART test
+        run: python3 tests/u3_dart.py qemu/build/qemu-system-ppc64
+      - name: ATA test
+        run: python3 tests/k2_ata.py qemu/build/qemu-system-ppc64
       - name: mac99 still starts
         run: |
           echo quit | timeout 60 qemu/build/qemu-system-ppc64 -M mac99 \

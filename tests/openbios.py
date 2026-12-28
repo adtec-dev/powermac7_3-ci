@@ -33,8 +33,7 @@ COMMANDS = [
     ("dev /aliases .properties", [
         r'uni-n +"/u3"', r'usb0 +"/ht/pci@3/@8"', r'pci7 +"/ht/pci@7"',
         r'ki2c +"/ht/pci@3/mac-io/i2c"', r'sata +"/ht/pci@7/k2-sata-root"',
-        # -nic none: there is no Ethernet
-        r"\A(?![\s\S]*k2-enet)"]),
+        r'k2-enet +"/ht/pci@6/ethernet"']),
     ("dev /ht/pci@3/mac-io .properties", [
         r"#interrupt-cells +2", r"ranges.*82 01 38 10", r"devsel-speed +1",
         r"\A(?![\s\S]*(subsystem|interrupt-parent|cache-line))"]),
@@ -54,15 +53,77 @@ COMMANDS = [
         r"max-aux-power", r"\A(?![\s\S]*prim-info)"]),
     ("dev /ht/pci@5/ata-6 .properties", [r"40-conductor", r"lba-48"]),
     ("dev /ht/pci@7/k2-sata-root/k2-sata@1 .properties", [r"B \(lower\)"]),
+    ("dev /u3/dart .properties", [r"u3-dart", r"f8033000\s+00007000"]),
+    ("dev /vsp .properties", [r"AAPL,VSP", r"u3-vsp", r"interrupt-parent",
+                              r"f9000000\s+01000000",
+                              r"\branges\s.*f9 08 00 00 00 00 00 00 "
+                              r"f9 08 00 00 00 08 00 00"]),
+    ("dev /vsp/veo@f9280000 .properties", [r"f9280000\s+00080000"]),
 ]
+
+
+# In the order their windows are given out in
+BRIDGES = [3, 4, 5, 6, 7, 1, 2]
+MEM_BASE = 0x80000000
+MB = 1 << 20
+# Those of the real machine that do not depend on what else is there
+FIXED = {"pci@3/mac-io": 0x80000000, "pci@3/usb@9": 0x80080000,
+         "pci@3/usb@8": 0x80081000}
+
+
+def cells(text, name):
+    """a property as a list of 32-bit cells, however .properties breaks it"""
+    m = re.search(r"(?:^|\s)%s\s+(?:-- \w+ : )?((?:[0-9a-f ]+\n)+)" % name,
+                  text)
+    digits = re.sub(r"\s", "", m.group(1)) if m else ""
+    return [int(digits[i:i + 8], 16) for i in range(0, len(digits), 8)]
+
+
+def check_windows(run):
+    """the windows of the bridges: one after another, and as large as the
+    devices found behind them need, with none for a bridge without any"""
+    ok = True
+    devs = run("show-devs")
+    end = MEM_BASE
+    for bridge in BRIDGES:
+        parent = "/ht@0,f2000000/pci@%d" % bridge
+        text = run("dev %s .properties" % parent)
+        window = cells(text, "ranges")
+        regions = []
+        for dev in re.findall(re.escape(parent) + r"/([^/\s]+)\s", devs):
+            text = run("dev %s/%s .properties" % (parent, dev))
+            prop = cells(text, "assigned-addresses")
+            for i in range(0, len(prop), 5):
+                regions.append((prop[i + 2], prop[i + 4]))
+            name = "pci@%d/%s" % (bridge, dev)
+            for fixed, addr in FIXED.items():
+                if name.startswith(fixed):
+                    good = prop[2:3] == [addr]
+                    print("%s %s at 0x%x" % ("ok  " if good else "FAIL",
+                                             name, addr))
+                    ok &= good
+        if regions:
+            top = max(base + size for base, size in regions)
+            size = (top + MB - 1) // MB * MB - end
+            want = [0x82000000, 0, end, 0x82000000, 0, end, 0, size]
+            good = window == want and min(regions)[0] >= end
+            end += size
+        else:
+            good = not window
+        print("%s window of pci@%d: %s for %s" % (
+            "ok  " if good else "FAIL", bridge,
+            " ".join("%x" % c for c in window) or "none",
+            " ".join("%x+%x" % r for r in sorted(regions)) or "nothing"))
+        ok &= good
+    return ok
 
 
 def main():
     qemu, bios, datadir = sys.argv[1:4]
     p = subprocess.Popen(
         [qemu, "-M", "powermac7_3", "-L", datadir, "-bios", bios,
-         "-nographic", "-monitor", "none", "-serial", "stdio", "-nic", "none",
-         "-prom-env", "auto-boot?=false"],
+         "-nographic", "-monitor", "none", "-serial", "stdio",
+         "-nic", "user,model=sungem", "-prom-env", "auto-boot?=false"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT)
 
@@ -76,6 +137,11 @@ def main():
                 out += data.replace(b"\r", b"")
         return out.decode("latin1")
 
+    def run(cmd):
+        p.stdin.write(cmd.encode() + b"\r")
+        p.stdin.flush()
+        return until_prompt()
+
     ok = True
     start = time.time()
     text = until_prompt()
@@ -86,14 +152,13 @@ def main():
             print("FAIL '%s' in the output" % bad)
             ok = False
     for cmd, wants in COMMANDS:
-        p.stdin.write(cmd.encode() + b"\r")
-        p.stdin.flush()
-        text = until_prompt()
+        text = run(cmd)
         print(text)
         for want in wants:
             found = re.search(want, text, re.I) is not None
             print("%s %s: %s" % ("ok  " if found else "FAIL", cmd, want))
             ok &= found
+    ok &= check_windows(run)
     p.kill()
     sys.exit(not ok)
 

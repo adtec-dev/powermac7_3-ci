@@ -13,6 +13,10 @@ does not accept.
 - `patches/netbsd`: on zakinko/NetBSD-src 9f59715848f64b5507dbffe45e3bfc4cf608b5d5
 - `tests/u3_i2c.py`: reads the sensors and the fan controller over the I2C
   controller, without a firmware or an OS
+- `tests/u3_dart.py`: DMA from both buses through the IOMMU, in the same way
+- `tests/k2_ata.py`: DMA of a disk on the ATA controller of K2, also through the
+  IOMMU
+- `tests/openbios.py`: looks at the device tree that OpenBIOS makes
 - `scripts/mkdisk.sh`: makes a disk with the partition map of the real machine
 - `scripts/boot.py`: boots NetBSD from that disk and looks for the temperatures
   and the fans in `envstat`

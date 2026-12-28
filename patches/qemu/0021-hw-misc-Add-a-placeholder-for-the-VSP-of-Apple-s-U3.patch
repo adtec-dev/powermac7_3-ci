@@ -1,0 +1,204 @@
+From 64472c1667f566f143d7387c5af4d55993996617 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:16:19 +0900
+Subject: [PATCH] hw/misc: Add a placeholder for the VSP of Apple's U3
+
+Nothing is known of it but its node in the device tree, so log what a guest
+does there instead of having it fault. The interrupt has its source in the
+controller of U3 and is never raised.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/Kconfig          |  3 ++
+ hw/misc/meson.build      |  1 +
+ hw/misc/u3_vsp.c         | 84 ++++++++++++++++++++++++++++++++++++++++
+ hw/ppc/Kconfig           |  1 +
+ hw/ppc/powermac7_3.c     |  8 ++++
+ include/hw/misc/u3_vsp.h | 13 +++++++
+ 6 files changed, 110 insertions(+)
+ create mode 100644 hw/misc/u3_vsp.c
+ create mode 100644 include/hw/misc/u3_vsp.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 1dcb162d..ad448a6e 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -64,6 +64,9 @@ config MAX78000_ICC
+ config MAX78000_TRNG
+     bool
+ 
++config U3_VSP
++    bool
++
+ config MAC_FCU
+     bool
+     depends on I2C
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index f1569436..67ff813f 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m_ras.c'))
+ 
+ # Mac devices
+ system_ss.add(when: 'CONFIG_MAC_FCU', if_true: files('mac_fcu.c'))
++system_ss.add(when: 'CONFIG_U3_VSP', if_true: files('u3_vsp.c'))
+ system_ss.add(when: 'CONFIG_MOS6522', if_true: files('mos6522.c'))
+ stub_ss.add(files('mos6522-stub.c'))
+ system_ss.add(when: 'CONFIG_DJMEMC', if_true: files('djmemc.c'))
+diff --git a/hw/misc/u3_vsp.c b/hw/misc/u3_vsp.c
+new file mode 100644
+index 00000000..0b455837
+--- /dev/null
++++ b/hw/misc/u3_vsp.c
+@@ -0,0 +1,84 @@
++/*
++ * VSP of Apple's U3
++ *
++ * All that is known of it is its node in the device tree of a PowerMac7,3:
++ * 16MB at 0xf9000000, with three "veo" of 512KB each at 0x080000, 0x180000
++ * and 0x280000, and an interrupt. No driver for it could be found either. So
++ * accesses are logged and read as zero, and the interrupt is never raised.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "hw/core/sysbus.h"
++#include "hw/misc/u3_vsp.h"
++#include "qom/object.h"
++
++#define U3_VSP_SIZE         (16 * MiB)
++
++OBJECT_DECLARE_SIMPLE_TYPE(U3VSPState, U3_VSP)
++
++struct U3VSPState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem;
++    qemu_irq irq;
++};
++
++static uint64_t u3_vsp_read(void *opaque, hwaddr addr, unsigned size)
++{
++    qemu_log_mask(LOG_UNIMP, "u3-vsp: unimplemented read of 0x%"
++                  HWADDR_PRIx " (%u bytes)\n", addr, size);
++    return 0;
++}
++
++static void u3_vsp_write(void *opaque, hwaddr addr, uint64_t val,
++                         unsigned size)
++{
++    qemu_log_mask(LOG_UNIMP, "u3-vsp: unimplemented write of 0x%" PRIx64
++                  " to 0x%" HWADDR_PRIx " (%u bytes)\n", val, addr, size);
++}
++
++static const MemoryRegionOps u3_vsp_ops = {
++    .read = u3_vsp_read,
++    .write = u3_vsp_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 8,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 8,
++};
++
++static void u3_vsp_init(Object *obj)
++{
++    U3VSPState *s = U3_VSP(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->mem, obj, &u3_vsp_ops, s, "u3-vsp", U3_VSP_SIZE);
++    sysbus_init_mmio(sbd, &s->mem);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static void u3_vsp_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    /* No vmsd, as there is no state */
++    dc->desc = "VSP of Apple's U3 (unimplemented)";
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo u3_vsp_types[] = {
++    {
++        .name = TYPE_U3_VSP,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(U3VSPState),
++        .instance_init = u3_vsp_init,
++        .class_init = u3_vsp_class_init,
++    },
++};
++
++DEFINE_TYPES(u3_vsp_types)
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 7168eb56..3a57b64c 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -169,6 +169,7 @@ config POWERMAC7_3
+     select UNIN_PCI
+     select U3_DART
+     select U3_HT
++    select U3_VSP
+     select FW_CFG_PPC
+ 
+ config E500
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 947fc8f1..609ee4b8 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -25,6 +25,7 @@
+ #include "hw/ide/k2.h"
+ #include "hw/intc/g5_mpic.h"
+ #include "hw/misc/macio/k2_macio.h"
++#include "hw/misc/u3_vsp.h"
+ #include "hw/nvram/eeprom_at24c.h"
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/nvram/mac_nvram.h"
+@@ -69,9 +70,11 @@
+ #define G5_U3_I2C_BASE      0xf8001000
+ #define G5_U3_DART_BASE     0xf8033000
+ #define G5_U3_MPIC_BASE     0xf8040000
++#define G5_U3_VSP_BASE      0xf9000000
+ /* The interrupt controller in U3; how many sources it has is not known */
+ #define G5_U3_MPIC_NUM_SOURCES 64
+ #define G5_U3_I2C_IRQ       0
++#define G5_U3_VSP_IRQ       1
+ /* And its output, to the one in K2 */
+ #define G5_U3_MPIC_IRQ      0x38
+ #define G5_NVRAM_BASE       0xfff04000
+@@ -601,6 +604,11 @@ static void g5_init_u3(DeviceState *k2_pic)
+     sysbus_mmio_map(sbd, 0, G5_U3_I2C_BASE);
+     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(mpic, G5_U3_I2C_IRQ));
+ 
++    sbd = SYS_BUS_DEVICE(qdev_new(TYPE_U3_VSP));
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, G5_U3_VSP_BASE);
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(mpic, G5_U3_VSP_IRQ));
++
+     g5_init_sensors(i2c->bus[0]);
+     g5_init_cpu_card(i2c->bus[0]);
+     i2c_slave_create_simple(i2c->bus[1], "mac-fcu", G5_I2C_ADDR_FCU);
+diff --git a/include/hw/misc/u3_vsp.h b/include/hw/misc/u3_vsp.h
+new file mode 100644
+index 00000000..6abb6406
+--- /dev/null
++++ b/include/hw/misc/u3_vsp.h
+@@ -0,0 +1,13 @@
++/*
++ * VSP of Apple's U3
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_U3_VSP_H
++#define HW_MISC_U3_VSP_H
++
++/* Sysbus MMIO region 0 and IRQ 0 are all it has */
++#define TYPE_U3_VSP "u3-vsp"
++
++#endif

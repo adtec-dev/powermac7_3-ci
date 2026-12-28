@@ -1,0 +1,79 @@
+From 0793e2b2858f6714d090f000b7c02248c6fca552 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:47:04 +0900
+Subject: [PATCH] hw/misc/macio/k2_macio: Use the DBDMA controller of the K2
+
+The one of the older Macs does its DMA through the system address space.
+The mac-io of the K2 is a function on the HyperTransport, so what its
+channels read and write has to go the same way as that of the other
+functions there.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/Kconfig            | 2 +-
+ hw/misc/macio/k2_macio.c         | 3 ++-
+ include/hw/misc/macio/k2_macio.h | 4 ++--
+ 3 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/macio/Kconfig b/hw/misc/macio/Kconfig
+index 13fc714f..a893d2b3 100644
+--- a/hw/misc/macio/Kconfig
++++ b/hw/misc/macio/Kconfig
+@@ -17,10 +17,10 @@ config K2_MACIO
+     bool
+     select ESCC
+     select G5_MPIC
++    select K2_DBDMA
+     select K2_FCR
+     select K2_GPIO
+     select KEYWEST_I2C
+-    select MAC_DBDMA
+     select MACIO
+     select MACIO_GPIO
+     select MAC_PMU
+diff --git a/hw/misc/macio/k2_macio.c b/hw/misc/macio/k2_macio.c
+index 1f096c54..f0024882 100644
+--- a/hw/misc/macio/k2_macio.c
++++ b/hw/misc/macio/k2_macio.c
+@@ -198,6 +198,7 @@ static void k2_macio_realize(PCIDevice *pci, Error **errp)
+ {
+     K2MacIOState *s = K2_MACIO(pci);
+ 
++    s->dbdma.as = pci_device_iommu_address_space(pci);
+     if (!k2_macio_add(s, &s->pic, K2_MPIC_BASE, errp) ||
+         !k2_macio_add(s, &s->dbdma, K2_DBDMA_BASE, errp) ||
+         !k2_macio_add_escc(s, errp) ||
+@@ -224,7 +225,7 @@ static void k2_macio_init(Object *obj)
+ 
+     object_initialize_child(obj, "pic", &s->pic, TYPE_G5_MPIC);
+     object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
+-    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
++    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_K2_DBDMA);
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_K2_GPIO);
+     object_initialize_child(obj, "fcr", &s->fcr, TYPE_K2_FCR_REGS);
+     object_initialize_child(obj, "i2c", &s->i2c, TYPE_KEYWEST_I2C);
+diff --git a/include/hw/misc/macio/k2_macio.h b/include/hw/misc/macio/k2_macio.h
+index 88d97318..8f78169e 100644
+--- a/include/hw/misc/macio/k2_macio.h
++++ b/include/hw/misc/macio/k2_macio.h
+@@ -12,10 +12,10 @@
+ #include "hw/i2c/keywest_i2c.h"
+ #include "hw/intc/g5_mpic.h"
+ #include "hw/misc/macio/gpio.h"
++#include "hw/misc/macio/k2_dbdma.h"
+ #include "hw/misc/macio/k2_fcr.h"
+ #include "hw/misc/macio/pmu.h"
+ #include "hw/pci/pci_device.h"
+-#include "hw/ppc/mac_dbdma.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_K2_MACIO "k2-macio"
+@@ -32,7 +32,7 @@ struct K2MacIOState {
+     /* "pic", "escc", "gpio" and "i2c" are for the machine to connect */
+     G5MPICState pic;
+     ESCCState escc;
+-    DBDMAState dbdma;
++    K2DBDMAState dbdma;
+     K2GPIOState gpio;
+     K2FCRState fcr;
+     KeywestI2CState i2c;

@@ -1,0 +1,191 @@
+From 169c339e5b17309ac0881fe303da1cce7fa83f9e Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:15:54 +0900
+Subject: [PATCH] pci: place the devices of the Power Mac G5 as its firmware
+ does
+
+Behind the bridges, Open Firmware packs the regions 4K apart instead of
+64K, starts with mac-io and then goes from the last device to the first.
+The addresses of the USB and the ATA controllers differed from those of a
+real machine for that. The nodes stay in ascending order, so give out the
+addresses in a pass before the one that makes them.
+
+The windows of the bridges follow from what was found behind them, and an
+empty bridge still gets no "ranges". Close the prefetchable window, which
+nothing is put into: left at zero it forwards the first 1M of the bus.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/pci.c | 99 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ drivers/pci.h |  2 ++
+ 2 files changed, 96 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/pci.c b/drivers/pci.c
+index f4d961f..efae404 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -1473,6 +1473,17 @@ static char pci_xbox_ignore_device (int bus, int devnum, int fn)
+ }
+ #endif
+ 
++/*
++ * Open Firmware on a Power Mac G5 gives out the memory behind a bridge in
++ * another order than that of the nodes, so there it is done beforehand, by
++ * ob_pci_place_bus().
++ */
++static int ob_pci_bus_is_placed(int bus)
++{
++    return arch->is_g5 && bus > 0;
++}
++
++/* Without mem_base the region stays where it already is */
+ static void ob_pci_configure_bar(pci_addr addr, pci_config_t *config,
+                                  int reg, int config_addr,
+                                  uint32_t *p_omask,
+@@ -1502,13 +1513,14 @@ static void ob_pci_configure_bar(pci_addr addr, pci_config_t *config,
+ 
+         if (smask & 0x00000001 && reg != 6) {
+                 /* I/O space */
+-                base = *io_base;
++                base = io_base ? *io_base : 0;
+                 min_align = 1 << 7;
+                 amask = 0x00000001;
+         } else {
+                 /* Memory Space */
+-                base = *mem_base;
+-                min_align = 1 << 16;
++                base = mem_base ? *mem_base : 0;
++                /* Those of a real G5 are 4K apart */
++                min_align = arch->is_g5 ? 1 << 12 : 1 << 16;
+                 amask = 0x0000000F;
+                 if (reg == 6) {
+                         smask |= 1; /* ROM */
+@@ -1518,6 +1530,14 @@ static void ob_pci_configure_bar(pci_addr addr, pci_config_t *config,
+         smask &= ~amask;
+         size = (~smask) + 1;
+         config->sizes[reg] = size;
++        if (!mem_base) {
++                reloc = config->regions[reg] & ~amask;
++                /* "reg" has the type of the region, but not its address */
++                config->regions[reg] &= amask;
++                pci_config_write32(addr, config_addr, reloc | *p_omask);
++                config->assigned[reg] = reloc | *p_omask;
++                return;
++        }
+         reloc = base;
+         if (size < min_align)
+                 size = min_align;
+@@ -1596,6 +1616,61 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
+         int *bus_num, unsigned long *mem_base, unsigned long *io_base,
+         int bus, int devnum, int fn, int *p_is_multi);
+ 
++static void ob_pci_place_device(pci_addr addr, unsigned long *mem_base,
++                                unsigned long *io_base)
++{
++    pci_config_t config = {};
++    uint32_t omask = 0;
++    int reg, num_bars = 6, rom_bar = PCI_ROM_ADDRESS;
++
++    if (pci_config_read8(addr, PCI_HEADER_TYPE) & PCI_HEADER_TYPE_BRIDGE) {
++        num_bars = 2;
++        rom_bar = PCI_ROM_ADDRESS1;
++    }
++
++    /* The ROM goes first, as with the K2-GMAC of a real machine */
++    ob_pci_configure_bar(addr, &config, 6, rom_bar, &omask, mem_base, io_base);
++
++    omask = 0;
++    for (reg = 0; reg < num_bars; reg++) {
++        ob_pci_configure_bar(addr, &config, reg, PCI_BASE_ADDR_0 + reg * 4,
++                             &omask, mem_base, io_base);
++    }
++}
++
++/*
++ * The order that gives each device behind the bridges of a PowerMac7,3 the
++ * address it has with Open Firmware 5.1.8f7: mac-io, and then all the others
++ * from the last to the first.  The rule is made up from these addresses.
++ */
++static void ob_pci_place_bus(int bus, unsigned long *mem_base,
++                             unsigned long *io_base)
++{
++    const u32 macio_id = PCI_DEVICE_ID_APPLE_K2_MACIO << 16 |
++                         PCI_VENDOR_ID_APPLE;
++    int macio, devnum, fn;
++    pci_addr addr;
++    u32 id;
++
++    for (macio = 1; macio >= 0; macio--) {
++        for (devnum = 31; devnum >= 0; devnum--) {
++            addr = PCI_ADDR(bus, devnum, 0);
++            if (pci_config_read16(addr, PCI_VENDOR_ID) == 0xffff)
++                continue;
++
++            fn = (pci_config_read8(addr, PCI_HEADER_TYPE) & 0x80) ? 7 : 0;
++            for (; fn >= 0; fn--) {
++                addr = PCI_ADDR(bus, devnum, fn);
++                id = pci_config_read32(addr, PCI_VENDOR_ID);
++                if ((id & 0xffff) == 0xffff || (id & 0xffff) == 0)
++                    continue;
++                if ((id == macio_id) == macio)
++                    ob_pci_place_device(addr, mem_base, io_base);
++            }
++        }
++    }
++}
++
+ static void ob_scan_pci_bus(int *bus_num, unsigned long *mem_base,
+                             unsigned long *io_base, const char *path,
+                             int bus)
+@@ -1614,6 +1689,9 @@ static void ob_scan_pci_bus(int *bus_num, unsigned long *mem_base,
+ 		return;
+ 	}
+ 
++	if (ob_pci_bus_is_placed(bus))
++		ob_pci_place_bus(bus, mem_base, io_base);
++
+ 	for (devnum = 0; devnum < 32; devnum++) {
+ 		is_multi = 0;
+ 		for (fn = 0; fn==0 || (is_multi && fn<8); fn++) {
+@@ -1763,6 +1841,13 @@ static void ob_configure_pci_bridge(pci_addr addr,
+     pci_config_write16(addr, PCI_MEMORY_LIMIT,
+                        (mem_scan_limit >> 16) & ~(0xf));
+ 
++    if (arch->is_g5) {
++        /* PCI-PCI bridge architecture 3.2.5.9: without prefetchable memory
++           the limit has to be below the base.  Zeros open the first 1M. */
++        pci_config_write16(addr, PCI_PREF_MEMORY_BASE, 0xfff0);
++        pci_config_write16(addr, PCI_PREF_MEMORY_LIMIT, 0);
++    }
++
+     /* make pci bridge parent device, prepare for recursion */
+     
+ #if defined(CONFIG_SPARC64)
+@@ -1972,8 +2057,12 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
+         num_bars = 0;
+     }
+ 
+-    ob_pci_configure(addr, &config, num_bars, rom_bar,
+-                     mem_base, io_base);
++    if (ob_pci_bus_is_placed(bus)) {
++        ob_pci_configure(addr, &config, num_bars, rom_bar, NULL, NULL);
++    } else {
++        ob_pci_configure(addr, &config, num_bars, rom_bar,
++                         mem_base, io_base);
++    }
+ 
+     ob_pci_add_properties(phandle, addr, pci_dev, &config, num_bars);
+ 
+diff --git a/drivers/pci.h b/drivers/pci.h
+index 883a531..dc5f9a5 100644
+--- a/drivers/pci.h
++++ b/drivers/pci.h
+@@ -52,6 +52,8 @@
+ #define PCI_IO_LIMIT_UPPER	0x32
+ #define PCI_MEMORY_BASE		0x20
+ #define PCI_MEMORY_LIMIT	0x22
++#define PCI_PREF_MEMORY_BASE	0x24
++#define PCI_PREF_MEMORY_LIMIT	0x26
+ 
+ #define PCI_SUBSYSTEM_VENDOR_ID 0x2c
+ #define PCI_SUBSYSTEM_ID        0x2e

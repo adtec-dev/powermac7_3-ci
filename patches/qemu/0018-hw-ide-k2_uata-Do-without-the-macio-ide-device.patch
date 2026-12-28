@@ -1,0 +1,428 @@
+From f28c137f53578e434e35e77ae12f1e533d8ae873 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:35:36 +0900
+Subject: [PATCH] hw/ide/k2_uata: Do without the macio-ide device
+
+It is that of the older machines, and its DMA goes straight to the system
+memory. Have the registers of the disk and the transfers here, on top of
+the DBDMA controller of K2.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ide/Kconfig   |   3 +-
+ hw/ide/k2_uata.c | 307 ++++++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 289 insertions(+), 21 deletions(-)
+
+diff --git a/hw/ide/Kconfig b/hw/ide/Kconfig
+index 7fa4e461..623ecbad 100644
+--- a/hw/ide/Kconfig
++++ b/hw/ide/Kconfig
+@@ -61,8 +61,7 @@ config AHCI_SYSBUS
+ config IDE_K2
+     bool
+     select IDE_PCI
+-    select IDE_MACIO
+-    select MACIO
++    select K2_DBDMA
+ 
+ config IDE_SII3112
+     bool
+diff --git a/hw/ide/k2_uata.c b/hw/ide/k2_uata.c
+index 8dcccf58..c2527dcf 100644
+--- a/hw/ide/k2_uata.c
++++ b/hw/ide/k2_uata.c
+@@ -6,6 +6,11 @@
+  * and kauai.c of NetBSD, the IDs and the size of the window come from the
+  * device tree of a real PowerMac7,3.
+  *
++ * The part for the disk is made from macio.c, which the older machines use:
++ *
++ * Copyright (c) 2003 Fabrice Bellard
++ * Copyright (c) 2006 Openedhand Ltd.
++ *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ 
+@@ -14,10 +19,13 @@
+ #include "qemu/module.h"
+ #include "hw/core/irq.h"
+ #include "hw/ide/k2.h"
+-#include "hw/misc/macio/macio.h"
++#include "hw/misc/macio/k2_dbdma.h"
+ #include "hw/pci/pci.h"
+-#include "hw/ppc/mac_dbdma.h"
+ #include "migration/vmstate.h"
++#include "system/block-backend.h"
++#include "system/dma.h"
++
++#include "ide-internal.h"
+ 
+ #define K2_UATA_DEVICE_ID   0x0043
+ 
+@@ -25,9 +33,22 @@
+ #define K2_UATA_FCR         0x0000
+ #define K2_UATA_DBDMA       0x1000
+ #define K2_UATA_TASKFILE    0x2000
++#define K2_UATA_TASKFILE_SIZE 0x1000
+ 
+ #define K2_UATA_FCR_MASK    0x7     /* enable, reset and the "magic" bit */
+ 
++/* In the window for the disk, 16 bytes apart */
++#define K2_UATA_REG_DATA    0x00
++#define K2_UATA_REG_STATUS  0x07
++#define K2_UATA_REG_ALT     0x08
++#define K2_UATA_REG_ALT2    0x16
++#define K2_UATA_REG_TIMING  0x20
++#define K2_UATA_REG_IRQ     0x30
++
++/* An image of the two interrupts; Mac OS X hangs without that of the disk */
++#define K2_UATA_IRQ_REG_DMA     0x80000000  /* write to clear */
++#define K2_UATA_IRQ_REG_DISK    0x40000000
++
+ OBJECT_DECLARE_SIMPLE_TYPE(K2UATAState, K2_UATA)
+ 
+ struct K2UATAState {
+@@ -36,8 +57,13 @@ struct K2UATAState {
+     MemoryRegion bar;
+     MemoryRegion fcr_mem;
+     uint32_t fcr;
+-    DBDMAState dbdma;
+-    MACIOIDEState ide;
++    MemoryRegion taskfile;
++    uint32_t timing;
++    uint32_t irq_reg;
++    K2DBDMAState dbdma;
++    IDEBus bus;
++    IDEDMA dma;
++    bool dma_active;            /* the drive has asked for DMA */
+     qemu_irq dma_irq;
+ };
+ 
+@@ -64,6 +90,234 @@ static const MemoryRegionOps k2_uata_fcr_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++static uint64_t k2_uata_taskfile_read(void *opaque, hwaddr addr,
++                                      unsigned int size)
++{
++    K2UATAState *s = opaque;
++    unsigned int reg = addr >> 4;
++
++    if (reg == K2_UATA_REG_DATA) {
++        if (size == 4) {
++            return ide_data_readl(&s->bus, 0);
++        }
++        return ide_data_readw(&s->bus, 0) & (size == 1 ? 0xff : 0xffff);
++    }
++    if (size == 1) {
++        if (reg <= K2_UATA_REG_STATUS) {
++            return ide_ioport_read(&s->bus, reg);
++        }
++        if (reg == K2_UATA_REG_ALT || reg == K2_UATA_REG_ALT2) {
++            return ide_status_read(&s->bus, 0);
++        }
++    }
++    if (size == 4) {
++        if (reg == K2_UATA_REG_TIMING) {
++            return s->timing;
++        }
++        if (reg == K2_UATA_REG_IRQ) {
++            return s->irq_reg;
++        }
++    }
++    return 0xffffffff;
++}
++
++static void k2_uata_taskfile_write(void *opaque, hwaddr addr, uint64_t val,
++                                   unsigned int size)
++{
++    K2UATAState *s = opaque;
++    unsigned int reg = addr >> 4;
++
++    if (reg == K2_UATA_REG_DATA) {
++        if (size == 4) {
++            ide_data_writel(&s->bus, 0, val);
++        } else if (size == 2) {
++            ide_data_writew(&s->bus, 0, val);
++        }
++    } else if (size == 1) {
++        if (reg <= K2_UATA_REG_STATUS) {
++            ide_ioport_write(&s->bus, reg, val);
++        } else if (reg == K2_UATA_REG_ALT || reg == K2_UATA_REG_ALT2) {
++            ide_ctrl_write(&s->bus, 0, val);
++        }
++    } else if (size == 4) {
++        if (reg == K2_UATA_REG_TIMING) {
++            s->timing = val;
++        } else if (reg == K2_UATA_REG_IRQ) {
++            s->irq_reg &= ~(val & K2_UATA_IRQ_REG_DMA);
++        }
++    }
++}
++
++static const MemoryRegionOps k2_uata_taskfile_ops = {
++    .read = k2_uata_taskfile_read,
++    .write = k2_uata_taskfile_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* The end of one DBDMA command, but not always of what the drive does */
++static void k2_uata_command_done(K2UATAState *s, IDEState *ide, int ret)
++{
++    if (ret < 0) {
++        block_acct_failed(blk_get_stats(ide->blk), &ide->acct);
++    } else {
++        block_acct_done(blk_get_stats(ide->blk), &ide->acct);
++    }
++    ide_set_inactive(ide, false);
++    k2_dbdma_done(&s->dbdma, 0);
++}
++
++static void k2_uata_transfer_failed(K2UATAState *s, IDEState *ide, int ret)
++{
++    if (ide->drive_kind == IDE_CD) {
++        ide_atapi_io_error(ide, ret);
++    } else {
++        ide_dma_error(ide);
++    }
++    s->dma_active = false;
++}
++
++static void k2_uata_transfer_ended(K2UATAState *s, IDEState *ide)
++{
++    if (ide->drive_kind == IDE_CD) {
++        ide_atapi_cmd_ok(ide);
++    } else {
++        ide->status = READY_STAT | SEEK_STAT;
++        ide_bus_set_irq(ide->bus);
++    }
++    s->dma_active = false;
++}
++
++static void k2_uata_transfer_cb(void *opaque, int ret);
++
++static void k2_uata_start_transfer(K2UATAState *s, IDEState *ide,
++                                   K2DBDMAIO *io)
++{
++    int64_t offset;
++
++    if (ide->drive_kind == IDE_CD) {
++        offset = (int64_t)ide->lba << 11;
++    } else {
++        offset = ide_get_sector(ide) << BDRV_SECTOR_BITS;
++    }
++    offset += ide->io_buffer_index;
++
++    qemu_sglist_init(&ide->sg, DEVICE(s), 1, s->dbdma.as);
++    qemu_sglist_add(&ide->sg, io->addr, io->len);
++    ide->io_buffer_size -= io->len;
++    ide->io_buffer_index += io->len;
++    io->len = 0;
++
++    if (ide->drive_kind == IDE_CD || ide->dma_cmd == IDE_DMA_READ) {
++        s->dma.aiocb = dma_blk_read(ide->blk, &ide->sg, offset, 1,
++                                    k2_uata_transfer_cb, s);
++    } else if (ide->dma_cmd == IDE_DMA_WRITE) {
++        s->dma.aiocb = dma_blk_write(ide->blk, &ide->sg, offset, 1,
++                                     k2_uata_transfer_cb, s);
++    } else {
++        assert(ide->dma_cmd == IDE_DMA_TRIM);
++        s->dma.aiocb = dma_blk_io(&ide->sg, offset, 1, ide_issue_trim, ide,
++                                  k2_uata_transfer_cb, s,
++                                  DMA_DIRECTION_TO_DEVICE);
++    }
++}
++
++/* One step for the current command: at its start and after each transfer */
++static void k2_uata_transfer_cb(void *opaque, int ret)
++{
++    K2UATAState *s = opaque;
++    K2DBDMAIO *io = &s->dbdma.channels[0].io;
++    IDEState *ide = ide_bus_active_if(&s->bus);
++
++    qemu_sglist_destroy(&ide->sg);
++
++    if (ret < 0) {
++        k2_uata_transfer_failed(s, ide, ret);
++    } else if (!s->dma_active) {
++        /* The drive is not ready; k2_uata_start_dma() kicks the channel */
++        io->processing = false;
++        return;
++    } else if (ide->io_buffer_size <= 0) {
++        k2_uata_transfer_ended(s, ide);
++    } else if (io->len == 0) {
++        /* The drive goes on with the next command */
++    } else if (ide->drive_kind == IDE_CD && ide->lba == -1) {
++        /* An answer that is not from the medium and is all in the buffer */
++        ide->io_buffer_size = MIN(ide->io_buffer_size, io->len);
++        dma_memory_write(s->dbdma.as, io->addr, ide->io_buffer,
++                         ide->io_buffer_size, MEMTXATTRS_UNSPECIFIED);
++        io->len = 0;
++        k2_uata_transfer_ended(s, ide);
++    } else {
++        k2_uata_start_transfer(s, ide, io);
++        return;
++    }
++    k2_uata_command_done(s, ide, ret);
++}
++
++static void k2_uata_dbdma_transfer(void *opaque, K2DBDMAIO *io)
++{
++    K2UATAState *s = opaque;
++    IDEState *ide = ide_bus_active_if(&s->bus);
++
++    if (!ide->blk) {
++        /* There is no drive that could ask for it */
++        io->processing = false;
++        return;
++    }
++    block_acct_start(blk_get_stats(ide->blk), &ide->acct, io->len,
++                     ide->drive_kind != IDE_CD &&
++                     ide->dma_cmd == IDE_DMA_WRITE ?
++                     BLOCK_ACCT_WRITE : BLOCK_ACCT_READ);
++    k2_uata_transfer_cb(s, 0);
++}
++
++static void k2_uata_dbdma_flush(void *opaque)
++{
++    K2UATAState *s = opaque;
++
++    if (s->dma.aiocb) {
++        blk_drain(ide_bus_active_if(&s->bus)->blk);
++    }
++}
++
++static const K2DBDMAOps k2_uata_dbdma_ops = {
++    .transfer = k2_uata_dbdma_transfer,
++    .flush = k2_uata_dbdma_flush,
++};
++
++static void k2_uata_start_dma(const IDEDMA *dma, IDEState *ide,
++                              BlockCompletionFunc *cb)
++{
++    K2UATAState *s = container_of(dma, K2UATAState, dma);
++
++    ide->io_buffer_index = 0;
++    if (ide->drive_kind == IDE_CD) {
++        ide->io_buffer_size = ide->packet_transfer_size;
++    } else {
++        ide->io_buffer_size = ide->nsector * BDRV_SECTOR_SIZE;
++    }
++    s->dma_active = true;
++    k2_dbdma_kick(&s->dbdma);
++}
++
++static int32_t k2_uata_prepare_buf(const IDEDMA *dma, int32_t len)
++{
++    return 0;
++}
++
++static int k2_uata_rw_buf(const IDEDMA *dma, bool is_write)
++{
++    return 0;
++}
++
++static const IDEDMAOps k2_uata_ide_ops = {
++    .start_dma = k2_uata_start_dma,
++    .prepare_buf = k2_uata_prepare_buf,
++    .rw_buf = k2_uata_rw_buf,
++};
++
+ enum {
+     K2_UATA_IRQ_DISK,           /* INTA */
+     K2_UATA_IRQ_DMA,            /* straight to the interrupt controller */
+@@ -73,7 +327,10 @@ enum {
+ static void k2_uata_set_irq(void *opaque, int n, int level)
+ {
+     K2UATAState *s = opaque;
++    uint32_t mask = n == K2_UATA_IRQ_DISK ? K2_UATA_IRQ_REG_DISK :
++                                            K2_UATA_IRQ_REG_DMA;
+ 
++    s->irq_reg = level ? s->irq_reg | mask : s->irq_reg & ~mask;
+     if (n == K2_UATA_IRQ_DISK) {
+         pci_set_irq(PCI_DEVICE(s), level);
+     } else {
+@@ -83,7 +340,13 @@ static void k2_uata_set_irq(void *opaque, int n, int level)
+ 
+ static void k2_uata_reset(DeviceState *dev)
+ {
+-    K2_UATA(dev)->fcr = 0;
++    K2UATAState *s = K2_UATA(dev);
++
++    ide_bus_reset(&s->bus, IDE_RESET_HARDWARE);
++    s->dma_active = false;
++    s->fcr = 0;
++    s->timing = 0;
++    s->irq_reg = 0;
+ }
+ 
+ static void k2_uata_realize(PCIDevice *pci, Error **errp)
+@@ -91,31 +354,30 @@ static void k2_uata_realize(PCIDevice *pci, Error **errp)
+     K2UATAState *s = K2_UATA(pci);
+     DeviceState *dev = DEVICE(pci);
+     SysBusDevice *dbdma = SYS_BUS_DEVICE(&s->dbdma);
+-    SysBusDevice *ide = SYS_BUS_DEVICE(&s->ide);
+ 
+     pci_config_set_interrupt_pin(pci->config, 1);
+     qdev_init_gpio_in(dev, k2_uata_set_irq, K2_UATA_NUM_IRQS);
+ 
++    s->dbdma.as = pci_device_iommu_address_space(pci);
+     if (!sysbus_realize(dbdma, errp)) {
+         return;
+     }
+-    object_property_set_link(OBJECT(ide), "dbdma", OBJECT(dbdma),
+-                             &error_abort);
+-    macio_ide_register_dma(&s->ide);
+-    if (!sysbus_realize(ide, errp)) {
+-        return;
+-    }
+-    sysbus_connect_irq(ide, 0, qdev_get_gpio_in(dev, K2_UATA_IRQ_DISK));
+-    sysbus_connect_irq(ide, 1, qdev_get_gpio_in(dev, K2_UATA_IRQ_DMA));
++    k2_dbdma_register(&s->dbdma, 0, qdev_get_gpio_in(dev, K2_UATA_IRQ_DMA),
++                      &k2_uata_dbdma_ops, s);
++
++    ide_bus_init_output_irq(&s->bus, qdev_get_gpio_in(dev, K2_UATA_IRQ_DISK));
++    s->dma.ops = &k2_uata_ide_ops;
++    s->bus.dma = &s->dma;
+ 
+     memory_region_init(&s->bar, OBJECT(s), "k2-uata", K2_UATA_BAR_SIZE);
+     memory_region_init_io(&s->fcr_mem, OBJECT(s), &k2_uata_fcr_ops, s,
+                           "k2-uata-fcr", 4);
++    memory_region_init_io(&s->taskfile, OBJECT(s), &k2_uata_taskfile_ops, s,
++                          "k2-uata-taskfile", K2_UATA_TASKFILE_SIZE);
+     memory_region_add_subregion(&s->bar, K2_UATA_FCR, &s->fcr_mem);
+     memory_region_add_subregion(&s->bar, K2_UATA_DBDMA,
+                                 sysbus_mmio_get_region(dbdma, 0));
+-    memory_region_add_subregion(&s->bar, K2_UATA_TASKFILE,
+-                                sysbus_mmio_get_region(ide, 0));
++    memory_region_add_subregion(&s->bar, K2_UATA_TASKFILE, &s->taskfile);
+     pci_register_bar(pci, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
+ }
+ 
+@@ -123,14 +385,21 @@ static void k2_uata_init(Object *obj)
+ {
+     K2UATAState *s = K2_UATA(obj);
+ 
+-    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
+-    object_initialize_child(obj, "ide", &s->ide, TYPE_MACIO_IDE);
++    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_K2_DBDMA);
++    ide_bus_init(&s->bus, sizeof(s->bus), DEVICE(obj), 0, MAX_IDE_DEVS);
+     qdev_init_gpio_out_named(DEVICE(obj), &s->dma_irq, K2_UATA_DMA_IRQ, 1);
+ }
+ 
+ void k2_uata_init_drives(PCIDevice *pci, DriveInfo **drives)
+ {
+-    macio_ide_init_drives(&K2_UATA(pci)->ide, drives);
++    K2UATAState *s = K2_UATA(pci);
++    int i;
++
++    for (i = 0; i < MAX_IDE_DEVS; i++) {
++        if (drives[i]) {
++            ide_bus_create_drive(&s->bus, i, drives[i]);
++        }
++    }
+ }
+ 
+ static const VMStateDescription vmstate_k2_uata = {

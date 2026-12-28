@@ -1,0 +1,647 @@
+From 7dca1c1cdf3c70d4d9e1b55464d0b077d452407c Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:35:36 +0900
+Subject: [PATCH] hw/misc/macio: Add the DBDMA controller of Apple's K2
+
+In a Power Mac G5 there is an IOMMU between the PCI functions of K2 and the
+memory, so the commands and the data have to go through the address space
+of the function. mac_dbdma.c takes them straight from the system memory.
+Leave that to the older machines and give K2 one of its own.
+
+The next command is run from the bottom half and not from the end of the
+last one, so that a loop of empty commands cannot use up the stack, and a
+channel that cannot get at its commands is dead.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/Kconfig            |   3 +
+ hw/misc/macio/k2_dbdma.c         | 513 +++++++++++++++++++++++++++++++
+ hw/misc/macio/meson.build        |   1 +
+ include/hw/misc/macio/k2_dbdma.h |  74 +++++
+ 4 files changed, 591 insertions(+)
+ create mode 100644 hw/misc/macio/k2_dbdma.c
+ create mode 100644 include/hw/misc/macio/k2_dbdma.h
+
+diff --git a/hw/misc/macio/Kconfig b/hw/misc/macio/Kconfig
+index abe84466..13fc714f 100644
+--- a/hw/misc/macio/Kconfig
++++ b/hw/misc/macio/Kconfig
+@@ -10,6 +10,9 @@ config MAC_DBDMA
+ config MACIO_GPIO
+     bool
+ 
++config K2_DBDMA
++    bool
++
+ config K2_MACIO
+     bool
+     select ESCC
+diff --git a/hw/misc/macio/k2_dbdma.c b/hw/misc/macio/k2_dbdma.c
+new file mode 100644
+index 00000000..7bccd494
+--- /dev/null
++++ b/hw/misc/macio/k2_dbdma.c
+@@ -0,0 +1,513 @@
++/*
++ * Descriptor-based DMA of Apple's K2
++ *
++ * Made from mac_dbdma.c, which the older machines use. This one does its DMA
++ * through the address space of the PCI function it is a part of.
++ *
++ * Copyright (c) 2005-2007 Fabrice Bellard
++ * Copyright (c) 2007 Jocelyn Mayer
++ * Copyright (c) 2009 Laurent Vivier
++ *
++ * some parts from linux-2.6.28, arch/powerpc/include/asm/dbdma.h
++ *
++ *   Definitions for using the Apple Descriptor-Based DMA controller
++ *   in Power Macintosh computers.
++ *
++ *   Copyright (C) 1996 Paul Mackerras.
++ *
++ * some parts from mol 0.9.71
++ *
++ *   Descriptor based DMA emulation
++ *
++ *   Copyright (C) 1998-2004 Samuel Rydh (samuel@ibrium.se)
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/misc/macio/k2_dbdma.h"
++#include "migration/vmstate.h"
++#include "system/dma.h"
++
++/* The registers of a channel; these and what follows are as in mac_dbdma.h */
++enum {
++    REG_CONTROL = 0,
++    REG_STATUS = 1,
++    REG_CMDPTR = 3,
++    REG_INTR_SEL = 4,
++    REG_BRANCH_SEL = 5,
++    REG_WAIT_SEL = 6,
++};
++
++/* Control, with a mask of the bits to change above, and status */
++#define ST_RUN          0x8000
++#define ST_PAUSE        0x4000
++#define ST_FLUSH        0x2000
++#define ST_WAKE         0x1000
++#define ST_DEAD         0x0800
++#define ST_ACTIVE       0x0400
++#define ST_BT           0x0100
++#define ST_DEVICE       0x00ff
++
++/* The command word */
++#define CMD_MASK        0xf000
++#define CMD_OUTPUT_MORE 0x0000
++#define CMD_OUTPUT_LAST 0x1000
++#define CMD_INPUT_MORE  0x2000
++#define CMD_INPUT_LAST  0x3000
++#define CMD_STORE_WORD  0x4000
++#define CMD_LOAD_WORD   0x5000
++#define CMD_NOP         0x6000
++#define CMD_STOP        0x7000
++
++#define KEY_MASK        0x0700
++#define KEY_STREAM3     0x0300
++#define KEY_SYSTEM      0x0600
++
++/* Where the condition is of each thing that can depend on one */
++#define INTR_SHIFT      4
++#define BRANCH_SHIFT    2
++#define WAIT_SHIFT      0
++
++enum {
++    COND_NEVER,
++    COND_IF_SET,
++    COND_IF_CLEAR,
++    COND_ALWAYS,
++};
++
++static unsigned int k2_dbdma_index(K2DBDMAState *s, K2DBDMAChannel *ch)
++{
++    return ch - s->channels;
++}
++
++static bool k2_dbdma_is_active(K2DBDMAChannel *ch)
++{
++    const uint32_t both = ST_RUN | ST_ACTIVE;
++
++    return (ch->regs[REG_STATUS] & both) == both;
++}
++
++static void k2_dbdma_kill(K2DBDMAChannel *ch)
++{
++    ch->regs[REG_STATUS] |= ST_DEAD;
++    ch->regs[REG_STATUS] &= ~ST_ACTIVE;
++    qemu_irq_raise(ch->irq);
++}
++
++/*
++ * The commands go through the IOMMU as well. A channel that cannot get at
++ * them is dead, or it would run the last one over and over.
++ */
++static bool k2_dbdma_load(K2DBDMAState *s, K2DBDMAChannel *ch)
++{
++    if (dma_memory_read(s->as, ch->regs[REG_CMDPTR], &ch->current,
++                        sizeof(ch->current), MEMTXATTRS_UNSPECIFIED)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "k2-dbdma: channel %u: no command at "
++                      "0x%" PRIx32 "\n", k2_dbdma_index(s, ch),
++                      ch->regs[REG_CMDPTR]);
++        memset(&ch->current, 0, sizeof(ch->current));
++        return false;
++    }
++    return true;
++}
++
++static void k2_dbdma_save(K2DBDMAState *s, K2DBDMAChannel *ch)
++{
++    ch->current.xfer_status = cpu_to_le16(ch->regs[REG_STATUS]);
++    dma_memory_write(s->as, ch->regs[REG_CMDPTR], &ch->current,
++                     sizeof(ch->current), MEMTXATTRS_UNSPECIFIED);
++}
++
++/* The select register has a mask in the upper half and a value in the lower */
++static bool k2_dbdma_condition(K2DBDMAChannel *ch, unsigned int shift,
++                               unsigned int reg)
++{
++    uint32_t mask = ch->regs[reg] >> 16 & ST_DEVICE;
++    bool set = !((ch->regs[REG_STATUS] ^ ch->regs[reg]) & mask);
++
++    switch (extract32(le16_to_cpu(ch->current.command), shift, 2)) {
++    case COND_IF_SET:
++        return set;
++    case COND_IF_CLEAR:
++        return !set;
++    case COND_ALWAYS:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void k2_dbdma_go_to(K2DBDMAState *s, K2DBDMAChannel *ch, uint32_t addr)
++{
++    ch->regs[REG_CMDPTR] = addr;
++    if (!k2_dbdma_load(s, ch)) {
++        k2_dbdma_kill(ch);
++    }
++}
++
++/*
++ * The end of a command, and on to the next from the bottom half: a loop of
++ * commands that take no time must not use up the stack. While it has to wait,
++ * the command is run again.
++ */
++static void k2_dbdma_finish(K2DBDMAState *s, K2DBDMAChannel *ch,
++                            bool can_branch)
++{
++    if (!k2_dbdma_condition(ch, WAIT_SHIFT, REG_WAIT_SEL)) {
++        k2_dbdma_save(s, ch);
++        if (k2_dbdma_condition(ch, INTR_SHIFT, REG_INTR_SEL)) {
++            qemu_irq_raise(ch->irq);
++        }
++        if (can_branch &&
++            k2_dbdma_condition(ch, BRANCH_SHIFT, REG_BRANCH_SEL)) {
++            ch->regs[REG_STATUS] |= ST_BT;
++            k2_dbdma_go_to(s, ch, le32_to_cpu(ch->current.cmd_dep));
++        } else {
++            ch->regs[REG_STATUS] &= ~ST_BT;
++            k2_dbdma_go_to(s, ch, ch->regs[REG_CMDPTR] +
++                                  (uint32_t)sizeof(ch->current));
++        }
++    }
++    k2_dbdma_kick(s);
++}
++
++void k2_dbdma_done(K2DBDMAState *s, unsigned int n)
++{
++    K2DBDMAChannel *ch = &s->channels[n];
++
++    ch->io.processing = false;
++    if (!(ch->regs[REG_STATUS] & ST_RUN)) {
++        /* Cut off by a reset, and the command pointer is gone */
++        return;
++    }
++    ch->current.res_count = cpu_to_le16(ch->io.len);
++    k2_dbdma_finish(s, ch, true);
++    if (ch->io.last) {
++        ch->regs[REG_STATUS] &= ~ST_FLUSH;
++    }
++}
++
++static void k2_dbdma_transfer(K2DBDMAState *s, K2DBDMAChannel *ch, bool last)
++{
++    uint32_t addr = le32_to_cpu(ch->current.phy_addr);
++
++    if (!ch->ops) {
++        qemu_log_mask(LOG_UNIMP, "k2-dbdma: nothing on channel %u\n",
++                      k2_dbdma_index(s, ch));
++    }
++    /* The keys above those for a stream are for the other commands */
++    if (!ch->ops || !addr ||
++        (le16_to_cpu(ch->current.command) & KEY_MASK) > KEY_STREAM3) {
++        k2_dbdma_kill(ch);
++        return;
++    }
++    ch->io.addr = addr;
++    ch->io.len = le16_to_cpu(ch->current.req_count);
++    ch->io.last = last;
++    ch->io.processing = true;
++    ch->ops->transfer(ch->opaque, &ch->io);
++}
++
++/* LOAD_WORD and STORE_WORD: 4, 2 or 1 bytes between cmd_dep and memory */
++static void k2_dbdma_word(K2DBDMAState *s, K2DBDMAChannel *ch, bool store)
++{
++    uint32_t addr = le32_to_cpu(ch->current.phy_addr);
++    uint32_t count = le16_to_cpu(ch->current.req_count) & 7;
++    uint32_t len = count & 4 ? 4 : count & 2 ? 2 : 1;
++    MemTxResult res;
++
++    if ((le16_to_cpu(ch->current.command) & KEY_MASK) != KEY_SYSTEM) {
++        qemu_log_mask(LOG_UNIMP, "k2-dbdma: channel %u: key of command "
++                      "0x%04x\n", k2_dbdma_index(s, ch),
++                      le16_to_cpu(ch->current.command));
++        k2_dbdma_kill(ch);
++        return;
++    }
++    addr &= ~(len - 1);
++    if (store) {
++        res = dma_memory_write(s->as, addr, &ch->current.cmd_dep, len,
++                               MEMTXATTRS_UNSPECIFIED);
++    } else {
++        res = dma_memory_read(s->as, addr, &ch->current.cmd_dep, len,
++                              MEMTXATTRS_UNSPECIFIED);
++    }
++    if (res != MEMTX_OK) {
++        k2_dbdma_kill(ch);
++        return;
++    }
++    k2_dbdma_finish(s, ch, false);
++    ch->regs[REG_STATUS] &= ~ST_FLUSH;
++}
++
++static void k2_dbdma_run(K2DBDMAState *s, K2DBDMAChannel *ch)
++{
++    uint16_t cmd = le16_to_cpu(ch->current.command) & CMD_MASK;
++
++    ch->regs[REG_STATUS] &= ~ST_WAKE;
++
++    switch (cmd) {
++    case CMD_OUTPUT_MORE:
++    case CMD_INPUT_MORE:
++        k2_dbdma_transfer(s, ch, false);
++        break;
++    case CMD_OUTPUT_LAST:
++    case CMD_INPUT_LAST:
++        k2_dbdma_transfer(s, ch, true);
++        break;
++    case CMD_STORE_WORD:
++        k2_dbdma_word(s, ch, true);
++        break;
++    case CMD_LOAD_WORD:
++        k2_dbdma_word(s, ch, false);
++        break;
++    case CMD_NOP:
++        k2_dbdma_finish(s, ch, true);
++        break;
++    case CMD_STOP:
++        /* Does not move the command pointer */
++        ch->regs[REG_STATUS] &= ~ST_ACTIVE;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "k2-dbdma: channel %u: reserved "
++                      "command 0x%04x\n", k2_dbdma_index(s, ch), cmd);
++        k2_dbdma_kill(ch);
++        break;
++    }
++}
++
++static void k2_dbdma_bh(void *opaque)
++{
++    K2DBDMAState *s = opaque;
++    int i;
++
++    for (i = 0; i < K2_DBDMA_NUM_CHANNELS; i++) {
++        K2DBDMAChannel *ch = &s->channels[i];
++
++        if (!ch->io.processing && k2_dbdma_is_active(ch)) {
++            k2_dbdma_run(s, ch);
++        }
++    }
++}
++
++void k2_dbdma_kick(K2DBDMAState *s)
++{
++    qemu_bh_schedule(s->bh);
++}
++
++void k2_dbdma_register(K2DBDMAState *s, unsigned int n, qemu_irq irq,
++                       const K2DBDMAOps *ops, void *opaque)
++{
++    K2DBDMAChannel *ch;
++
++    assert(n < K2_DBDMA_NUM_CHANNELS);
++    ch = &s->channels[n];
++    ch->irq = irq;
++    ch->ops = ops;
++    ch->opaque = opaque;
++}
++
++/*
++ * RUN and PAUSE are the guest's, FLUSH and WAKE are set by it and cleared
++ * here, and DEAD, ACTIVE and BT are only for it to read.
++ */
++static void k2_dbdma_control(K2DBDMAState *s, K2DBDMAChannel *ch, uint32_t val)
++{
++    uint32_t mask = val >> 16;
++    uint32_t set = val & mask;
++    uint32_t status = ch->regs[REG_STATUS];
++    bool flush = set & ST_FLUSH;
++
++    if (set & ST_RUN) {
++        status |= ST_RUN;
++    } else if (mask & ST_RUN) {
++        status &= ~(ST_RUN | ST_DEAD);
++    }
++    if ((set & ST_WAKE) && (status & ST_RUN)) {
++        status |= ST_WAKE;
++    }
++    if (mask & ST_PAUSE) {
++        status = (status & ~ST_PAUSE) | (set & ST_PAUSE);
++    }
++
++    if ((status & ST_PAUSE) || !(status & ST_RUN)) {
++        /*
++         * What is under way has to end before ACTIVE goes away: Mac OS does
++         * not expect a command status without it.
++         */
++        status &= ~ST_ACTIVE;
++        flush = true;
++    } else if ((mask & (ST_RUN | ST_PAUSE)) || (set & ST_WAKE)) {
++        status |= ST_ACTIVE;
++    }
++
++    if (flush && ch->ops) {
++        /* Seen by a command that ends meanwhile */
++        ch->regs[REG_STATUS] |= set & ST_FLUSH;
++        ch->ops->flush(ch->opaque);
++    }
++
++    ch->regs[REG_STATUS] = status;
++    if (status & ST_ACTIVE) {
++        k2_dbdma_kick(s);
++    }
++}
++
++static void k2_dbdma_write(void *opaque, hwaddr addr, uint64_t val,
++                           unsigned size)
++{
++    K2DBDMAState *s = opaque;
++    K2DBDMAChannel *ch = &s->channels[addr >> K2_DBDMA_CHANNEL_SHIFT];
++    unsigned int reg = extract32(addr, 2, K2_DBDMA_CHANNEL_SHIFT - 2);
++
++    switch (reg) {
++    case REG_CONTROL:
++        k2_dbdma_control(s, ch, val);
++        break;
++    case REG_CMDPTR:
++        if (!(ch->regs[REG_STATUS] & ST_ACTIVE)) {
++            /* If it is not there, that is noticed when the channel runs */
++            ch->regs[REG_CMDPTR] = val & ~0xf;
++            k2_dbdma_load(s, ch);
++        }
++        break;
++    case REG_INTR_SEL:
++    case REG_BRANCH_SEL:
++    case REG_WAIT_SEL:
++        ch->regs[reg] = val;
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "k2-dbdma: write to 0x%" HWADDR_PRIx "\n",
++                      addr);
++        break;
++    }
++}
++
++static uint64_t k2_dbdma_read(void *opaque, hwaddr addr, unsigned size)
++{
++    K2DBDMAState *s = opaque;
++    K2DBDMAChannel *ch = &s->channels[addr >> K2_DBDMA_CHANNEL_SHIFT];
++    unsigned int reg = extract32(addr, 2, K2_DBDMA_CHANNEL_SHIFT - 2);
++
++    if (reg == REG_CONTROL) {
++        reg = REG_STATUS;
++    }
++    return reg < K2_DBDMA_NUM_REGS ? ch->regs[reg] : 0;
++}
++
++static const MemoryRegionOps k2_dbdma_ops = {
++    .read = k2_dbdma_read,
++    .write = k2_dbdma_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void k2_dbdma_reset(DeviceState *dev)
++{
++    K2DBDMAState *s = K2_DBDMA(dev);
++    int i;
++
++    for (i = 0; i < K2_DBDMA_NUM_CHANNELS; i++) {
++        memset(s->channels[i].regs, 0, sizeof(s->channels[i].regs));
++        memset(&s->channels[i].current, 0, sizeof(s->channels[i].current));
++    }
++}
++
++static void k2_dbdma_realize(DeviceState *dev, Error **errp)
++{
++    K2DBDMAState *s = K2_DBDMA(dev);
++
++    if (!s->as) {
++        error_setg(errp, "k2-dbdma needs an address space for its DMA");
++        return;
++    }
++    s->bh = qemu_bh_new_guarded(k2_dbdma_bh, s, &dev->mem_reentrancy_guard);
++}
++
++static void k2_dbdma_init(Object *obj)
++{
++    K2DBDMAState *s = K2_DBDMA(obj);
++
++    memory_region_init_io(&s->mem, obj, &k2_dbdma_ops, s, "k2-dbdma",
++                          K2_DBDMA_MMIO_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mem);
++}
++
++static const VMStateDescription vmstate_k2_dbdma_channel = {
++    .name = "k2-dbdma-channel",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, K2DBDMAChannel, K2_DBDMA_NUM_REGS),
++        VMSTATE_UINT32(io.addr, K2DBDMAChannel),
++        VMSTATE_UINT32(io.len, K2DBDMAChannel),
++        VMSTATE_BOOL(io.last, K2DBDMAChannel),
++        VMSTATE_BOOL(io.processing, K2DBDMAChannel),
++        VMSTATE_UINT16(current.req_count, K2DBDMAChannel),
++        VMSTATE_UINT16(current.command, K2DBDMAChannel),
++        VMSTATE_UINT32(current.phy_addr, K2DBDMAChannel),
++        VMSTATE_UINT32(current.cmd_dep, K2DBDMAChannel),
++        VMSTATE_UINT16(current.res_count, K2DBDMAChannel),
++        VMSTATE_UINT16(current.xfer_status, K2DBDMAChannel),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_k2_dbdma = {
++    .name = TYPE_K2_DBDMA,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_ARRAY(channels, K2DBDMAState, K2_DBDMA_NUM_CHANNELS, 1,
++                             vmstate_k2_dbdma_channel, K2DBDMAChannel),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void k2_dbdma_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->desc = "DBDMA controller of Apple's K2";
++    dc->realize = k2_dbdma_realize;
++    dc->vmsd = &vmstate_k2_dbdma;
++    device_class_set_legacy_reset(dc, k2_dbdma_reset);
++}
++
++static const TypeInfo k2_dbdma_types[] = {
++    {
++        .name = TYPE_K2_DBDMA,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(K2DBDMAState),
++        .instance_init = k2_dbdma_init,
++        .class_init = k2_dbdma_class_init,
++    },
++};
++
++DEFINE_TYPES(k2_dbdma_types)
+diff --git a/hw/misc/macio/meson.build b/hw/misc/macio/meson.build
+index e3ffe4d8..af75317a 100644
+--- a/hw/misc/macio/meson.build
++++ b/hw/misc/macio/meson.build
+@@ -7,4 +7,5 @@ macio_ss.add(when: 'CONFIG_MACIO_GPIO', if_true: files('gpio.c'))
+ macio_ss.add(when: 'CONFIG_MAC_DBDMA', if_true: files('mac_dbdma.c'))
+ macio_ss.add(when: 'CONFIG_MAC_PMU', if_true: files('pmu.c'))
+ 
++system_ss.add(when: 'CONFIG_K2_DBDMA', if_true: files('k2_dbdma.c'))
+ system_ss.add_all(when: 'CONFIG_MACIO', if_true: macio_ss)
+diff --git a/include/hw/misc/macio/k2_dbdma.h b/include/hw/misc/macio/k2_dbdma.h
+new file mode 100644
+index 00000000..22530111
+--- /dev/null
++++ b/include/hw/misc/macio/k2_dbdma.h
+@@ -0,0 +1,74 @@
++/*
++ * Descriptor-based DMA of Apple's K2
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef HW_MISC_MACIO_K2_DBDMA_H
++#define HW_MISC_MACIO_K2_DBDMA_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++#include "system/memory.h"
++
++#define TYPE_K2_DBDMA "k2-dbdma"
++OBJECT_DECLARE_SIMPLE_TYPE(K2DBDMAState, K2_DBDMA)
++
++#define K2_DBDMA_MMIO_SIZE      0x1000
++#define K2_DBDMA_CHANNEL_SHIFT  7
++#define K2_DBDMA_NUM_CHANNELS   (K2_DBDMA_MMIO_SIZE >> K2_DBDMA_CHANNEL_SHIFT)
++#define K2_DBDMA_NUM_REGS       16
++
++/* What an INPUT or OUTPUT command asks the device of a channel to do */
++typedef struct K2DBDMAIO {
++    uint32_t addr;
++    uint32_t len;               /* counted down by the device */
++    bool last;
++    bool processing;            /* a command is with the device */
++} K2DBDMAIO;
++
++/* A command in memory; little endian */
++typedef struct K2DBDMACommand {
++    uint16_t req_count;
++    uint16_t command;
++    uint32_t phy_addr;
++    uint32_t cmd_dep;
++    uint16_t res_count;
++    uint16_t xfer_status;
++} K2DBDMACommand;
++
++/*
++ * transfer() ends with k2_dbdma_done(), at once or later. Or it clears
++ * io->processing, to be called again after k2_dbdma_kick(). flush() waits
++ * until a transfer that is under way has ended.
++ */
++typedef struct K2DBDMAOps {
++    void (*transfer)(void *opaque, K2DBDMAIO *io);
++    void (*flush)(void *opaque);
++} K2DBDMAOps;
++
++typedef struct K2DBDMAChannel {
++    uint32_t regs[K2_DBDMA_NUM_REGS];
++    K2DBDMAIO io;
++    K2DBDMACommand current;
++    const K2DBDMAOps *ops;
++    void *opaque;
++    qemu_irq irq;
++} K2DBDMAChannel;
++
++struct K2DBDMAState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem;
++    QEMUBH *bh;
++    K2DBDMAChannel channels[K2_DBDMA_NUM_CHANNELS];
++    /* Of the PCI function this is in, which has to set it before realize */
++    AddressSpace *as;
++};
++
++void k2_dbdma_register(K2DBDMAState *s, unsigned int n, qemu_irq irq,
++                       const K2DBDMAOps *ops, void *opaque);
++void k2_dbdma_kick(K2DBDMAState *s);
++void k2_dbdma_done(K2DBDMAState *s, unsigned int n);
++
++#endif

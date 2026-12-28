@@ -97,19 +97,21 @@ def check_phy(q):
     return ok & check("1000BASE-T", q.mii(1, 0x19), 0x700)
 
 
-def check_gmac_loop(q):
-    """Send a frame to itself; its checksum is to start after its end"""
+def check_gmac_loop(q, dma=0):
+    """Send a frame to itself; its checksum is to start after its end. The
+    device sees the memory that much higher up."""
     frame = bytes([0xFF] * 6 + list(range(54)))
     descs = ((TX_RING, 3 << 30 | len(frame), TX_BUF),
              (RX_RING, 0, RX_BUF))
     for ring, word, buf in descs:
-        desc = word.to_bytes(8, "little") + buf.to_bytes(8, "little")
+        desc = word.to_bytes(8, "little") + (buf + dma).to_bytes(8, "little")
         q.cmd("write 0x%x 16 0x%s" % (ring, desc.hex()))
     q.cmd("write 0x%x %d 0x%s" % (TX_BUF, len(frame), frame.hex()))
 
     for reg, val in ((0x6028, 0xFFFFFFFF),              # no MAC interrupts
-                     (0x2008, TX_RING), (0x200C, 0), (0x2004, 1),
-                     (0x4004, RX_RING), (0x4008, 0), (0x4000, 1 | 100 << 13),
+                     (0x2008, TX_RING + dma), (0x200C, 0), (0x2004, 1),
+                     (0x4004, RX_RING + dma), (0x4008, 0),
+                     (0x4000, 1 | 100 << 13),
                      (0x603C, 2), (0x6054, 1522), (0x6030, 1), (0x6034, 1),
                      (0x4100, 4)):
         q.wr32(GMAC + reg, val)
@@ -141,4 +143,5 @@ def main():
     sys.exit(not ok)
 
 
-main()
+if __name__ == "__main__":
+    main()

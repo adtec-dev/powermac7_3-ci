@@ -1,0 +1,107 @@
+From 24ed6ca1f0ec88fe2a53cdd484016d4b5fe41eb2 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:16:18 +0900
+Subject: [PATCH] hw/ppc/powermac7_3: Send the DMA of both buses through the
+ DART
+
+It is off after a reset, and then the addresses stay as they are.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |  1 +
+ hw/ppc/powermac7_3.c | 24 ++++++++++++++++++++----
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index b484ee6c..7168eb56 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -167,6 +167,7 @@ config POWERMAC7_3
+     select TAS3004
+     select TMP105
+     select UNIN_PCI
++    select U3_DART
+     select U3_HT
+     select FW_CFG_PPC
+ 
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index b3d567c1..947fc8f1 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -28,6 +28,7 @@
+ #include "hw/nvram/eeprom_at24c.h"
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/nvram/mac_nvram.h"
++#include "hw/pci-host/u3_dart.h"
+ #include "hw/pci-host/u3_ht.h"
+ #include "hw/pci-host/uninorth.h"
+ #include "hw/pci/pci.h"
+@@ -66,6 +67,7 @@
+ 
+ #define G5_U3_BASE          0xf8000000
+ #define G5_U3_I2C_BASE      0xf8001000
++#define G5_U3_DART_BASE     0xf8033000
+ #define G5_U3_MPIC_BASE     0xf8040000
+ /* The interrupt controller in U3; how many sources it has is not known */
+ #define G5_U3_MPIC_NUM_SOURCES 64
+@@ -252,7 +254,16 @@ static void g5_find_boot_device(MachineState *machine, G5BootInfo *info)
+     exit(1);
+ }
+ 
+-static PCIBus *g5_init_agp(DeviceState **agp)
++static U3DARTState *g5_init_dart(void)
++{
++    DeviceState *dev = qdev_new(TYPE_U3_DART);
++
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, G5_U3_DART_BASE);
++    return U3_DART(dev);
++}
++
++static PCIBus *g5_init_agp(DeviceState **agp, U3DARTState *dart)
+ {
+     MemoryRegion *sysmem = get_system_memory();
+     DeviceState *dev = qdev_new(TYPE_U3_AGP_HOST_BRIDGE);
+@@ -273,11 +284,13 @@ static PCIBus *g5_init_agp(DeviceState **agp)
+                              &s->pci_mmio, G5_AGP_MEM1_BASE, G5_AGP_MEM1_SIZE);
+     memory_region_add_subregion(sysmem, G5_AGP_MEM1_BASE, &mem[1]);
+ 
++    u3_dart_attach(dart, U3_DART_PCI0, PCI_HOST_BRIDGE(dev)->bus);
+     *agp = dev;
+     return PCI_HOST_BRIDGE(dev)->bus;
+ }
+ 
+-static PCIBus *g5_init_ht(DeviceState **ht, PCIBus *buses[G5_NUM_BRIDGES])
++static PCIBus *g5_init_ht(DeviceState **ht, PCIBus *buses[G5_NUM_BRIDGES],
++                          U3DARTState *dart)
+ {
+     DeviceState *dev = qdev_new(TYPE_U3_HT_HOST_BRIDGE);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+@@ -292,6 +305,7 @@ static PCIBus *g5_init_ht(DeviceState **ht, PCIBus *buses[G5_NUM_BRIDGES])
+     sysbus_mmio_map(sbd, U3_HT_MMIO_IO, G5_HT_IO_BASE);
+     sysbus_mmio_map(sbd, U3_HT_MMIO_MEM, U3_HT_MEM_BASE);
+     bus = PCI_HOST_BRIDGE(dev)->bus;
++    u3_dart_attach(dart, U3_DART_HT, bus);
+ 
+     for (i = 0; i < ARRAY_SIZE(g5_bridges); i++) {
+         const G5Bridge *b = &g5_bridges[i];
+@@ -597,6 +611,7 @@ static void powermac7_3_init(MachineState *machine)
+     PCIBus *buses[G5_NUM_BRIDGES] = { };
+     G5BootInfo info = { };
+     DeviceState *agp, *ht, *pic;
++    U3DARTState *dart;
+     PCIBus *agp_bus;
+     PowerPCCPU *cpu;
+ 
+@@ -613,8 +628,9 @@ static void powermac7_3_init(MachineState *machine)
+         g5_find_boot_device(machine, &info);
+     }
+ 
+-    agp_bus = g5_init_agp(&agp);
+-    g5_init_ht(&ht, buses);
++    dart = g5_init_dart();
++    agp_bus = g5_init_agp(&agp, dart);
++    g5_init_ht(&ht, buses, dart);
+     pic = g5_init_macio(cpu, buses[G5_BRIDGE_MACIO]);
+     g5_init_u3(pic);
+     g5_connect_irqs(agp, ht, pic);

@@ -1,0 +1,89 @@
+From b938e6162f641cb2cccd8c7db43490c124de6d18 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:15:54 +0900
+Subject: [PATCH] ppc: add the DART and the VSP of U3 to the device tree
+
+Linux and Mac OS X find the IOMMU of the Power Mac G5 by its node. The
+VSP has no driver that is known; its node, the three "veo" below it and
+the interrupt are as on a real PowerMac7,3.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/u3.c | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/drivers/u3.c b/drivers/u3.c
+index 830eecd..c4601f4 100644
+--- a/drivers/u3.c
++++ b/drivers/u3.c
+@@ -23,7 +23,9 @@
+ 
+ #define U3_BASE             0xf8000000
+ #define U3_I2C_BASE         0xf8001000
++#define U3_DART_BASE        0xf8033000
+ #define U3_MPIC_BASE        0xf8040000
++#define U3_VSP_BASE         0xf9000000
+ 
+ /* Registers of the I2C controller, one byte in each cell of 16 */
+ #define KW_REG(n)           ((volatile uint8_t *)(U3_I2C_BASE + (n) * 0x10 + 3))
+@@ -185,6 +187,14 @@ static const u3_node_t u3_i2c_node = {
+     NULL,
+ };
+ 
++/* Without "claim-phys", which is about the memory a real machine set aside */
++static const u3_node_t u3_dart_node = {
++    "dart",
++    PROPS(INTS("reg", U3_DART_BASE, 0x7000), STRS("device_type", "dart"),
++          STRS("compatible", "u3-dart\0dart")),
++    NULL,
++};
++
+ static const u3_node_t u3_mpic_node = {
+     "mpic",
+     PROPS(INTS("reg", U3_MPIC_BASE, 0x40000), STRS("device_type", "open-pic"),
+@@ -208,6 +218,28 @@ static const u3_node_t u3_root_node = {
+     NULL,
+ };
+ 
++#define VEO_SIZE            0x00080000
++#define VEO(a) \
++    { "veo", PROPS(INTS("reg", a, VEO_SIZE), STRS("device_type", "veo")), NULL }
++
++/* A part of U3 that nothing is known about but this */
++static const u3_node_t u3_vsp_nodes[] = {
++    {
++        "vsp",
++        PROPS(INTS("reg", 0, U3_VSP_BASE, 0x01000000),
++              STRS("device_type", "vsp"),
++              STRS("model", "AAPL,VSP"), STRS("compatible", "u3-vsp\0vsp"),
++              INTS("#address-cells", 1), INTS("#size-cells", 1),
++              /* child, parent, size */
++              INTS("ranges", 0xf9080000, 0, 0xf9080000, VEO_SIZE,
++                   0xf9180000, 0, 0xf9180000, VEO_SIZE,
++                   0xf9280000, 0, 0xf9280000, VEO_SIZE),
++              INTS("interrupts", 1, 1)),
++        NODES(VEO(0xf9080000), VEO(0xf9180000), VEO(0xf9280000)),
++    },
++    { NULL, NULL, NULL },
++};
++
+ DECLARE_UNNAMED_NODE(ob_u3, 0, sizeof(int));
+ 
+ /* ( str len -- addr ) */
+@@ -417,6 +449,9 @@ ob_u3_init(void)
+     ph = u3_begin_node(&u3_root_node);
+     BIND_NODE_METHODS(ph, ob_u3);
+ 
++    u3_begin_node(&u3_dart_node);
++    fword("finish-device");
++
+     mpic = u3_begin_node(&u3_mpic_node);
+     if (k2_mpic)
+         set_int_property(mpic, "interrupt-parent", k2_mpic);
+@@ -431,4 +466,6 @@ ob_u3_init(void)
+     fword("finish-device");
+ 
+     fword("finish-device");
++
++    u3_add_devices(u3_vsp_nodes, mpic);
+ }
