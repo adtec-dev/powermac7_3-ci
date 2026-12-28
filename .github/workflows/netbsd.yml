@@ -73,7 +73,8 @@ jobs:
           mkdir $W/inc
           : > $W/inc/nbtool_config.h
           cc -w -DHAVE_NBTOOL_CONFIG_H=1 -I$W/inc \
-              -include endian.h -include err.h -include string.h \
+              -include stdint.h -include endian.h \
+              -include err.h -include string.h \
               '-Dgetprogname()="fixcoff"' -o $W/tools/bin/nbmacppc-fixcoff \
               fixcoff/fixcoff.c
           { $W/tools/bin/nbmake-macppc64 obj && \
