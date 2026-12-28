@@ -59,6 +59,9 @@ def boot(args, limit):
     done, status = os.waitpid(pid, os.WNOHANG)
     if done:
         print('\n== QEMU went away by itself, wait status 0x%x' % status)
+        if 'GITHUB_OUTPUT' in os.environ:
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                f.write('qemu-died=yes\n')
     else:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)

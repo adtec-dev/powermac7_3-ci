@@ -58,13 +58,15 @@ jobs:
           sh scripts/mkdisk.sh u/destdir u/tools u in/kernel/netbsd \
               in/kernel/ofwboot.xcf g5.img
       - name: boot
+        id: boot
         if: steps.fetch.outputs.ready == 'yes'
         run: |
           chmod +x in/qemu/build/qemu-system-ppc64
           python3 scripts/boot.py in/qemu/build/qemu-system-ppc64 \
-              in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img 900
+              in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img 300
       - name: again with the sanitizers
-        if: failure() && steps.fetch.outputs.ready == 'yes'
+        # slow, and only of use when QEMU itself went wrong
+        if: failure() && steps.boot.outputs.qemu-died == 'yes'
         run: |
           chmod +x in/qemu-san/build/qemu-system-ppc64
           python3 scripts/boot.py in/qemu-san/build/qemu-system-ppc64 \

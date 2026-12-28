@@ -25,17 +25,22 @@ hostname=g5
 postfix=NO
 makemandb=NO
 EOF
+# the console is a serial line, and its getty is off by default
+sed '/^console/s/off secure/on secure/' "$D/etc/ttys" > "$R/etc/ttys"
+grep -q '^console.*on secure' "$R/etc/ttys"
 cat > "$R/etc/rc.local" <<'EOF'
 echo ENVSTAT-BEGIN
 envstat
 echo ENVSTAT-END
 for c in /*.core; do
 	[ -f "$c" ] || continue
-	echo "CORE $c"
+	# there is no debugger in the image: the kernel says where it was
+	# and the trace says what was mapped there
 	n=$(basename "$c" .core)
-	gdb -batch -ex bt -ex 'x/8i $pc-16' -ex 'info registers' \
-	    -ex 'info sharedlibrary' "$(command -v "$n" || echo /usr/sbin/$n)" \
-	    "$c" 2>&1
+	echo "CORE $n"
+	sysctl -w machdep.printfataltraps=1
+	ktrace -i -f /var/tmp/kt "$n"
+	kdump -f /var/tmp/kt | grep -E 'NAMI|mmap|PSIG|SIG' | tail -120
 done
 EOF
 {
