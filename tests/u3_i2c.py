@@ -25,9 +25,13 @@ class QTest:
         srv.bind(path)
         srv.listen(1)
         srv.settimeout(30)
+        # there has to be something to load, though nothing runs it
+        bios = os.path.join(self.dir.name, "bios")
+        with open(bios, "wb") as f:
+            f.write(bytes(4096))
         self.proc = subprocess.Popen(
             [qemu, "-M", "powermac7_3", "-accel", "qtest", "-display", "none",
-             "-qtest", "unix:" + path, "-bios", "/dev/null", "-nic", "none"])
+             "-qtest", "unix:" + path, "-bios", bios, "-nic", "none"])
         self.file = srv.accept()[0].makefile("rw")
 
     def cmd(self, line):
