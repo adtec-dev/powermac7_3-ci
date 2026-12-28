@@ -51,8 +51,13 @@ def boot(args, limit):
                 break
         if re.search(END, buf):
             break
-    os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
+    time.sleep(1)
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        print('\n== QEMU went away by itself, wait status 0x%x' % status)
+    else:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
     print('\n== stopped after %d s' % (time.time() - start))
     return buf
 

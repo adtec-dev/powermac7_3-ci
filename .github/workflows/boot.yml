@@ -62,3 +62,9 @@ jobs:
           chmod +x in/qemu/build/qemu-system-ppc64
           python3 scripts/boot.py in/qemu/build/qemu-system-ppc64 \
               in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img 900
+      - name: again with the sanitizers
+        if: failure() && steps.fetch.outputs.ready == 'yes'
+        run: |
+          chmod +x in/qemu-san/build/qemu-system-ppc64
+          python3 scripts/boot.py in/qemu-san/build/qemu-system-ppc64 \
+              in/openbios/openbios-qemu.elf in/qemu-san/pc-bios g5.img 600
