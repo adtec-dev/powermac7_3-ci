@@ -91,12 +91,13 @@ jobs:
           ninja -C build -j$(nproc) qemu-system-ppc64
           cd build
           export QTEST_QEMU_BINARY=./qemu-system-ppc64
-          ./tests/qtest/ppc-hv-test --tap -k > hv.tap || true
+          # a failed g_assert aborts the binary, so there may be no "not ok"
+          rc=0; ./tests/qtest/ppc-hv-test --tap -k > hv.tap 2>&1 || rc=$?
           cat hv.tap
-          grep -q '^not ok .*/hid4-lpes/970$' hv.tap
-          if grep '^not ok' hv.tap | grep -v '/hid4-lpes/970$'; then
-            echo "other tests failed too"; exit 1
-          fi
+          test $rc -ne 0
+          grep -q 'hid4-lpes' hv.tap
+          ! grep -q '^ok .*/hid4-lpes/970$' hv.tap
+          grep -q '^ok .*/lpes1/970/00$' hv.tap
           echo "test fails without the mask, as it should"
       - uses: actions/cache/save@v4
         if: always()
