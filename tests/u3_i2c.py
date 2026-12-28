@@ -31,7 +31,8 @@ class QTest:
             f.write(bytes(4096))
         self.proc = subprocess.Popen(
             [qemu, "-M", "powermac7_3", "-accel", "qtest", "-display", "none",
-             "-qtest", "unix:" + path, "-bios", bios, "-nic", "none"])
+             "-qtest", "unix:" + path, "-qtest-log", "/dev/null",
+             "-bios", bios, "-nic", "none"])
         self.file = srv.accept()[0].makefile("rw")
 
     def cmd(self, line):

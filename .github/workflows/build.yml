@@ -46,6 +46,15 @@ jobs:
           path: openbios/obj-ppc/openbios-qemu.elf
 
   qemu:
+    strategy:
+      matrix:
+        # the plain one is for booting an OS, which takes ages with the checks
+        include:
+          - name: qemu
+            opts: ''
+          - name: qemu-san
+            opts: --enable-ubsan --enable-asan
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -59,8 +68,10 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ github.run_id }}
-          restore-keys: ccache-
+          key: ccache-${{ matrix.name }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.name }}-
+            ccache-
       - name: patch
         run: |
           git config --global user.name ci
@@ -75,7 +86,7 @@ jobs:
         run: |
           mkdir qemu/build && cd qemu/build
           ../configure --target-list=ppc64-softmmu --cc='ccache gcc' \
-              --enable-werror --enable-ubsan --enable-asan --disable-docs \
+              --enable-werror ${{ matrix.opts }} --disable-docs \
               --disable-tools --disable-user
           # past the first error, to see them all in one run
           ninja -k 0 qemu-system-ppc64
@@ -84,7 +95,7 @@ jobs:
         if: always()
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ github.run_id }}
+          key: ccache-${{ matrix.name }}-${{ github.run_id }}
       - name: I2C test
         run: python3 tests/u3_i2c.py qemu/build/qemu-system-ppc64
       - name: mac99 still starts
@@ -93,7 +104,7 @@ jobs:
               -L qemu/pc-bios -display none -serial none -monitor stdio
       - uses: actions/upload-artifact@v4
         with:
-          name: qemu
+          name: ${{ matrix.name }}
           path: |
             qemu/build/qemu-system-ppc64
             qemu/pc-bios/*.bin
@@ -102,6 +113,11 @@ jobs:
 
   firmware:
     needs: [openbios, qemu]
+    strategy:
+      fail-fast: false
+      matrix:
+        qemu: [qemu, qemu-san]
+    name: firmware on ${{ matrix.qemu }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -113,7 +129,7 @@ jobs:
       - uses: actions/download-artifact@v4
       - name: device tree
         run: |
-          find openbios qemu -type f | head -20
-          chmod +x qemu/build/qemu-system-ppc64
-          python3 tests/openbios.py qemu/build/qemu-system-ppc64 \
-              openbios/openbios-qemu.elf qemu/pc-bios
+          chmod +x ${{ matrix.qemu }}/build/qemu-system-ppc64
+          python3 -u tests/openbios.py \
+              ${{ matrix.qemu }}/build/qemu-system-ppc64 \
+              openbios/openbios-qemu.elf ${{ matrix.qemu }}/pc-bios

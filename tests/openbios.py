@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-TIMEOUT = 40
+TIMEOUT = 240      # a QEMU with ASan is slow
 COMMANDS = [
     ("show-devs", [r"/u3@0,f8000000/mpic@f8040000",
                    r"/u3@0,f8000000/i2c@f8001000/fan@15e/rpm0@10",
@@ -43,8 +43,10 @@ def main():
         return out.decode("latin1")
 
     ok = True
+    start = time.time()
     text = until_prompt()
     print(text)
+    print("prompt after %.0f s" % (time.time() - start))
     for bad in ("Warning: no calibration", "NULL phandle"):
         if bad in text:
             print("note: '%s' in the output" % bad)
