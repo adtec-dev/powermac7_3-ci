@@ -51,6 +51,41 @@ for c in /*.core; do
 	kdump -f /var/tmp/kt | grep -E 'NAMI|mmap|PSIG|SIG' | tail -120
 done
 EOF
+[ -z "$REAL" ] || {
+	# for the real machine: reach it over the network, keep the logs, and
+	# go back to the firmware after 20 minutes unless there is a /stay
+	cat >> "$R/etc/rc.conf" <<'EOF'
+dhcpcd=YES
+sshd=YES
+powerd=YES
+EOF
+	sed 's/^duid$/clientid/' "$D/etc/dhcpcd.conf" > "$R/etc/dhcpcd.conf"
+	{
+		echo 'PermitRootLogin prohibit-password'
+		cat "$D/etc/ssh/sshd_config"
+	} > "$R/etc/ssh/sshd_config"
+	mkdir -p "$R/root/.ssh"
+	# room for a key, which is written over this line in the image
+	printf '#G5KEY%01017d\n' 0 > "$R/root/.ssh/authorized_keys"
+	mv "$R/etc/rc.local" "$R/etc/rc.tests"
+	cat > "$R/etc/rc.local" <<'EOF'
+dmesg > /var/log/dmesg.first
+ifconfig -a > /var/log/ifconfig.first
+sync
+sh /etc/rc.tests 2>&1 | tee /var/log/tests.log
+sync
+(
+	n=0
+	while [ $n -lt 120 ]; do
+		{ date; envstat; } >> /var/log/envstat.log 2>&1
+		sync
+		sleep 10
+		n=$((n + 1))
+	done
+	[ -e /stay ] || shutdown -r now
+) &
+EOF
+}
 {
 	sed -e 's/ size=[0-9]*//' -e 's/ sha256=[0-9a-f]*//' "$D/METALOG.sanitised"
 	echo './kern type=dir uname=root gname=wheel mode=0755'
@@ -59,6 +94,11 @@ EOF
 	for f in jmp t_setjmp t_sigstack t_threadjmp; do
 		echo "./$f type=file uname=root gname=wheel mode=0755"
 	done
+	[ -z "$REAL" ] || {
+		echo './etc/rc.tests type=file uname=root gname=wheel mode=0644'
+		echo './root/.ssh type=dir uname=root gname=wheel mode=0700'
+		echo './root/.ssh/authorized_keys type=file uname=root gname=wheel mode=0600'
+	}
 	(cd "$D" && TOOL_MKNOD=$T/bin/nbmknod sh dev/MAKEDEV -s all) |
 	    sed -e 's|^\.|./dev|'
 } > "$X/spec"
@@ -77,3 +117,4 @@ python3 "$HERE/apm.py" "$OUT"
 dd if="$X/hfs.img" of="$OUT" bs=512 seek=64 conv=notrunc,sparse status=none
 dd if="$X/root.img" of="$OUT" bs=512 seek=262208 conv=notrunc,sparse status=none
 ls -ls "$OUT"
+[ -z "$REAL" ] || gzip -1 -c "$X/root.img" > "$REAL"

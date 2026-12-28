@@ -3,6 +3,11 @@ name: boot
 # Boot what the last good runs of the other two workflows built.
 on:
   workflow_dispatch:
+    inputs:
+      real:
+        description: make a root for the real machine, and keep it
+        type: boolean
+        default: false
   workflow_run:
     workflows: [build, netbsd]
     types: [completed]
@@ -86,7 +91,8 @@ jobs:
               /home/runner/w/tools/bin/powerpc64--netbsd-objdump -dr $f.o
           done
           echo WARN-END
-          sh scripts/mkdisk.sh u/destdir u/tools u in/kernel/netbsd \
+          REAL=${{ inputs.real && 'root.img.gz' || '' }} \
+              sh scripts/mkdisk.sh u/destdir u/tools u in/kernel/netbsd \
               in/kernel/ofwboot.xcf g5.img
       - name: boot
         id: boot
@@ -95,6 +101,21 @@ jobs:
           chmod +x in/qemu/build/qemu-system-ppc64
           python3 scripts/boot.py in/qemu/build/qemu-system-ppc64 \
               in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img 300
+      - name: hash the root for the real machine
+        if: inputs.real
+        run: |
+          cp in/kernel/ofwboot.xcf in/kernel/netbsd .
+          gunzip -c root.img.gz | sha1sum
+          sha1sum ofwboot.xcf netbsd
+      - uses: actions/upload-artifact@v4
+        if: inputs.real
+        with:
+          name: real-root
+          path: |
+            root.img.gz
+            ofwboot.xcf
+          compression-level: 0
+          retention-days: 7
       - name: again with the sanitizers
         # slow, and only of use when QEMU itself went wrong
         if: failure() && steps.boot.outputs.qemu-died == 'yes'
