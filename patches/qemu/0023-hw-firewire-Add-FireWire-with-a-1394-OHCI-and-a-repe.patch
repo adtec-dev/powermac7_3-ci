@@ -1,0 +1,2763 @@
+From b0cdcd859603271af6702b64dfced0f858cb2d96 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:38:32 +0900
+Subject: [PATCH 23/26] hw/firewire: Add FireWire, with a 1394 OHCI and a
+ repeater
+
+The PHYs make up the bus.  They are cabled to each other with properties
+of the devices, and a bus reset gives them their node IDs and sends their
+self-ID packets to the links.
+
+The controller has the registers of the 1394 Open Host Controller
+Interface Specification 1.1, but does not run its DMA contexts yet, other
+than to receive the self-ID packets.
+
+The repeater is a node that is only a PHY, such as the hub in a display.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/Kconfig                     |    1 +
+ hw/firewire/Kconfig            |    9 +
+ hw/firewire/firewire.c         |  841 +++++++++++++++++++++++
+ hw/firewire/meson.build        |    9 +
+ hw/firewire/ohci1394.c         | 1180 ++++++++++++++++++++++++++++++++
+ hw/firewire/ohci1394.h         |  246 +++++++
+ hw/firewire/repeater.c         |  121 ++++
+ hw/firewire/trace-events       |   14 +
+ hw/firewire/trace.h            |    2 +
+ hw/meson.build                 |    1 +
+ include/hw/firewire/firewire.h |  194 ++++++
+ include/hw/pci/pci_ids.h       |    1 +
+ meson.build                    |    1 +
+ 13 files changed, 2620 insertions(+)
+ create mode 100644 hw/firewire/Kconfig
+ create mode 100644 hw/firewire/firewire.c
+ create mode 100644 hw/firewire/meson.build
+ create mode 100644 hw/firewire/ohci1394.c
+ create mode 100644 hw/firewire/ohci1394.h
+ create mode 100644 hw/firewire/repeater.c
+ create mode 100644 hw/firewire/trace-events
+ create mode 100644 hw/firewire/trace.h
+ create mode 100644 include/hw/firewire/firewire.h
+
+diff --git a/hw/Kconfig b/hw/Kconfig
+index c92ca2b1..ed0d32fc 100644
+--- a/hw/Kconfig
++++ b/hw/Kconfig
+@@ -8,6 +8,7 @@ source char/Kconfig
+ source core/Kconfig
+ source display/Kconfig
+ source dma/Kconfig
++source firewire/Kconfig
+ source fsi/Kconfig
+ source gpio/Kconfig
+ source hyperv/Kconfig
+diff --git a/hw/firewire/Kconfig b/hw/firewire/Kconfig
+new file mode 100644
+index 00000000..48d15c2c
+--- /dev/null
++++ b/hw/firewire/Kconfig
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++config FIREWIRE
++    bool
++
++config OHCI1394
++    bool
++    depends on PCI
++    select FIREWIRE
+diff --git a/hw/firewire/firewire.c b/hw/firewire/firewire.c
+new file mode 100644
+index 00000000..84cf52a9
+--- /dev/null
++++ b/hw/firewire/firewire.c
+@@ -0,0 +1,841 @@
++/*
++ * IEEE 1394 (FireWire) bus and PHY
++ *
++ * IEEE 1394 itself is not freely available.  The registers of the PHY are
++ * those in the data sheet of the TSB81BA3E (Texas Instruments SLLS783C), and
++ * the formats of the PHY packets are those that Linux has in
++ * drivers/firewire/phy-packet-definitions.h.  Which PHY the Power Mac G5 has
++ * is not known, but it does have three ports, S800 and power class 4.
++ *
++ * Not modelled: PHY packets for remote access, remote commands and resume, as
++ * their format is in none of the documents above, the states suspend and
++ * standby, and time spent on the wire other than for a bus reset.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/firewire/firewire.h"
++#include "trace.h"
++
++/*
++ * SLLS783C table 5, IBR and ISBR: 166us for a long bus reset, 1.3us for a short
++ * one.  The time for the tree-ID and the self-ID that follow is a guess.
++ */
++#define FW_LONG_RESET_NS    166000
++#define FW_SHORT_RESET_NS   1300
++#define FW_IDENTIFY_NS      20000
++
++#define FW_GAP_COUNT_RESET  0x3f
++
++/* Register 1 */
++#define PHY1_RHB            0x80
++#define PHY1_IBR            0x40
++#define PHY1_GAP_COUNT      0x3f
++/* Register 4 */
++#define PHY4_LCTRL          0x80
++#define PHY4_CONTENDER      0x40
++#define PHY4_POWER_CLASS    0x07
++/* Register 5 */
++#define PHY5_ISBR           0x40
++#define PHY5_CPSI           0x10
++#define PHY5_PEI            0x04
++#define PHY5_STATUS         0x3c        /* CTOI, CPSI, STOI and PEI */
++#define PHY5_ENABLE         0x83        /* WDIE, EAA and EMC */
++/* Port status page, register 8 */
++#define PORT8_IDLE          0xf0        /* both line states are Z */
++#define PORT8_CHILD         0x08
++#define PORT8_CONNECTED     0x04
++#define PORT8_RXOK          0x02
++#define PORT8_DISABLED      0x01
++/* Register 9 */
++#define PORT9_PIE           0x10
++#define PORT9_DISSCRM       0x02
++/* Register 10 */
++#define PORT10_CONNECTED    0x80
++#define PORT10_LPP          0x08
++/* Register 11 */
++#define PORT11_BETA         0x08
++
++#define SELF_ID_PACKET      (2u << 30)
++#define SELF_ID_EXTENDED    (1u << 23)
++#define SELF_ID_LINK        (1u << 22)
++#define SELF_ID_CONTENDER   (1u << 11)
++#define SELF_ID_INITIATED   (1u << 1)
++#define SELF_ID_MORE        (1u << 0)
++
++enum {
++    PORT_NOT_PRESENT,
++    PORT_NOT_CONNECTED,
++    PORT_PARENT,
++    PORT_CHILD,
++};
++
++static const uint8_t vendor_page[8] = {
++    /* 1394b-2002, reserved, vendor and product */
++    0x02, 0x00, 0x08, 0x00, 0x28, 0x83, 0x13, 0x07,
++};
++
++/* The PHY at the other end, if both ends are enabled */
++static FwPhy *fw_peer(FwPhy *phy, unsigned int port)
++{
++    FwPort *p = &phy->ports[port];
++
++    if (!p->peer || p->disabled || p->peer->ports[p->peer_port].disabled) {
++        return NULL;
++    }
++    return p->peer;
++}
++
++/*
++ * Bring the PHYs into the order in which they send their self-ID packets: a
++ * node comes after its children, and those in the order of the ports.  There
++ * can be no loop, and no more than FW_MAX_NODES, see fw_phy_connect().
++ */
++static unsigned int fw_collect(FwPhy *phy, unsigned int parent_port,
++                               FwPhy **nodes, unsigned int num)
++{
++    unsigned int i;
++
++    for (i = 0; i < phy->num_ports; i++) {
++        FwPhy *peer = i == parent_port ? NULL : fw_peer(phy, i);
++
++        if (peer) {
++            num = fw_collect(peer, phy->ports[i].peer_port, nodes, num);
++        }
++    }
++    phy->parent_port = parent_port;
++    nodes[num] = phy;
++    return num + 1;
++}
++
++/* As above, for what does not change which node is the root */
++static unsigned int fw_nodes(FwPhy *phy, unsigned int from, FwPhy **nodes,
++                             unsigned int num)
++{
++    unsigned int i;
++
++    for (i = 0; i < phy->num_ports; i++) {
++        FwPhy *peer = i == from ? NULL : fw_peer(phy, i);
++
++        if (peer) {
++            num = fw_nodes(peer, phy->ports[i].peer_port, nodes, num);
++        }
++    }
++    nodes[num] = phy;
++    return num + 1;
++}
++
++typedef bool FwVisitFn(FwPhy *phy, unsigned int speed, void *opaque);
++
++/* What a port runs at: it needs a peer to run at all */
++static unsigned int fw_port_speed(FwPhy *phy, unsigned int port)
++{
++    FwPort *p = &phy->ports[port];
++    FwPhy *peer = fw_peer(phy, port);
++
++    return peer ? MIN(p->max_speed, peer->ports[p->peer_port].max_speed) : 0;
++}
++
++/*
++ * Visit all other nodes with the speed that the path to them allows, until
++ * the function returns true
++ */
++static bool fw_visit(FwPhy *phy, unsigned int from, unsigned int speed,
++                     FwVisitFn *fn, void *opaque)
++{
++    unsigned int i;
++
++    for (i = 0; i < phy->num_ports; i++) {
++        FwPhy *peer = i == from ? NULL : fw_peer(phy, i);
++        unsigned int peer_speed;
++
++        if (!peer) {
++            continue;
++        }
++        peer_speed = MIN(speed, fw_port_speed(phy, i));
++        if (fn(peer, peer_speed, opaque) ||
++            fw_visit(peer, phy->ports[i].peer_port, peer_speed, fn, opaque)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool fw_visit_others(FwPhy *phy, FwVisitFn *fn, void *opaque)
++{
++    return fw_visit(phy, phy->num_ports, phy->speed, fn, opaque);
++}
++
++static unsigned int fw_port_status(FwPhy *phy, unsigned int port)
++{
++    if (port >= phy->num_ports) {
++        return PORT_NOT_PRESENT;
++    }
++    if (!fw_peer(phy, port)) {
++        return PORT_NOT_CONNECTED;
++    }
++    return port == phy->parent_port ? PORT_PARENT : PORT_CHILD;
++}
++
++/* Returns the number of quadlets */
++static unsigned int fw_self_id(FwPhy *phy, uint32_t *packets)
++{
++    uint32_t id = SELF_ID_PACKET | phy->id << 24;
++    unsigned int num = 1 + DIV_ROUND_UP(MAX(phy->num_ports, 3) - 3, 8);
++    uint32_t packet[4] = { };
++    unsigned int i;
++
++    packet[0] = id | phy->gap_count << 16 | phy->speed << 14 |
++                phy->bridge << 12 | phy->power_class << 8;
++    if (phy->link && phy->link_on && phy->link_control) {
++        packet[0] |= SELF_ID_LINK;
++    }
++    if (phy->contender) {
++        packet[0] |= SELF_ID_CONTENDER;
++    }
++    if (phy->initiated_reset) {
++        packet[0] |= SELF_ID_INITIATED;
++    }
++    for (i = 1; i < num; i++) {
++        packet[i] = id | SELF_ID_EXTENDED | (i - 1) << 20;
++    }
++    for (i = 0; i < phy->num_ports; i++) {
++        /* Three ports in the first packet and eight in each of the others */
++        packet[(i + 5) / 8] |= fw_port_status(phy, i) << (16 - (i + 5) % 8 * 2);
++    }
++    for (i = 0; i < num; i++) {
++        if (i + 1 < num) {
++            packet[i] |= SELF_ID_MORE;
++        }
++        packets[i * 2] = packet[i];
++        packets[i * 2 + 1] = ~packet[i];
++    }
++    return num * 2;
++}
++
++/*
++ * The node that holds off longest becomes the root.  Without a holdoff that is
++ * a matter of timing.  Keep the root there is, but prefer a node with a link:
++ * the K2 is the root of a real machine, and its display is not.
++ */
++static FwPhy *fw_find_root(FwPhy *phy, FwPhy **nodes, unsigned int num)
++{
++    FwPhy *root = NULL;
++    unsigned int i;
++
++    for (i = 0; i < num; i++) {
++        if (nodes[i]->root_holdoff) {
++            return nodes[i];
++        }
++        if (nodes[i]->link && (!root || nodes[i]->root)) {
++            root = nodes[i];
++        }
++    }
++    return root ?: phy;
++}
++
++static void fw_reset_done(void *opaque)
++{
++    FwPhy *phy = opaque;
++    FwPhy *nodes[FW_MAX_NODES];
++    g_autofree uint32_t *packets = NULL;
++    unsigned int num_packets = 0;
++    unsigned int num;
++    unsigned int i;
++    FwPhy *root;
++
++    if (!phy->in_reset) {
++        return;
++    }
++    num = fw_nodes(phy, phy->num_ports, nodes, 0);
++    root = fw_find_root(phy, nodes, num);
++    num = fw_collect(root, root->num_ports, nodes, 0);
++
++    packets = g_new(uint32_t, FW_MAX_SELF_ID);
++    for (i = 0; i < num; i++) {
++        nodes[i]->id = i;
++        nodes[i]->root = nodes[i] == root;
++        nodes[i]->in_reset = false;
++        num_packets += fw_self_id(nodes[i], packets + num_packets);
++    }
++    trace_firewire_self_id(num, num_packets);
++    for (i = 0; i < num; i++) {
++        if (nodes[i]->link && nodes[i]->link_on) {
++            nodes[i]->link->self_id(nodes[i]->opaque, packets, num_packets);
++        }
++    }
++}
++
++static void fw_start_reset(FwPhy *phy, int64_t duration)
++{
++    FwPhy *nodes[FW_MAX_NODES];
++    unsigned int num = fw_nodes(phy, phy->num_ports, nodes, 0);
++    unsigned int i;
++
++    trace_firewire_bus_reset(num);
++    for (i = 0; i < num; i++) {
++        FwPhy *node = nodes[i];
++
++        /* SLLS783C table 5, Gap_Count: a value lasts for one bus reset */
++        if (!node->gap_count_set) {
++            node->gap_count = FW_GAP_COUNT_RESET;
++        }
++        node->gap_count_set = false;
++        node->in_reset = true;
++        node->initiated_reset = node == phy;
++        if (node->link && node->link_on) {
++            node->link->bus_reset(node->opaque);
++        }
++    }
++    timer_mod(phy->reset_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++              duration + FW_IDENTIFY_NS);
++}
++
++static void fw_initiate_reset(FwPhy *phy, int64_t duration)
++{
++    if (!phy->in_reset) {
++        fw_start_reset(phy, duration);
++    }
++}
++
++static void fw_phy_set_defaults(FwPhy *phy)
++{
++    unsigned int i;
++
++    phy->gap_count = FW_GAP_COUNT_RESET;
++    phy->gap_count_set = false;
++    phy->power_class = phy->default_power_class;
++    phy->int_control = PHY5_CPSI;
++    phy->bridge = 0;
++    phy->page_select = 0;
++    phy->root_holdoff = false;
++    phy->link_control = true;
++    phy->contender = false;
++    for (i = 0; i < phy->num_ports; i++) {
++        phy->ports[i].control = 0;
++        phy->ports[i].max_speed = phy->speed;
++        phy->ports[i].disabled = false;
++        phy->ports[i].hard_disabled = false;
++    }
++}
++
++/* The reset signal of the PHY, or its software equivalent */
++void fw_phy_reset(FwPhy *phy)
++{
++    fw_phy_set_defaults(phy);
++    fw_start_reset(phy, FW_LONG_RESET_NS);
++}
++
++void fw_phy_init(FwPhy *phy, const FwLinkOps *link, void *opaque,
++                 unsigned int num_ports, unsigned int speed,
++                 unsigned int power_class)
++{
++    assert(num_ports <= FW_MAX_PORTS);
++    phy->link = link;
++    phy->opaque = opaque;
++    phy->num_ports = num_ports;
++    phy->parent_port = num_ports;
++    phy->speed = speed;
++    phy->default_power_class = power_class;
++    phy->reset_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fw_reset_done, phy);
++    fw_phy_set_defaults(phy);
++}
++
++bool fw_phy_connect(FwPhy *phy, unsigned int port, Object *peer,
++                    unsigned int peer_port, Error **errp)
++{
++    FwPhy *nodes[FW_MAX_NODES];
++    FwPhy *other = FIREWIRE_NODE_GET_CLASS(peer)->get_phy(peer);
++    unsigned int num;
++    unsigned int i;
++
++    if (!other->reset_timer) {
++        error_setg(errp, "the peer has to be created first");
++        return false;
++    }
++    if (port >= phy->num_ports || peer_port >= other->num_ports) {
++        error_setg(errp, "no such port, there are %u here and %u at the peer",
++                   phy->num_ports, other->num_ports);
++        return false;
++    }
++    if (phy->ports[port].peer || other->ports[peer_port].peer) {
++        error_setg(errp, "the port is in use");
++        return false;
++    }
++    num = fw_nodes(other, other->num_ports, nodes, 0);
++    for (i = 0; i < num; i++) {
++        if (nodes[i] == phy) {
++            error_setg(errp, "the bus must not have a loop");
++            return false;
++        }
++    }
++    if (num + fw_nodes(phy, phy->num_ports, nodes, 0) > FW_MAX_NODES) {
++        error_setg(errp, "no more than %d nodes fit on a bus", FW_MAX_NODES);
++        return false;
++    }
++    phy->ports[port].peer = other;
++    phy->ports[port].peer_port = peer_port;
++    other->ports[peer_port].peer = phy;
++    other->ports[peer_port].peer_port = port;
++    return true;
++}
++
++/* SLLS783C, LPS: the PHY starts a bus reset once the link is back */
++void fw_phy_set_link_on(FwPhy *phy, bool on)
++{
++    bool was_on = phy->link_on;
++
++    phy->link_on = on;
++    if (on && !was_on) {
++        fw_start_reset(phy, FW_LONG_RESET_NS);
++    }
++}
++
++static uint8_t fw_port_read(FwPhy *phy, unsigned int reg)
++{
++    unsigned int port = phy->page_select & 0xf;
++    unsigned int status = fw_port_status(phy, port);
++    unsigned int speed;
++    uint8_t val = 0;
++
++    if (status == PORT_NOT_PRESENT) {
++        return 0;
++    }
++    speed = fw_port_speed(phy, port);
++    switch (reg) {
++    case 8:
++        val = PORT8_IDLE;
++        if (status != PORT_PARENT) {
++            val |= PORT8_CHILD;
++        }
++        if (phy->ports[port].peer && !phy->ports[port].hard_disabled) {
++            val |= PORT8_CONNECTED;
++        }
++        if (status != PORT_NOT_CONNECTED) {
++            val |= PORT8_RXOK;
++        }
++        if (phy->ports[port].disabled) {
++            val |= PORT8_DISABLED;
++        }
++        break;
++    case 9:
++        val = speed << 5 | phy->ports[port].control;
++        break;
++    case 10:
++        val = phy->ports[port].max_speed << 4 | PORT10_LPP | phy->speed;
++        if (phy->ports[port].peer) {
++            val |= PORT10_CONNECTED;
++        }
++        break;
++    case 11:
++        val = speed > FW_SPEED_S400 ? PORT11_BETA : 0;
++        break;
++    case 13:
++        val = phy->ports[port].hard_disabled;
++        break;
++    }
++    return val;
++}
++
++/* The fastest of the nodes that are not capable of 1394b */
++static bool fw_legacy_speed(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    unsigned int *max = opaque;
++
++    if (phy->speed <= FW_SPEED_S400) {
++        *max = MAX(*max, phy->speed);
++    }
++    return false;
++}
++
++uint8_t fw_phy_read(FwPhy *phy, unsigned int reg)
++{
++    unsigned int page = phy->page_select >> 5;
++    unsigned int speed = 0;
++
++    switch (reg) {
++    case 0:
++        return phy->id << 2 | phy->root << 1 | 1 /* cable power is there */;
++    case 1:
++        return (phy->root_holdoff ? PHY1_RHB : 0) | phy->gap_count;
++    case 2:
++        return 7 << 5 | phy->num_ports;
++    case 3:
++        /* The speed of a 1394b PHY is in the port status page */
++        return (phy->speed > FW_SPEED_S400 ? 7 : phy->speed) << 5 | 2;
++    case 4:
++        return (phy->link_control ? PHY4_LCTRL : 0) |
++               (phy->contender ? PHY4_CONTENDER : 0) | phy->power_class;
++    case 5:
++        return phy->int_control;
++    case 6:
++        fw_visit_others(phy, fw_legacy_speed, &speed);
++        /* The link does 1394b if the PHY does */
++        return speed << 5 | (phy->speed > FW_SPEED_S400) << 4 |
++               phy->bridge << 2;
++    case 7:
++        return phy->page_select;
++    default:
++        if (page == 0) {
++            return fw_port_read(phy, reg);
++        }
++        return page == 1 ? vendor_page[reg & 7] : 0;
++    }
++}
++
++static void fw_port_event(FwPhy *phy, unsigned int port)
++{
++    if (phy->ports[port].control & PORT9_PIE) {
++        phy->int_control |= PHY5_PEI;
++        if (phy->link && phy->link_on) {
++            phy->link->phy_event(phy->opaque);
++        }
++    }
++}
++
++static void fw_port_disable(FwPhy *phy, unsigned int port, bool disable)
++{
++    FwPort *p = &phy->ports[port];
++    FwPhy *peer = fw_peer(phy, port);
++
++    if (p->disabled == disable) {
++        return;
++    }
++    p->disabled = disable;
++    fw_port_event(phy, port);
++    if (peer) {
++        /* It is on a bus of its own from now on */
++        fw_start_reset(peer, FW_LONG_RESET_NS);
++        fw_port_event(peer, p->peer_port);
++    } else {
++        peer = fw_peer(phy, port);
++    }
++    if (peer) {
++        fw_start_reset(phy, FW_LONG_RESET_NS);
++    }
++}
++
++static void fw_port_write(FwPhy *phy, unsigned int reg, uint8_t val)
++{
++    unsigned int port = phy->page_select & 0xf;
++
++    if (port >= phy->num_ports) {
++        return;
++    }
++    switch (reg) {
++    case 8:
++        fw_port_disable(phy, port, val & PORT8_DISABLED);
++        break;
++    case 9:
++        phy->ports[port].control = val & (PORT9_PIE | PORT9_DISSCRM);
++        break;
++    case 10:
++        phy->ports[port].max_speed = MIN(val >> 4 & 7, phy->speed);
++        break;
++    case 13:
++        /* Has no effect unless the port is disabled */
++        phy->ports[port].hard_disabled = phy->ports[port].disabled && val & 1;
++        break;
++    }
++}
++
++void fw_phy_write(FwPhy *phy, unsigned int reg, uint8_t val)
++{
++    trace_firewire_phy_write(reg, val);
++    switch (reg) {
++    case 1:
++        phy->root_holdoff = val & PHY1_RHB;
++        phy->gap_count = val & PHY1_GAP_COUNT;
++        phy->gap_count_set = true;
++        if (val & PHY1_IBR) {
++            fw_initiate_reset(phy, FW_LONG_RESET_NS);
++        }
++        break;
++    case 4:
++        phy->link_control = val & PHY4_LCTRL;
++        phy->contender = val & PHY4_CONTENDER;
++        phy->power_class = val & PHY4_POWER_CLASS;
++        break;
++    case 5:
++        phy->int_control = (phy->int_control & PHY5_STATUS & ~val) |
++                           (val & PHY5_ENABLE);
++        if (val & PHY5_ISBR) {
++            fw_initiate_reset(phy, FW_SHORT_RESET_NS);
++        }
++        break;
++    case 6:
++        phy->bridge = val >> 2 & 3;
++        break;
++    case 7:
++        phy->page_select = val & 0xef;
++        break;
++    case 8 ... 15:
++        if (phy->page_select >> 5 == 0) {
++            fw_port_write(phy, reg, val);
++        } else if (phy->page_select >> 5 == 7 && reg == 14 && val & 0x80) {
++            /* Table 11, SWR */
++            fw_phy_reset(phy);
++        }
++        break;
++    }
++}
++
++typedef struct FwSend {
++    const FwPacket *packet;
++    FwPacket *response;
++    FwPhy *responder;
++    int ack;
++} FwSend;
++
++static bool fw_deliver_async(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    FwSend *send = opaque;
++    unsigned int id = send->packet->header[0] >> 16 & 0x3f;
++
++    if (id != phy->id && id != FW_NODE_BROADCAST) {
++        return false;
++    }
++    if (phy->link && phy->link_on && send->packet->speed <= speed) {
++        send->ack = phy->link->receive(phy->opaque, send->packet,
++                                       send->response);
++        send->responder = phy;
++    }
++    return id != FW_NODE_BROADCAST;
++}
++
++int fw_send_async(FwPhy *phy, const FwPacket *packet, FwPacket *response,
++                  FwPhy **responder)
++{
++    FwSend send = { .packet = packet, .response = response,
++                    .ack = FW_ACK_NONE };
++
++    response->header_len = 0;
++    if (phy->in_reset) {
++        return FW_ACK_NONE;
++    }
++    fw_visit_others(phy, fw_deliver_async, &send);
++    trace_firewire_async(phy->id, packet->header[0], packet->header[1],
++                         packet->header[2], send.ack);
++    if ((packet->header[0] >> 16 & 0x3f) == FW_NODE_BROADCAST) {
++        response->header_len = 0;
++        return FW_ACK_COMPLETE;
++    }
++    *responder = send.responder;
++    return send.ack;
++}
++
++void fw_send_response(FwPhy *responder, const FwPacket *response)
++{
++    g_autofree FwPacket *none = g_new(FwPacket, 1);
++    FwPhy *ignored;
++    int ack = fw_send_async(responder, response, none, &ignored);
++
++    responder->link->response_sent(responder->opaque, response, ack);
++}
++
++static bool fw_deliver_stream(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    const FwPacket *packet = opaque;
++
++    if (phy->link && phy->link_on && packet->speed <= speed) {
++        phy->link->receive_stream(phy->opaque, packet);
++    }
++    return false;
++}
++
++void fw_send_stream(FwPhy *phy, const FwPacket *packet)
++{
++    if (!phy->in_reset) {
++        fw_visit_others(phy, fw_deliver_stream, (void *)packet);
++    }
++}
++
++static bool fw_deliver_phy(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    if (phy->link && phy->link_on) {
++        phy->link->receive_phy(phy->opaque, opaque);
++    }
++    return false;
++}
++
++/* What a PHY does with a packet that is for the PHYs, its own included */
++static bool fw_phy_config(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    const uint32_t *packet = opaque;
++
++    if (packet[0] & 1u << 23) {
++        phy->root_holdoff = phy->id == (packet[0] >> 24 & 0x3f);
++    }
++    if (packet[0] & 1u << 22) {
++        phy->gap_count = packet[0] >> 16 & 0x3f;
++        phy->gap_count_set = true;
++    }
++    return false;
++}
++
++static bool fw_phy_ping(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    const uint32_t *packet = opaque;
++    uint32_t reply[8];
++    unsigned int num;
++    unsigned int i;
++
++    if (phy->id != packet[0] >> 24) {
++        return false;
++    }
++    num = fw_self_id(phy, reply);
++    for (i = 0; i < num; i += 2) {
++        fw_visit_others(phy, fw_deliver_phy, reply + i);
++    }
++    return true;
++}
++
++void fw_send_phy(FwPhy *phy, const uint32_t *packet)
++{
++    void *opaque = (void *)packet;
++
++    if (phy->in_reset) {
++        return;
++    }
++    fw_visit_others(phy, fw_deliver_phy, opaque);
++    if (packet[1] != ~packet[0] || packet[0] >> 30) {
++        /* A link-on packet has nothing to do, as no link can wake up */
++        return;
++    }
++    if (packet[0] & 3u << 22) {
++        fw_phy_config(phy, 0, opaque);
++        fw_visit_others(phy, fw_phy_config, opaque);
++    } else if (!(packet[0] & 0xffffff)) {
++        fw_visit_others(phy, fw_phy_ping, opaque);
++    }
++}
++
++typedef struct FwCycleStart {
++    const FwCycleTimer *timer;
++    int64_t cycle;
++} FwCycleStart;
++
++static bool fw_deliver_cycle_start(FwPhy *phy, unsigned int speed,
++                                   void *opaque)
++{
++    FwCycleStart *start = opaque;
++
++    if (phy->link && phy->link_on) {
++        phy->link->cycle_start(phy->opaque, start->timer, start->cycle);
++    }
++    return false;
++}
++
++void fw_send_cycle_start(FwPhy *phy, const FwCycleTimer *timer, int64_t cycle)
++{
++    FwCycleStart start = { timer, cycle };
++
++    fw_visit_others(phy, fw_deliver_cycle_start, &start);
++}
++
++static bool fw_is_cycle_master(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    return phy->root && !phy->in_reset && phy->link && phy->link_on &&
++           phy->link->is_cycle_master(phy->opaque);
++}
++
++bool fw_has_cycle_master(FwPhy *phy)
++{
++    return fw_is_cycle_master(phy, 0, NULL) ||
++           fw_visit_others(phy, fw_is_cycle_master, NULL);
++}
++
++static bool fw_node_wants_cycles(FwPhy *phy, unsigned int speed, void *opaque)
++{
++    return phy->link && phy->link_on && phy->link->wants_cycles(phy->opaque);
++}
++
++/* Whether any other node does */
++bool fw_wants_cycles(FwPhy *phy)
++{
++    return fw_visit_others(phy, fw_node_wants_cycles, NULL);
++}
++
++static bool fw_node_cycles_changed(FwPhy *phy, unsigned int speed,
++                                   void *opaque)
++{
++    if (phy->root && phy->link && phy->link_on) {
++        phy->link->cycles_changed(phy->opaque);
++    }
++    return phy->root;
++}
++
++void fw_cycles_changed(FwPhy *phy)
++{
++    if (!phy->root) {
++        fw_visit_others(phy, fw_node_cycles_changed, NULL);
++    }
++}
++
++static bool fw_phy_post_load(void *opaque, int version_id, Error **errp)
++{
++    FwPhy *phy = opaque;
++
++    if (phy->id >= FW_MAX_NODES || phy->parent_port > phy->num_ports ||
++        phy->gap_count > PHY1_GAP_COUNT || phy->bridge > 3 ||
++        phy->power_class > PHY4_POWER_CLASS) {
++        error_setg(errp, "bad state of the FireWire PHY");
++        return false;
++    }
++    return true;
++}
++
++static const VMStateDescription vmstate_fw_port = {
++    .name = "firewire-port",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(control, FwPort),
++        VMSTATE_UINT8(max_speed, FwPort),
++        VMSTATE_BOOL(disabled, FwPort),
++        VMSTATE_BOOL(hard_disabled, FwPort),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++const VMStateDescription vmstate_fw_phy = {
++    .name = "firewire-phy",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load_errp = fw_phy_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_ARRAY(ports, FwPhy, FW_MAX_PORTS, 1, vmstate_fw_port,
++                             FwPort),
++        VMSTATE_TIMER_PTR(reset_timer, FwPhy),
++        VMSTATE_UINT8(id, FwPhy),
++        VMSTATE_UINT8(parent_port, FwPhy),
++        VMSTATE_UINT8(gap_count, FwPhy),
++        VMSTATE_UINT8(power_class, FwPhy),
++        VMSTATE_UINT8(int_control, FwPhy),
++        VMSTATE_UINT8(bridge, FwPhy),
++        VMSTATE_UINT8(page_select, FwPhy),
++        VMSTATE_BOOL(root, FwPhy),
++        VMSTATE_BOOL(root_holdoff, FwPhy),
++        VMSTATE_BOOL(gap_count_set, FwPhy),
++        VMSTATE_BOOL(link_on, FwPhy),
++        VMSTATE_BOOL(link_control, FwPhy),
++        VMSTATE_BOOL(contender, FwPhy),
++        VMSTATE_BOOL(in_reset, FwPhy),
++        VMSTATE_BOOL(initiated_reset, FwPhy),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const TypeInfo firewire_types[] = {
++    {
++        .name       = TYPE_FIREWIRE_NODE,
++        .parent     = TYPE_INTERFACE,
++        .class_size = sizeof(FirewireNodeClass),
++    },
++};
++
++DEFINE_TYPES(firewire_types)
+diff --git a/hw/firewire/meson.build b/hw/firewire/meson.build
+new file mode 100644
+index 00000000..7cb6f060
+--- /dev/null
++++ b/hw/firewire/meson.build
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++system_ss.add(when: 'CONFIG_FIREWIRE', if_true: files(
++  'firewire.c',
++  'repeater.c',
++))
++system_ss.add(when: 'CONFIG_OHCI1394', if_true: files(
++  'ohci1394.c',
++))
+diff --git a/hw/firewire/ohci1394.c b/hw/firewire/ohci1394.c
+new file mode 100644
+index 00000000..f9e12099
+--- /dev/null
++++ b/hw/firewire/ohci1394.c
+@@ -0,0 +1,1180 @@
++/*
++ * 1394 Open Host Controller
++ *
++ * This is the FireWire controller in Apple's K2.  The numbers in the comments
++ * are clauses of the 1394 Open Host Controller Interface Specification,
++ * Release 1.1.
++ *
++ * Transfers take no time, so there are no FIFOs that could overrun or
++ * underrun, no cycle is too long, and nothing is gained from retrying a packet
++ * that was answered with a busy acknowledge.
++ *
++ * Optional parts that are missing: the GUID ROM, dual-phase retry, an external
++ * source for the cycles, PCI power management (and with it the tardy
++ * acknowledge) and the PCI global swap.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qemu/host-utils.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/pci_ids.h"
++#include "ohci1394.h"
++#include "trace.h"
++
++/* 1.1, without a GUID ROM */
++#define OHCI1394_VERSION        0x00010010
++
++#define OHCI1394_MMIO_SIZE      0x1000
++
++/* The self ID buffer has 2 KB */
++#define SELF_ID_MAX_QUADS       512
++#define SELF_ID_ERROR           (1u << 31)
++
++/* 5.5.4: 4096 bytes, which is 2 << 11, at S800 */
++#define BUS_OPTIONS_RESET       (11 << 12 | FW_SPEED_S800)
++#define BUS_ID                  0x31333934      /* 5.5.3: "1394" */
++
++/* 5.8 */
++#define BUS_MANAGER_ID_RESET    0x3f
++#define BANDWIDTH_RESET         0x1333
++#define BANDWIDTH_MASK          0x1fff
++
++#define CSR_CONTROL_DONE        (1u << 31)
++#define FILTER_ALL              (1ull << 63)
++
++#define PHY_CONTROL_DONE        (1u << 31)
++#define PHY_CONTROL_READ        (1u << 15)
++#define PHY_CONTROL_WRITE       (1u << 14)
++
++/* 6.1 */
++#define INT_EVENTS              0x27ff83ff
++#define INT_NOT_LATCHED         (INT_ISOCH_TX | INT_ISOCH_RX)
++
++#define HCC_WRITABLE            (HCC_NO_BYTE_SWAP | HCC_POSTED_WRITE)
++#define LINK_WRITABLE           (LINK_CYCLE_MASTER | LINK_CYCLE_TIMER | \
++                                 LINK_RCV_PHY_PKT | LINK_RCV_SELF_ID)
++
++/* Which of the registers need the clock from the PHY is a guess */
++#define REG_IS_SCLK(addr)       ((addr) == 0x0ec)
++
++bool ohci1394_read_mem(Ohci1394State *s, uint64_t addr, void *buf,
++                       uint32_t len)
++{
++    MemReentrancyGuard *guard = &DEVICE(s)->mem_reentrancy_guard;
++    bool engaged = guard->engaged_in_io;
++    MemTxResult result;
++
++    /* A descriptor may point to our own registers */
++    guard->engaged_in_io = true;
++    result = pci_dma_read(PCI_DEVICE(s), addr, buf, len);
++    guard->engaged_in_io = engaged;
++    return result == MEMTX_OK;
++}
++
++bool ohci1394_write_mem(Ohci1394State *s, uint64_t addr, const void *buf,
++                        uint32_t len)
++{
++    MemReentrancyGuard *guard = &DEVICE(s)->mem_reentrancy_guard;
++    bool engaged = guard->engaged_in_io;
++    MemTxResult result;
++
++    guard->engaged_in_io = true;
++    result = pci_dma_write(PCI_DEVICE(s), addr, buf, len);
++    guard->engaged_in_io = engaged;
++    return result == MEMTX_OK;
++}
++
++/* Descriptors and headers are in little endian order */
++bool ohci1394_read_quads(Ohci1394State *s, uint32_t addr, uint32_t *quads,
++                         unsigned int num)
++{
++    unsigned int i;
++
++    if (!ohci1394_read_mem(s, addr, quads, num * 4)) {
++        return false;
++    }
++    for (i = 0; i < num; i++) {
++        quads[i] = le32_to_cpu(quads[i]);
++    }
++    return true;
++}
++
++bool ohci1394_write_quad(Ohci1394State *s, uint32_t addr, uint32_t val)
++{
++    val = cpu_to_le32(val);
++    return ohci1394_write_mem(s, addr, &val, sizeof(val));
++}
++
++/*
++ * 5.7.1: convert data between the order of the wire and that of the memory.
++ * In little endian order the first byte in memory is the first one on the wire.
++ * The last quadlet has to be padded.
++ */
++void ohci1394_swap_data(Ohci1394State *s, uint8_t *data, unsigned int len)
++{
++    unsigned int i;
++
++    if (s->hc_control & HCC_NO_BYTE_SWAP) {
++        for (i = 0; i < len; i += 4) {
++            stl_be_p(data + i, ldl_le_p(data + i));
++        }
++    }
++}
++
++static uint32_t ohci1394_int_event(Ohci1394State *s)
++{
++    return s->int_event |
++           (s->it_event & s->it_mask ? INT_ISOCH_TX : 0) |
++           (s->ir_event & s->ir_mask ? INT_ISOCH_RX : 0);
++}
++
++static void ohci1394_update_irq(Ohci1394State *s)
++{
++    pci_set_irq(PCI_DEVICE(s), (s->int_mask & INT_MASTER_ENABLE) &&
++                (ohci1394_int_event(s) & s->int_mask));
++}
++
++void ohci1394_raise(Ohci1394State *s, uint32_t events)
++{
++    s->int_event |= events;
++    ohci1394_update_irq(s);
++}
++
++bool ohci1394_link_enabled(Ohci1394State *s)
++{
++    return s->hc_control & HCC_LINK_ENABLE;
++}
++
++unsigned int ohci1394_link_speed(Ohci1394State *s)
++{
++    return MIN(s->bus_options & 7, FW_SPEED_S800);
++}
++
++static uint64_t ohci1394_ticks(Ohci1394State *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (!s->timer.running) {
++        return s->timer.base_ticks;
++    }
++    return s->timer.base_ticks +
++           muldiv64(now - s->timer.base_ns, FW_CYCLE_TIMER_HZ,
++                    NANOSECONDS_PER_SECOND);
++}
++
++/* The number of the cycle, which goes on where the register wraps */
++int64_t ohci1394_cycle(Ohci1394State *s)
++{
++    return ohci1394_ticks(s) / FW_TICKS_PER_CYCLE;
++}
++
++/* 7.1.5.3: three bits of the seconds, and the cycle */
++uint16_t ohci1394_time_stamp(int64_t cycle)
++{
++    return cycle / FW_CYCLES_PER_SEC % 8 << 13 | cycle % FW_CYCLES_PER_SEC;
++}
++
++static uint32_t ohci1394_cycle_timer_read(Ohci1394State *s)
++{
++    uint64_t ticks = ohci1394_ticks(s);
++    uint64_t cycle = ticks / FW_TICKS_PER_CYCLE;
++
++    return (uint32_t)(cycle / FW_CYCLES_PER_SEC % 128) << 25 |
++           cycle % FW_CYCLES_PER_SEC << 12 | ticks % FW_TICKS_PER_CYCLE;
++}
++
++static void ohci1394_cycle_timer_write(Ohci1394State *s, uint32_t val)
++{
++    /* The fields can hold more than they count to */
++    uint64_t count = MIN(val >> 12 & 0x1fff, FW_CYCLES_PER_SEC - 1);
++    uint64_t offset = MIN(val & 0xfff, FW_TICKS_PER_CYCLE - 1);
++    uint64_t cycle = (uint64_t)(val >> 25) * FW_CYCLES_PER_SEC + count;
++
++    s->timer.base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->timer.base_ticks = cycle * FW_TICKS_PER_CYCLE + offset;
++    s->last_cycle = cycle;
++}
++
++static void ohci1394_cycle_timer_enable(Ohci1394State *s, bool enable)
++{
++    uint64_t ticks = ohci1394_ticks(s);
++
++    if (enable != s->timer.running) {
++        s->timer.base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        s->timer.base_ticks = ticks;
++        s->timer.running = enable;
++    }
++}
++
++void ohci1394_context_set_event(Ohci1394Context *ctx, unsigned int event)
++{
++    ctx->control = (ctx->control & ~CTX_EVENT) | event;
++}
++
++/* 6.1, 6.3 and 6.4 */
++void ohci1394_context_interrupt(Ohci1394State *s, Ohci1394Context *ctx)
++{
++    switch (ctx->type) {
++    case CTX_AT_REQUEST:
++        s->int_event |= INT_REQ_TX_COMPLETE;
++        break;
++    case CTX_AT_RESPONSE:
++        s->int_event |= INT_RESP_TX_COMPLETE;
++        break;
++    case CTX_AR_REQUEST:
++        s->int_event |= INT_ARRQ;
++        break;
++    case CTX_AR_RESPONSE:
++        s->int_event |= INT_ARRS;
++        break;
++    case CTX_IT:
++        s->it_event |= 1u << ctx->index;
++        break;
++    case CTX_IR:
++        s->ir_event |= 1u << ctx->index;
++        break;
++    }
++    ohci1394_update_irq(s);
++}
++
++/* 3.1.1.4 */
++void ohci1394_context_die(Ohci1394State *s, Ohci1394Context *ctx,
++                          unsigned int event)
++{
++    trace_ohci1394_context_die(ctx->type, ctx->index, ctx->cmdptr, event);
++    ohci1394_context_set_event(ctx, event);
++    ctx->control = (ctx->control & ~CTX_ACTIVE) | CTX_DEAD;
++    ohci1394_raise(s, INT_UNRECOVERABLE);
++}
++
++/*
++ * Figure 3-3: whether there is a descriptor block to process.  A context that
++ * has come to its end looks for more only after a wake.
++ */
++bool ohci1394_context_ready(Ohci1394State *s, Ohci1394Context *ctx)
++{
++    uint32_t next;
++
++    if (!(ctx->control & CTX_RUN) || ctx->control & CTX_DEAD) {
++        return false;
++    }
++    if (ctx->control & CTX_ACTIVE) {
++        return true;
++    }
++    if (!(ctx->control & CTX_WAKE) || !ctx->end) {
++        return false;
++    }
++    ctx->control &= ~CTX_WAKE;
++    if (!ohci1394_read_quads(s, ctx->end, &next, 1)) {
++        ohci1394_context_die(s, ctx, EVT_DESCRIPTOR_READ);
++        return false;
++    }
++    if (!DESC_Z(next)) {
++        return false;
++    }
++    ctx->cmdptr = next;
++    ctx->end = 0;
++    ctx->control |= CTX_ACTIVE;
++    return true;
++}
++
++/*
++ * Go on to where the pointer of a descriptor leads.  Returns false at the end
++ * of the program.
++ */
++bool ohci1394_context_next(Ohci1394State *s, Ohci1394Context *ctx,
++                           uint32_t desc, uint32_t branch)
++{
++    if (!DESC_Z(branch)) {
++        ctx->control &= ~CTX_ACTIVE;
++        ctx->end = desc + 8;
++        return false;
++    }
++    ctx->cmdptr = branch;
++    return true;
++}
++
++/* Read the current descriptor block, for which there have to be 32 quadlets */
++bool ohci1394_context_fetch(Ohci1394State *s, Ohci1394Context *ctx,
++                            uint32_t *block, unsigned int min_z)
++{
++    unsigned int num = DESC_Z(ctx->cmdptr);
++
++    ctx->control &= ~CTX_WAKE;
++    if (num < min_z || num > DESC_MAX_Z) {
++        ohci1394_context_die(s, ctx, EVT_UNKNOWN);
++        return false;
++    }
++    if (!ohci1394_read_quads(s, DESC_ADDRESS(ctx->cmdptr), block,
++                             num * DESC_QUADS)) {
++        ohci1394_context_die(s, ctx, EVT_DESCRIPTOR_READ);
++        return false;
++    }
++    return true;
++}
++
++static void ohci1394_context_changed(Ohci1394State *s, Ohci1394Context *ctx)
++{
++}
++
++/* 9.2.2 and 10.3.2: whether the context has to wait for a certain cycle */
++static bool ohci1394_context_waits(Ohci1394Context *ctx)
++{
++    return (ctx->type == CTX_IT && ctx->control & CTX_IT_CYCLE_MATCH_EN) ||
++           (ctx->type == CTX_IR && ctx->control & CTX_IR_CYCLE_MATCH_EN);
++}
++
++static uint32_t ohci1394_context_writable(Ohci1394Context *ctx)
++{
++    switch (ctx->type) {
++    case CTX_IT:
++        return CTX_RUN | CTX_IT_CYCLE_MATCH_EN | CTX_IT_CYCLE_MATCH;
++    case CTX_IR:
++        return CTX_RUN | CTX_IR_BUFFER_FILL | CTX_IR_ISOCH_HEADER |
++               CTX_IR_CYCLE_MATCH_EN | CTX_IR_MULTI_CHAN | CTX_IR_DUAL_BUFFER;
++    default:
++        return CTX_RUN;
++    }
++}
++
++static void ohci1394_context_set(Ohci1394State *s, Ohci1394Context *ctx,
++                                 uint32_t val)
++{
++    bool was_running = ctx->control & CTX_RUN;
++
++    ctx->control |= val & ohci1394_context_writable(ctx);
++    if (ctx->control & CTX_RUN) {
++        ctx->control |= val & CTX_WAKE;
++        if (!was_running) {
++            ctx->control &= ~CTX_WAKE;
++            ctx->end = 0;
++            if (!ohci1394_context_waits(ctx)) {
++                ctx->control |= CTX_ACTIVE;
++            }
++        }
++    }
++    ohci1394_context_changed(s, ctx);
++}
++
++static void ohci1394_context_clear(Ohci1394State *s, Ohci1394Context *ctx,
++                                   uint32_t val)
++{
++    bool waited = ctx->control & CTX_RUN && ohci1394_context_waits(ctx);
++
++    ctx->control &= ~(val & ohci1394_context_writable(ctx));
++    if (val & CTX_RUN) {
++        bool was_active = ctx->control & CTX_ACTIVE;
++
++        ctx->control &= ~(CTX_ACTIVE | CTX_DEAD | CTX_WAKE);
++        ctx->end = 0;
++        if (was_active) {
++            /* 3.1.1.3 */
++            ohci1394_context_interrupt(s, ctx);
++        }
++    } else if (waited && !ohci1394_context_waits(ctx)) {
++        ctx->control |= CTX_ACTIVE;
++    }
++    ohci1394_context_changed(s, ctx);
++}
++
++/* Returns the context whose registers are at the address, if there is one */
++static Ohci1394Context *ohci1394_find_context(Ohci1394State *s, hwaddr addr,
++                                              unsigned int *reg)
++{
++    if (addr >= 0x180 && addr < 0x200) {
++        unsigned int n = (addr - 0x180) / 0x20;
++
++        *reg = addr % 0x20;
++        return n < 2 ? &s->at[n] : &s->ar[n - 2];
++    }
++    if (addr >= 0x200 && addr < 0x200 + OHCI1394_NUM_IT * 0x10) {
++        *reg = addr % 0x10;
++        return &s->it[(addr - 0x200) / 0x10];
++    }
++    if (addr >= 0x400 && addr < 0x400 + OHCI1394_NUM_IR * 0x20) {
++        *reg = addr % 0x20;
++        return &s->ir[(addr - 0x400) / 0x20];
++    }
++    return NULL;
++}
++
++static uint32_t ohci1394_context_read(Ohci1394State *s, Ohci1394Context *ctx,
++                                      unsigned int reg)
++{
++    switch (reg) {
++    case 0x00:
++    case 0x04:
++        return ctx->control;
++    case 0x0c:
++        return ctx->cmdptr;
++    case 0x10:
++        if (ctx->type == CTX_IR) {
++            return ctx->match |
++                   (s->link_control & LINK_TAG1_SYNC_LOCK ? 1u << 6 : 0);
++        }
++        return 0;
++    default:
++        return 0;
++    }
++}
++
++static void ohci1394_context_write(Ohci1394State *s, Ohci1394Context *ctx,
++                                   unsigned int reg, uint32_t val)
++{
++    switch (reg) {
++    case 0x00:
++        ohci1394_context_set(s, ctx, val);
++        break;
++    case 0x04:
++        ohci1394_context_clear(s, ctx, val);
++        break;
++    case 0x0c:
++        ctx->cmdptr = val;
++        break;
++    case 0x10:
++        if (ctx->type == CTX_IR) {
++            /* Without the reserved bits 27 and 7 */
++            ctx->match = val & 0xf7ffff7f;
++        }
++        break;
++    }
++}
++
++static void ohci1394_reset_csrs(Ohci1394State *s)
++{
++    memcpy(s->csr, s->initial_csr, sizeof(s->csr));
++}
++
++static void ohci1394_reset_context(Ohci1394Context *ctx)
++{
++    ctx->control = 0;
++    ctx->cmdptr = 0;
++    ctx->match = 0;
++    ctx->end = 0;
++}
++
++/* 5.7, softReset; what is undefined after a reset is 0 */
++static void ohci1394_soft_reset(Ohci1394State *s)
++{
++    unsigned int i;
++
++    for (i = 0; i < 2; i++) {
++        ohci1394_reset_context(&s->at[i]);
++        ohci1394_reset_context(&s->ar[i]);
++    }
++    for (i = 0; i < OHCI1394_NUM_IT; i++) {
++        ohci1394_reset_context(&s->it[i]);
++    }
++    for (i = 0; i < OHCI1394_NUM_IR; i++) {
++        ohci1394_reset_context(&s->ir[i]);
++    }
++    s->at_retries = 0;
++    s->csr_data = 0;
++    s->csr_compare = 0;
++    s->csr_control = CSR_CONTROL_DONE;
++    s->initial_csr[CSR_BUS_MANAGER_ID] = BUS_MANAGER_ID_RESET;
++    s->initial_csr[CSR_BANDWIDTH_AVAILABLE] = BANDWIDTH_RESET;
++    s->initial_csr[CSR_CHANNELS_AVAILABLE_HI] = UINT32_MAX;
++    s->initial_csr[CSR_CHANNELS_AVAILABLE_LO] = UINT32_MAX;
++    ohci1394_reset_csrs(s);
++    s->rom_map = 0;
++    s->rom_map_next = 0;
++    s->rom_map_written = false;
++    s->rom_error = false;
++    s->posted_write_address = 0;
++    s->hc_control &= HCC_PROGRAM_PHY | HCC_APHY_ENHANCE;
++    s->self_id_buffer = 0;
++    s->self_id_count = 0;
++    s->ir_channels = 0;
++    s->int_event = 0;
++    s->int_mask = 0;
++    s->it_event = 0;
++    s->it_mask = 0;
++    s->ir_event = 0;
++    s->ir_mask = 0;
++    s->link_control &= LINK_TAG1_SYNC_LOCK;
++    s->node_id = NODE_ID_BUS;
++    s->phy_control = 0;
++    s->async_filter = 0;
++    s->phys_filter = 0;
++    /* 5.15 leaves it undefined; this is where physical requests end without */
++    s->phys_upper_bound = 0x10000;
++    s->reset_packet = false;
++    ohci1394_cycle_timer_enable(s, false);
++    fw_phy_set_link_on(&s->phy, false);
++    ohci1394_update_irq(s);
++}
++
++static void ohci1394_reset(DeviceState *dev)
++{
++    Ohci1394State *s = OHCI1394(dev);
++
++    ohci1394_soft_reset(s);
++    s->hc_control = HCC_PROGRAM_PHY;
++    s->link_control = 0;
++    s->rom_header = 0;
++    s->bus_options = BUS_OPTIONS_RESET;
++    s->guid_hi = s->guid >> 32;
++    s->guid_lo = s->guid;
++    s->fairness = 0;
++    s->timer.base_ns = 0;
++    s->timer.base_ticks = 0;
++    s->last_cycle = 0;
++    fw_phy_reset(&s->phy);
++}
++
++/* 5.5.6: a new configuration ROM comes with a bus reset */
++static void ohci1394_load_rom(Ohci1394State *s)
++{
++    uint8_t quads[12];
++
++    if (!s->rom_map_written || !ohci1394_link_enabled(s) ||
++        !(s->hc_control & HCC_BIB_IMAGE_VALID)) {
++        return;
++    }
++    s->rom_map_written = false;
++    s->rom_map = s->rom_map_next;
++    if (!ohci1394_read_mem(s, s->rom_map, quads, sizeof(quads))) {
++        s->hc_control &= ~HCC_BIB_IMAGE_VALID;
++        s->rom_error = true;
++        ohci1394_raise(s, INT_UNRECOVERABLE);
++        return;
++    }
++    ohci1394_swap_data(s, quads, sizeof(quads));
++    s->rom_header = ldl_be_p(quads);
++    s->bus_options = ldl_be_p(quads + 8);
++}
++
++static void ohci1394_bus_reset(void *opaque)
++{
++    Ohci1394State *s = opaque;
++    unsigned int generation = (s->self_id_count >> 16) + 1;
++
++    s->self_id_count = (generation & 0xff) << 16 | (s->self_id_count & 0x7fc);
++    s->node_id = (s->node_id & NODE_ID_NODE) | NODE_ID_BUS;
++    s->async_filter &= FILTER_ALL;
++    s->phys_filter = 0;
++    ohci1394_reset_csrs(s);
++    ohci1394_load_rom(s);
++    s->int_event &= ~INT_SELF_ID_COMPLETE;
++    ohci1394_raise(s, INT_BUS_RESET);
++}
++
++/* 11.2 and 11.3 */
++static void ohci1394_self_id(void *opaque, const uint32_t *packets,
++                             unsigned int num)
++{
++    Ohci1394State *s = opaque;
++    uint32_t generation = s->self_id_count & 0x00ff0000;
++    uint32_t header = generation | ohci1394_time_stamp(ohci1394_cycle(s));
++    uint32_t quads[SELF_ID_MAX_QUADS];
++    unsigned int i;
++
++    s->node_id = NODE_ID_VALID | (s->phy.root ? NODE_ID_ROOT : 0) |
++                 NODE_ID_CPS | NODE_ID_BUS | s->phy.id;
++    if (!ohci1394_link_enabled(s) || !(s->link_control & LINK_RCV_SELF_ID)) {
++        return;
++    }
++    num = MIN(num, SELF_ID_MAX_QUADS - 1);
++    for (i = 0; i < num; i++) {
++        quads[i] = cpu_to_le32(packets[i]);
++    }
++    /* The first quadlet tells that all of them are there */
++    if (ohci1394_write_mem(s, (uint64_t)s->self_id_buffer + 4, quads,
++                           num * 4) &&
++        ohci1394_write_quad(s, s->self_id_buffer, header)) {
++        s->self_id_count = generation | (num + 1) << 2;
++    } else {
++        s->self_id_count = generation | SELF_ID_ERROR;
++    }
++    ohci1394_raise(s, INT_SELF_ID_COMPLETE | INT_SELF_ID_COMPLETE2);
++}
++
++static void ohci1394_phy_event(void *opaque)
++{
++    ohci1394_raise(opaque, INT_PHY);
++}
++
++/* 5.5.1; returns the old value */
++uint32_t ohci1394_compare_swap(Ohci1394State *s, unsigned int sel,
++                               uint32_t arg, uint32_t data)
++{
++    static const uint32_t masks[CSR_NUM] = {
++        BUS_MANAGER_ID_RESET, BANDWIDTH_MASK, UINT32_MAX, UINT32_MAX,
++    };
++    uint32_t old = s->csr[sel];
++
++    if (old == arg) {
++        s->csr[sel] = data & masks[sel];
++    }
++    return old;
++}
++
++static void ohci1394_csr_control_write(Ohci1394State *s, uint32_t val)
++{
++    if (s->int_event & INT_BUS_RESET) {
++        return;
++    }
++    s->csr_control = CSR_CONTROL_DONE | (val & 3);
++    s->csr_data = ohci1394_compare_swap(s, val & 3, s->csr_compare,
++                                        s->csr_data);
++}
++
++static void ohci1394_phy_control_write(Ohci1394State *s, uint32_t val)
++{
++    unsigned int reg = val >> 8 & 0xf;
++
++    s->phy_control = val & 0xfff;
++    if (val & PHY_CONTROL_READ) {
++        s->phy_control |= PHY_CONTROL_DONE | reg << 24 |
++                          fw_phy_read(&s->phy, reg) << 16;
++        ohci1394_raise(s, INT_PHY_REG_RCVD);
++    } else if (val & PHY_CONTROL_WRITE) {
++        fw_phy_write(&s->phy, reg, val);
++    }
++}
++
++static void ohci1394_hc_control_set(Ohci1394State *s, uint32_t val)
++{
++    uint32_t writable = HCC_WRITABLE | HCC_LPS | HCC_LINK_ENABLE;
++
++    if (val & HCC_SOFT_RESET) {
++        ohci1394_soft_reset(s);
++        return;
++    }
++    if (!ohci1394_link_enabled(s)) {
++        writable |= HCC_BIB_IMAGE_VALID;
++        if (s->hc_control & HCC_PROGRAM_PHY) {
++            writable |= HCC_APHY_ENHANCE;
++        }
++    }
++    s->hc_control |= val & writable;
++    fw_phy_set_link_on(&s->phy, s->hc_control & HCC_LPS);
++}
++
++static void ohci1394_hc_control_clear(Ohci1394State *s, uint32_t val)
++{
++    uint32_t writable = HCC_WRITABLE;
++
++    if (!ohci1394_link_enabled(s) && s->hc_control & HCC_PROGRAM_PHY) {
++        writable |= HCC_APHY_ENHANCE;
++    }
++    s->hc_control &= ~(val & (writable | HCC_PROGRAM_PHY));
++}
++
++static void ohci1394_link_control_write(Ohci1394State *s, uint32_t val)
++{
++    s->link_control = val;
++    ohci1394_cycle_timer_enable(s, val & LINK_CYCLE_TIMER);
++}
++
++static void ohci1394_int_clear(Ohci1394State *s, uint32_t val)
++{
++    if (s->phy.in_reset) {
++        /* 6.1.1 */
++        val &= ~INT_BUS_RESET;
++    }
++    s->int_event &= ~val;
++    ohci1394_update_irq(s);
++}
++
++/* Bits can be set but, other than by a bus reset, not while one is pending */
++static void ohci1394_filter_write(Ohci1394State *s, uint64_t *filter,
++                                  hwaddr addr, uint32_t val)
++{
++    uint64_t bits = addr & 8 ? val : (uint64_t)val << 32;
++
++    if (s->int_event & INT_BUS_RESET) {
++        return;
++    }
++    if (addr & 4) {
++        *filter &= ~bits;
++    } else {
++        *filter |= bits;
++    }
++}
++
++/* Set or clear bits, depending on which of the two registers it is */
++static uint32_t ohci1394_set_clear(uint32_t old, hwaddr addr, uint32_t val)
++{
++    return addr & 4 ? old & ~val : old | val;
++}
++
++static uint32_t ohci1394_high_or_low(uint64_t val, hwaddr addr)
++{
++    return addr & 8 ? val : val >> 32;
++}
++
++static uint32_t ohci1394_int_read(Ohci1394State *s, hwaddr addr)
++{
++    switch (addr) {
++    case 0x080:
++        return ohci1394_int_event(s);
++    case 0x084:
++        return ohci1394_int_event(s) & s->int_mask;
++    case 0x088:
++    case 0x08c:
++        return s->int_mask;
++    case 0x090:
++        return s->it_event;
++    case 0x094:
++        return s->it_event & s->it_mask;
++    case 0x098:
++    case 0x09c:
++        return s->it_mask;
++    case 0x0a0:
++        return s->ir_event;
++    case 0x0a4:
++        return s->ir_event & s->ir_mask;
++    default:
++        return s->ir_mask;
++    }
++}
++
++static uint32_t ohci1394_reg_read(Ohci1394State *s, hwaddr addr)
++{
++    switch (addr) {
++    case 0x000:
++        return OHCI1394_VERSION;
++    case 0x008:
++        return s->at_retries;
++    case 0x00c:
++        return s->csr_data;
++    case 0x010:
++        return s->csr_compare;
++    case 0x014:
++        return s->csr_control;
++    case 0x018:
++        return s->rom_header;
++    case 0x01c:
++        return BUS_ID;
++    case 0x020:
++        return s->bus_options;
++    case 0x024:
++        return s->guid_hi;
++    case 0x028:
++        return s->guid_lo;
++    case 0x034:
++        return s->rom_map;
++    case 0x038:
++        return s->posted_write_address;
++    case 0x03c:
++        return s->posted_write_address >> 32;
++    case 0x050:
++    case 0x054:
++        return s->hc_control;
++    case 0x064:
++        return s->self_id_buffer;
++    case 0x068:
++        return s->self_id_count;
++    case 0x070 ... 0x07c:
++        return ohci1394_high_or_low(s->ir_channels, addr);
++    case 0x080 ... 0x0ac:
++        return ohci1394_int_read(s, addr);
++    case 0x0b0:
++        return s->initial_csr[CSR_BANDWIDTH_AVAILABLE];
++    case 0x0b4:
++        return s->initial_csr[CSR_CHANNELS_AVAILABLE_HI];
++    case 0x0b8:
++        return s->initial_csr[CSR_CHANNELS_AVAILABLE_LO];
++    case 0x0dc:
++        return s->fairness;
++    case 0x0e0:
++    case 0x0e4:
++        return s->link_control;
++    case 0x0e8:
++        return s->node_id;
++    case 0x0ec:
++        return s->phy_control;
++    case 0x0f0:
++        return ohci1394_cycle_timer_read(s);
++    case 0x100 ... 0x10c:
++        return ohci1394_high_or_low(s->async_filter, addr);
++    case 0x110 ... 0x11c:
++        return ohci1394_high_or_low(s->phys_filter, addr);
++    case 0x120:
++        return s->phys_upper_bound;
++    default:
++        return 0;
++    }
++}
++
++static void ohci1394_int_write(Ohci1394State *s, hwaddr addr, uint32_t val)
++{
++    uint32_t it_mask = MAKE_64BIT_MASK(0, OHCI1394_NUM_IT);
++    uint32_t ir_mask = MAKE_64BIT_MASK(0, OHCI1394_NUM_IR);
++
++    switch (addr) {
++    case 0x080:
++        s->int_event |= val & INT_EVENTS & ~INT_NOT_LATCHED;
++        break;
++    case 0x084:
++        ohci1394_int_clear(s, val);
++        return;
++    case 0x088:
++    case 0x08c:
++        s->int_mask = ohci1394_set_clear(s->int_mask, addr,
++                                         val & (INT_EVENTS |
++                                                INT_MASTER_ENABLE));
++        break;
++    case 0x090:
++    case 0x094:
++        s->it_event = ohci1394_set_clear(s->it_event, addr, val & it_mask);
++        break;
++    case 0x098:
++    case 0x09c:
++        s->it_mask = ohci1394_set_clear(s->it_mask, addr, val & it_mask);
++        break;
++    case 0x0a0:
++    case 0x0a4:
++        s->ir_event = ohci1394_set_clear(s->ir_event, addr, val & ir_mask);
++        break;
++    default:
++        s->ir_mask = ohci1394_set_clear(s->ir_mask, addr, val & ir_mask);
++        break;
++    }
++    ohci1394_update_irq(s);
++}
++
++static void ohci1394_rom_map_write(Ohci1394State *s, uint32_t val)
++{
++    s->rom_map_next = val & ~0x3ffu;
++    if (ohci1394_link_enabled(s)) {
++        s->rom_map_written = true;
++    } else {
++        s->rom_map = s->rom_map_next;
++    }
++}
++
++static void ohci1394_reg_write(Ohci1394State *s, hwaddr addr, uint32_t val)
++{
++    switch (addr) {
++    case 0x008:
++        s->at_retries = val & 0xfff;
++        break;
++    case 0x00c:
++        s->csr_data = val;
++        break;
++    case 0x010:
++        s->csr_compare = val;
++        break;
++    case 0x014:
++        ohci1394_csr_control_write(s, val);
++        break;
++    case 0x018:
++        s->rom_header = val;
++        break;
++    case 0x020:
++        s->bus_options = val;
++        break;
++    case 0x024:
++        /* 5.5.5: read-only once it has a value */
++        s->guid_hi = s->guid_hi ?: val;
++        break;
++    case 0x028:
++        /* The part that is unique may well be zero */
++        s->guid_lo = s->guid_lo || s->guid ? s->guid_lo : val;
++        break;
++    case 0x034:
++        ohci1394_rom_map_write(s, val);
++        break;
++    case 0x050:
++        ohci1394_hc_control_set(s, val);
++        break;
++    case 0x054:
++        ohci1394_hc_control_clear(s, val);
++        break;
++    case 0x064:
++        s->self_id_buffer = val & ~0x7ffu;
++        break;
++    case 0x070 ... 0x07c: {
++        uint64_t bits = addr & 8 ? val : (uint64_t)val << 32;
++
++        s->ir_channels = addr & 4 ? s->ir_channels & ~bits :
++                                    s->ir_channels | bits;
++        break;
++    }
++    case 0x080 ... 0x0ac:
++        ohci1394_int_write(s, addr, val);
++        break;
++    case 0x0b0:
++        s->initial_csr[CSR_BANDWIDTH_AVAILABLE] = val & BANDWIDTH_MASK;
++        break;
++    case 0x0b4:
++        s->initial_csr[CSR_CHANNELS_AVAILABLE_HI] = val;
++        break;
++    case 0x0b8:
++        s->initial_csr[CSR_CHANNELS_AVAILABLE_LO] = val;
++        break;
++    case 0x0dc:
++        s->fairness = val & 0xff;
++        break;
++    case 0x0e0:
++        ohci1394_link_control_write(s, s->link_control |
++                                    (val & (LINK_WRITABLE |
++                                            LINK_TAG1_SYNC_LOCK)));
++        break;
++    case 0x0e4:
++        ohci1394_link_control_write(s, s->link_control & ~(val &
++                                                           LINK_WRITABLE));
++        break;
++    case 0x0e8:
++        s->node_id = (s->node_id & ~NODE_ID_BUS) | (val & NODE_ID_BUS);
++        break;
++    case 0x0ec:
++        ohci1394_phy_control_write(s, val);
++        break;
++    case 0x0f0:
++        ohci1394_cycle_timer_write(s, val);
++        break;
++    case 0x100 ... 0x10c:
++        ohci1394_filter_write(s, &s->async_filter, addr, val);
++        break;
++    case 0x110 ... 0x11c:
++        ohci1394_filter_write(s, &s->phys_filter, addr, val);
++        break;
++    case 0x120:
++        s->phys_upper_bound = val;
++        break;
++    }
++}
++
++static uint64_t ohci1394_mmio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Ohci1394State *s = opaque;
++    unsigned int reg;
++    Ohci1394Context *ctx = ohci1394_find_context(s, addr, &reg);
++    uint32_t val;
++
++    if (REG_IS_SCLK(addr) && !(s->hc_control & HCC_LPS)) {
++        ohci1394_raise(s, INT_REG_ACCESS_FAIL);
++        return 0;
++    }
++    val = ctx ? ohci1394_context_read(s, ctx, reg) :
++                ohci1394_reg_read(s, addr);
++    trace_ohci1394_read(addr, val);
++    return val;
++}
++
++static void ohci1394_mmio_write(void *opaque, hwaddr addr, uint64_t val,
++                                unsigned size)
++{
++    Ohci1394State *s = opaque;
++    unsigned int reg;
++    Ohci1394Context *ctx = ohci1394_find_context(s, addr, &reg);
++
++    trace_ohci1394_write(addr, val);
++    if (REG_IS_SCLK(addr) && !(s->hc_control & HCC_LPS)) {
++        ohci1394_raise(s, INT_REG_ACCESS_FAIL);
++        return;
++    }
++    if (ctx) {
++        ohci1394_context_write(s, ctx, reg, val);
++    } else {
++        ohci1394_reg_write(s, addr, val);
++    }
++}
++
++/* 5.1: all accesses are of 32 bits */
++static const MemoryRegionOps ohci1394_mmio_ops = {
++    .read = ohci1394_mmio_read,
++    .write = ohci1394_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static const FwLinkOps ohci1394_link_ops = {
++    .bus_reset = ohci1394_bus_reset,
++    .self_id = ohci1394_self_id,
++    .phy_event = ohci1394_phy_event,
++};
++
++static void ohci1394_init_context(Ohci1394Context *ctx,
++                                  Ohci1394ContextType type,
++                                  unsigned int index)
++{
++    ctx->type = type;
++    ctx->index = index;
++}
++
++static void ohci1394_realize(PCIDevice *dev, Error **errp)
++{
++    Ohci1394State *s = OHCI1394(dev);
++    unsigned int i;
++
++    dev->config[PCI_CLASS_PROG] = 0x10;         /* A.3.4: 1394 OpenHCI */
++    dev->config[PCI_INTERRUPT_PIN] = 1;
++    /* From a real machine */
++    pci_set_word(dev->config + PCI_STATUS,
++                 PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
++    dev->config[PCI_MIN_GNT] = 0x0c;
++    dev->config[PCI_MAX_LAT] = 0x18;
++
++    ohci1394_init_context(&s->at[0], CTX_AT_REQUEST, 0);
++    ohci1394_init_context(&s->at[1], CTX_AT_RESPONSE, 0);
++    ohci1394_init_context(&s->ar[0], CTX_AR_REQUEST, 0);
++    ohci1394_init_context(&s->ar[1], CTX_AR_RESPONSE, 0);
++    for (i = 0; i < OHCI1394_NUM_IT; i++) {
++        ohci1394_init_context(&s->it[i], CTX_IT, i);
++    }
++    for (i = 0; i < OHCI1394_NUM_IR; i++) {
++        ohci1394_init_context(&s->ir[i], CTX_IR, i);
++    }
++
++    /* The self-ID packet of a real machine: three ports, S800, power class 4 */
++    fw_phy_init(&s->phy, &ohci1394_link_ops, s, 3, FW_SPEED_S800, 4);
++    if (s->peer && !fw_phy_connect(&s->phy, s->port, s->peer, s->peer_port,
++                                   errp)) {
++        return;
++    }
++
++
++    memory_region_init_io(&s->mmio, OBJECT(s), &ohci1394_mmio_ops, s,
++                          "ohci1394", OHCI1394_MMIO_SIZE);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++}
++
++static FwPhy *ohci1394_get_phy(Object *obj)
++{
++    return &OHCI1394(obj)->phy;
++}
++
++static bool ohci1394_post_load(void *opaque, int version_id, Error **errp)
++{
++    Ohci1394State *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    /* Neither can be more than what the register holds, plus what has passed */
++    if (s->timer.base_ns < 0 || s->timer.base_ns > now ||
++        s->timer.base_ticks > INT64_MAX / 2 || s->last_cycle < 0) {
++        error_setg(errp, "bad state of the FireWire cycle timer");
++        return false;
++    }
++    return true;
++}
++
++static const VMStateDescription vmstate_ohci1394_context = {
++    .name = "ohci1394-context",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(control, Ohci1394Context),
++        VMSTATE_UINT32(cmdptr, Ohci1394Context),
++        VMSTATE_UINT32(match, Ohci1394Context),
++        VMSTATE_UINT32(end, Ohci1394Context),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++#define VMSTATE_CONTEXTS(_field, _num) \
++    VMSTATE_STRUCT_ARRAY(_field, Ohci1394State, _num, 1, \
++                         vmstate_ohci1394_context, Ohci1394Context)
++
++static const VMStateDescription vmstate_ohci1394 = {
++    .name = "ohci1394",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load_errp = ohci1394_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, Ohci1394State),
++        VMSTATE_FW_PHY(phy, Ohci1394State),
++        VMSTATE_UINT32(at_retries, Ohci1394State),
++        VMSTATE_UINT32(csr_data, Ohci1394State),
++        VMSTATE_UINT32(csr_compare, Ohci1394State),
++        VMSTATE_UINT32(csr_control, Ohci1394State),
++        VMSTATE_UINT32_ARRAY(csr, Ohci1394State, CSR_NUM),
++        VMSTATE_UINT32_ARRAY(initial_csr, Ohci1394State, CSR_NUM),
++        VMSTATE_UINT32(rom_header, Ohci1394State),
++        VMSTATE_UINT32(bus_options, Ohci1394State),
++        VMSTATE_UINT32(guid_hi, Ohci1394State),
++        VMSTATE_UINT32(guid_lo, Ohci1394State),
++        VMSTATE_UINT32(rom_map, Ohci1394State),
++        VMSTATE_UINT32(rom_map_next, Ohci1394State),
++        VMSTATE_BOOL(rom_map_written, Ohci1394State),
++        VMSTATE_BOOL(rom_error, Ohci1394State),
++        VMSTATE_UINT64(posted_write_address, Ohci1394State),
++        VMSTATE_UINT32(hc_control, Ohci1394State),
++        VMSTATE_UINT32(self_id_buffer, Ohci1394State),
++        VMSTATE_UINT32(self_id_count, Ohci1394State),
++        VMSTATE_UINT64(ir_channels, Ohci1394State),
++        VMSTATE_UINT32(int_event, Ohci1394State),
++        VMSTATE_UINT32(int_mask, Ohci1394State),
++        VMSTATE_UINT32(it_event, Ohci1394State),
++        VMSTATE_UINT32(it_mask, Ohci1394State),
++        VMSTATE_UINT32(ir_event, Ohci1394State),
++        VMSTATE_UINT32(ir_mask, Ohci1394State),
++        VMSTATE_UINT32(fairness, Ohci1394State),
++        VMSTATE_UINT32(link_control, Ohci1394State),
++        VMSTATE_UINT32(node_id, Ohci1394State),
++        VMSTATE_UINT32(phy_control, Ohci1394State),
++        VMSTATE_UINT64(async_filter, Ohci1394State),
++        VMSTATE_UINT64(phys_filter, Ohci1394State),
++        VMSTATE_UINT32(phys_upper_bound, Ohci1394State),
++        VMSTATE_CONTEXTS(at, 2),
++        VMSTATE_CONTEXTS(ar, 2),
++        VMSTATE_CONTEXTS(it, OHCI1394_NUM_IT),
++        VMSTATE_CONTEXTS(ir, OHCI1394_NUM_IR),
++        VMSTATE_INT64(timer.base_ns, Ohci1394State),
++        VMSTATE_UINT64(timer.base_ticks, Ohci1394State),
++        VMSTATE_BOOL(timer.running, Ohci1394State),
++        VMSTATE_INT64(last_cycle, Ohci1394State),
++        VMSTATE_BOOL(reset_packet, Ohci1394State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property ohci1394_properties[] = {
++    /* If 0, firmware has to write it; otherwise the registers are read-only */
++    DEFINE_PROP_UINT64("guid", Ohci1394State, guid, 0),
++    DEFINE_PROP_UINT32("port", Ohci1394State, port, 0),
++    DEFINE_PROP_LINK("peer", Ohci1394State, peer, TYPE_FIREWIRE_NODE,
++                     Object *),
++    DEFINE_PROP_UINT32("peer-port", Ohci1394State, peer_port, 0),
++};
++
++static void ohci1394_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    FirewireNodeClass *fnc = FIREWIRE_NODE_CLASS(klass);
++
++    k->realize = ohci1394_realize;
++    k->vendor_id = PCI_VENDOR_ID_APPLE;
++    k->device_id = PCI_DEVICE_ID_APPLE_K2_FW;
++    k->subsystem_vendor_id = PCI_VENDOR_ID_APPLE;
++    k->subsystem_id = 0x5811;                   /* from a real machine */
++    k->class_id = PCI_CLASS_SERIAL_FIREWIRE;
++    fnc->get_phy = ohci1394_get_phy;
++    dc->desc = "Apple K2 FireWire controller";
++    dc->hotpluggable = false;
++    dc->vmsd = &vmstate_ohci1394;
++    device_class_set_props(dc, ohci1394_properties);
++    device_class_set_legacy_reset(dc, ohci1394_reset);
++}
++
++static const TypeInfo ohci1394_types[] = {
++    {
++        .name          = TYPE_OHCI1394,
++        .parent        = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(Ohci1394State),
++        .class_init    = ohci1394_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { TYPE_FIREWIRE_NODE },
++            { },
++        },
++    },
++};
++
++DEFINE_TYPES(ohci1394_types)
+diff --git a/hw/firewire/ohci1394.h b/hw/firewire/ohci1394.h
+new file mode 100644
+index 00000000..3ebbcad5
+--- /dev/null
++++ b/hw/firewire/ohci1394.h
+@@ -0,0 +1,246 @@
++/*
++ * 1394 Open Host Controller, internals
++ *
++ * The numbers in the comments are clauses of the 1394 Open Host Controller
++ * Interface Specification, Release 1.1.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_FIREWIRE_OHCI1394_H
++#define HW_FIREWIRE_OHCI1394_H
++
++#include "hw/firewire/firewire.h"
++#include "hw/pci/pci_device.h"
++
++#define TYPE_OHCI1394 "ohci1394"
++OBJECT_DECLARE_SIMPLE_TYPE(Ohci1394State, OHCI1394)
++
++/* 9.3.6 and 10.4.4: 4 to 32.  How many the K2 has is not known. */
++#define OHCI1394_NUM_IT         8
++#define OHCI1394_NUM_IR         8
++
++/* 6.1: IntEvent and IntMask */
++#define INT_REQ_TX_COMPLETE     (1u << 0)
++#define INT_RESP_TX_COMPLETE    (1u << 1)
++#define INT_ARRQ                (1u << 2)
++#define INT_ARRS                (1u << 3)
++#define INT_RQPKT               (1u << 4)
++#define INT_RSPKT               (1u << 5)
++#define INT_ISOCH_TX            (1u << 6)
++#define INT_ISOCH_RX            (1u << 7)
++#define INT_POSTED_WRITE_ERR    (1u << 8)
++#define INT_LOCK_RESP_ERR       (1u << 9)
++#define INT_SELF_ID_COMPLETE2   (1u << 15)
++#define INT_SELF_ID_COMPLETE    (1u << 16)
++#define INT_BUS_RESET           (1u << 17)
++#define INT_REG_ACCESS_FAIL     (1u << 18)
++#define INT_PHY                 (1u << 19)
++#define INT_CYCLE_SYNCH         (1u << 20)
++#define INT_CYCLE_64_SECONDS    (1u << 21)
++#define INT_CYCLE_LOST          (1u << 22)
++#define INT_CYCLE_INCONSISTENT  (1u << 23)
++#define INT_UNRECOVERABLE       (1u << 24)
++#define INT_CYCLE_TOO_LONG      (1u << 25)
++#define INT_PHY_REG_RCVD        (1u << 26)
++#define INT_SOFT                (1u << 29)
++#define INT_MASTER_ENABLE       (1u << 31)
++
++/* 5.7: HCControl */
++#define HCC_BIB_IMAGE_VALID     (1u << 31)
++#define HCC_NO_BYTE_SWAP        (1u << 30)
++#define HCC_PROGRAM_PHY         (1u << 23)
++#define HCC_APHY_ENHANCE        (1u << 22)
++#define HCC_LPS                 (1u << 19)
++#define HCC_POSTED_WRITE        (1u << 18)
++#define HCC_LINK_ENABLE         (1u << 17)
++#define HCC_SOFT_RESET          (1u << 16)
++
++/* 5.10: LinkControl */
++#define LINK_CYCLE_MASTER       (1u << 21)
++#define LINK_CYCLE_TIMER        (1u << 20)
++#define LINK_RCV_PHY_PKT        (1u << 10)
++#define LINK_RCV_SELF_ID        (1u << 9)
++#define LINK_TAG1_SYNC_LOCK     (1u << 6)
++
++/* 5.11: Node ID */
++#define NODE_ID_VALID           (1u << 31)
++#define NODE_ID_ROOT            (1u << 30)
++#define NODE_ID_CPS             (1u << 27)
++#define NODE_ID_BUS             0xffc0
++#define NODE_ID_NODE            0x003f
++
++/* 3.1.1: ContextControl */
++#define CTX_RUN                 (1u << 15)
++#define CTX_WAKE                (1u << 12)
++#define CTX_DEAD                (1u << 11)
++#define CTX_ACTIVE              (1u << 10)
++#define CTX_STATUS              0xffff
++#define CTX_EVENT               0x1f
++#define CTX_SPEED_SHIFT         5
++#define CTX_SPEED               (7u << CTX_SPEED_SHIFT)
++/* 9.2.2 */
++#define CTX_IT_CYCLE_MATCH_EN   (1u << 31)
++#define CTX_IT_CYCLE_MATCH      0x7fff0000
++/* 10.3.2 */
++#define CTX_IR_BUFFER_FILL      (1u << 31)
++#define CTX_IR_ISOCH_HEADER     (1u << 30)
++#define CTX_IR_CYCLE_MATCH_EN   (1u << 29)
++#define CTX_IR_MULTI_CHAN       (1u << 28)
++#define CTX_IR_DUAL_BUFFER      (1u << 27)
++
++/* Table 3-2: event codes, to which an ack code adds EVT_ACK */
++#define EVT_MISSING_ACK         0x03
++#define EVT_DESCRIPTOR_READ     0x06
++#define EVT_DATA_READ           0x07
++#define EVT_DATA_WRITE          0x08
++#define EVT_BUS_RESET           0x09
++#define EVT_TIMEOUT             0x0a
++#define EVT_TCODE_ERR           0x0b
++#define EVT_UNKNOWN             0x0e
++#define EVT_FLUSHED             0x0f
++#define EVT_LONG_PACKET         0x02
++#define EVT_ACK                 0x10
++#define EVT_ACK_COMPLETE        (EVT_ACK | FW_ACK_COMPLETE)
++#define EVT_ACK_PENDING         (EVT_ACK | FW_ACK_PENDING)
++#define EVT_ACK_DATA_ERROR      (EVT_ACK | FW_ACK_DATA_ERROR)
++
++/* 7.1, 8.1, 9.1 and 10.1: descriptors, which consist of four quadlets */
++#define DESC_SIZE               16
++#define DESC_MAX_Z              8
++#define DESC_QUADS              (DESC_SIZE / 4)
++#define DESC_Z(ptr)             ((ptr) & 0xf)
++#define DESC_ADDRESS(ptr)       ((ptr) & ~0xfu)
++#define DESC_CMD(q)             ((q) >> 28)
++#define DESC_KEY(q)             ((q) >> 24 & 7)
++#define DESC_INT(q)             ((q) >> 20 & 3)
++#define DESC_WAIT(q)            ((q) >> 16 & 3)
++#define DESC_COUNT(q)           ((q) & 0xffff)
++#define DESC_STATUS             (1u << 27)
++#define DESC_PING               (1u << 23)
++#define DESC_INT_ALWAYS         3
++#define DESC_INT_ERROR          1
++#define DESC_KEY_IMMEDIATE      2
++#define DESC_KEY_STORE          6
++#define DESC_OUTPUT_MORE        0
++#define DESC_OUTPUT_LAST        1
++#define DESC_INPUT_MORE         2
++#define DESC_INPUT_LAST         3
++#define DESC_STORE_VALUE        8
++
++/* The header, the data, and up to two quadlets before or after them */
++#define OHCI1394_STREAM_SIZE    (4 * 4 + FW_MAX_PAYLOAD + 2 * 4)
++
++/* How many buffers one packet can go to, a limit against endless programs */
++#define OHCI1394_MAX_BUFFERS    64
++
++typedef enum Ohci1394ContextType {
++    CTX_AT_REQUEST,
++    CTX_AT_RESPONSE,
++    CTX_AR_REQUEST,
++    CTX_AR_RESPONSE,
++    CTX_IT,
++    CTX_IR,
++} Ohci1394ContextType;
++
++typedef struct Ohci1394Context {
++    Ohci1394ContextType type;
++    unsigned int index;
++    uint32_t control;
++    uint32_t cmdptr;
++    uint32_t match;             /* IR only */
++    /* 3.1.1.2: where to look for more on a wake, or 0 */
++    uint32_t end;
++} Ohci1394Context;
++
++/* The bus management CSRs in the order of csrSel, see 5.5.1 */
++enum {
++    CSR_BUS_MANAGER_ID,
++    CSR_BANDWIDTH_AVAILABLE,
++    CSR_CHANNELS_AVAILABLE_HI,
++    CSR_CHANNELS_AVAILABLE_LO,
++    CSR_NUM,
++};
++
++struct Ohci1394State {
++    PCIDevice parent_obj;
++
++    MemoryRegion mmio;
++    FwPhy phy;
++    Object *peer;
++    uint32_t port;
++    uint32_t peer_port;
++    uint64_t guid;
++
++
++    uint32_t at_retries;
++    uint32_t csr_data;
++    uint32_t csr_compare;
++    uint32_t csr_control;
++    uint32_t csr[CSR_NUM];
++    uint32_t initial_csr[CSR_NUM];
++    uint32_t rom_header;
++    uint32_t bus_options;
++    uint32_t guid_hi;
++    uint32_t guid_lo;
++    uint32_t rom_map;
++    uint32_t rom_map_next;
++    bool rom_map_written;
++    bool rom_error;
++    uint64_t posted_write_address;
++    uint32_t hc_control;
++    uint32_t self_id_buffer;
++    uint32_t self_id_count;
++    uint64_t ir_channels;
++    uint32_t int_event;
++    uint32_t int_mask;
++    uint32_t it_event;
++    uint32_t it_mask;
++    uint32_t ir_event;
++    uint32_t ir_mask;
++    uint32_t fairness;
++    uint32_t link_control;
++    uint32_t node_id;
++    uint32_t phy_control;
++    uint64_t async_filter;
++    uint64_t phys_filter;
++    uint32_t phys_upper_bound;
++    Ohci1394Context at[2];
++    Ohci1394Context ar[2];
++    Ohci1394Context it[OHCI1394_NUM_IT];
++    Ohci1394Context ir[OHCI1394_NUM_IR];
++
++    FwCycleTimer timer;
++    int64_t last_cycle;         /* whose events have been raised */
++    bool reset_packet;          /* one is due in the AR request context */
++};
++
++/* ohci1394.c */
++bool ohci1394_read_mem(Ohci1394State *s, uint64_t addr, void *buf,
++                       uint32_t len);
++bool ohci1394_write_mem(Ohci1394State *s, uint64_t addr, const void *buf,
++                        uint32_t len);
++bool ohci1394_read_quads(Ohci1394State *s, uint32_t addr, uint32_t *quads,
++                         unsigned int num);
++bool ohci1394_write_quad(Ohci1394State *s, uint32_t addr, uint32_t val);
++void ohci1394_swap_data(Ohci1394State *s, uint8_t *data, unsigned int len);
++void ohci1394_raise(Ohci1394State *s, uint32_t events);
++bool ohci1394_link_enabled(Ohci1394State *s);
++uint16_t ohci1394_time_stamp(int64_t cycle);
++int64_t ohci1394_cycle(Ohci1394State *s);
++unsigned int ohci1394_link_speed(Ohci1394State *s);
++
++void ohci1394_context_interrupt(Ohci1394State *s, Ohci1394Context *ctx);
++void ohci1394_context_set_event(Ohci1394Context *ctx, unsigned int event);
++void ohci1394_context_die(Ohci1394State *s, Ohci1394Context *ctx,
++                          unsigned int event);
++uint32_t ohci1394_compare_swap(Ohci1394State *s, unsigned int sel,
++                               uint32_t arg, uint32_t data);
++bool ohci1394_context_ready(Ohci1394State *s, Ohci1394Context *ctx);
++bool ohci1394_context_next(Ohci1394State *s, Ohci1394Context *ctx,
++                           uint32_t desc, uint32_t branch);
++bool ohci1394_context_fetch(Ohci1394State *s, Ohci1394Context *ctx,
++                            uint32_t *block, unsigned int min_z);
++
++
++#endif
+diff --git a/hw/firewire/repeater.c b/hw/firewire/repeater.c
+new file mode 100644
+index 00000000..64f93f6f
+--- /dev/null
++++ b/hw/firewire/repeater.c
+@@ -0,0 +1,121 @@
++/*
++ * FireWire node that only repeats
++ *
++ * It has a PHY but no link layer, so there is nothing to talk to, and all that
++ * can be seen of it is its self-ID packet.  By default that is the one of the
++ * FireWire hub in an aluminium Apple Cinema Display: three ports, S400, power
++ * class 4, and no link.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/firewire/firewire.h"
++#include "system/reset.h"
++
++#define TYPE_FIREWIRE_REPEATER "firewire-repeater"
++OBJECT_DECLARE_SIMPLE_TYPE(FirewireRepeater, FIREWIRE_REPEATER)
++
++struct FirewireRepeater {
++    DeviceState parent_obj;
++
++    FwPhy phy;
++    Object *peer;
++    uint32_t port;
++    uint32_t peer_port;
++    uint8_t num_ports;
++    uint8_t speed;
++    uint8_t power_class;
++};
++
++static void firewire_repeater_realize(DeviceState *dev, Error **errp)
++{
++    FirewireRepeater *s = FIREWIRE_REPEATER(dev);
++
++    if (!s->num_ports || s->num_ports > FW_MAX_PORTS) {
++        error_setg(errp, "ports has to be 1 to %d", FW_MAX_PORTS);
++        return;
++    }
++    if (s->speed > FW_SPEED_S800) {
++        error_setg(errp, "speed has to be 0 to %d", FW_SPEED_S800);
++        return;
++    }
++    if (s->power_class > 7) {
++        error_setg(errp, "power-class has to be 0 to 7");
++        return;
++    }
++    if (!s->peer) {
++        error_setg(errp, "peer is missing");
++        return;
++    }
++    fw_phy_init(&s->phy, NULL, NULL, s->num_ports, s->speed, s->power_class);
++    if (!fw_phy_connect(&s->phy, s->port, s->peer, s->peer_port, errp)) {
++        return;
++    }
++    /* It is on no bus that would reset it */
++    qemu_register_resettable(OBJECT(dev));
++}
++
++static void firewire_repeater_reset(DeviceState *dev)
++{
++    fw_phy_reset(&FIREWIRE_REPEATER(dev)->phy);
++}
++
++static FwPhy *firewire_repeater_get_phy(Object *obj)
++{
++    return &FIREWIRE_REPEATER(obj)->phy;
++}
++
++static const VMStateDescription vmstate_firewire_repeater = {
++    .name = TYPE_FIREWIRE_REPEATER,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_FW_PHY(phy, FirewireRepeater),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property firewire_repeater_properties[] = {
++    DEFINE_PROP_UINT8("ports", FirewireRepeater, num_ports, 3),
++    DEFINE_PROP_UINT8("speed", FirewireRepeater, speed, FW_SPEED_S400),
++    DEFINE_PROP_UINT8("power-class", FirewireRepeater, power_class, 4),
++    DEFINE_PROP_UINT32("port", FirewireRepeater, port, 0),
++    DEFINE_PROP_LINK("peer", FirewireRepeater, peer, TYPE_FIREWIRE_NODE,
++                     Object *),
++    DEFINE_PROP_UINT32("peer-port", FirewireRepeater, peer_port, 0),
++};
++
++static void firewire_repeater_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    FirewireNodeClass *fnc = FIREWIRE_NODE_CLASS(klass);
++
++    dc->realize = firewire_repeater_realize;
++    dc->vmsd = &vmstate_firewire_repeater;
++    dc->desc = "FireWire hub, without a link layer";
++    dc->hotpluggable = false;
++    dc->user_creatable = true;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++    device_class_set_props(dc, firewire_repeater_properties);
++    device_class_set_legacy_reset(dc, firewire_repeater_reset);
++    fnc->get_phy = firewire_repeater_get_phy;
++}
++
++static const TypeInfo firewire_repeater_types[] = {
++    {
++        .name          = TYPE_FIREWIRE_REPEATER,
++        .parent        = TYPE_DEVICE,
++        .instance_size = sizeof(FirewireRepeater),
++        .class_init    = firewire_repeater_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { TYPE_FIREWIRE_NODE },
++            { },
++        },
++    },
++};
++
++DEFINE_TYPES(firewire_repeater_types)
+diff --git a/hw/firewire/trace-events b/hw/firewire/trace-events
+new file mode 100644
+index 00000000..6efbe4bf
+--- /dev/null
++++ b/hw/firewire/trace-events
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++# See docs/devel/tracing.rst for syntax documentation.
++
++# firewire.c
++firewire_bus_reset(unsigned int nodes) "%u nodes"
++firewire_self_id(unsigned int nodes, unsigned int quadlets) "%u nodes, %u quadlets"
++firewire_phy_write(unsigned int reg, uint8_t val) "reg %u <- 0x%02x"
++firewire_async(uint8_t source, uint32_t q0, uint32_t q1, uint32_t q2, int ack) "node %u: 0x%08x 0x%08x 0x%08x, ack 0x%x"
++
++# ohci1394.c
++ohci1394_read(uint64_t addr, uint32_t val) "0x%03" PRIx64 " -> 0x%08x"
++ohci1394_write(uint64_t addr, uint64_t val) "0x%03" PRIx64 " <- 0x%08" PRIx64
++ohci1394_context_die(unsigned int type, unsigned int index, uint32_t cmdptr, unsigned int event) "type %u, context %u at 0x%08x: event 0x%02x"
+diff --git a/hw/firewire/trace.h b/hw/firewire/trace.h
+new file mode 100644
+index 00000000..110fd053
+--- /dev/null
++++ b/hw/firewire/trace.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "trace/trace-hw_firewire.h"
+diff --git a/hw/meson.build b/hw/meson.build
+index 7fa81db4..cc584089 100644
+--- a/hw/meson.build
++++ b/hw/meson.build
+@@ -33,6 +33,7 @@ subdir('cpu')
+ subdir('cxl')
+ subdir('display')
+ subdir('dma')
++subdir('firewire')
+ subdir('gpio')
+ subdir('hyperv')
+ subdir('i2c')
+diff --git a/include/hw/firewire/firewire.h b/include/hw/firewire/firewire.h
+new file mode 100644
+index 00000000..21c87b22
+--- /dev/null
++++ b/include/hw/firewire/firewire.h
+@@ -0,0 +1,194 @@
++/*
++ * IEEE 1394 (FireWire) bus
++ *
++ * The bus is the tree that its PHYs form by being connected to each other.  A
++ * node has a PHY and, unless it only repeats, a link layer on top of it.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_FIREWIRE_FIREWIRE_H
++#define HW_FIREWIRE_FIREWIRE_H
++
++#include "migration/vmstate.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define FW_MAX_PORTS        15
++#define FW_MAX_NODES        63
++/* A self-ID packet has two quadlets, and a node sends up to four of them */
++#define FW_MAX_SELF_ID      (FW_MAX_NODES * 4 * 2)
++/* The largest there is up to S800, that of an isochronous packet */
++#define FW_MAX_PAYLOAD      8192
++
++#define FW_LOCAL_BUS        0x3ff
++#define FW_NODE_BROADCAST   0x3f
++
++#define FW_TCODE_WRITE_QUADLET      0x0
++#define FW_TCODE_WRITE_BLOCK        0x1
++#define FW_TCODE_WRITE_RESPONSE     0x2
++#define FW_TCODE_READ_QUADLET       0x4
++#define FW_TCODE_READ_BLOCK         0x5
++#define FW_TCODE_READ_QUADLET_RESP  0x6
++#define FW_TCODE_READ_BLOCK_RESP    0x7
++#define FW_TCODE_CYCLE_START        0x8
++#define FW_TCODE_LOCK_REQUEST       0x9
++#define FW_TCODE_STREAM             0xa
++#define FW_TCODE_LOCK_RESPONSE      0xb
++#define FW_TCODE_PHY                0xe     /* of OHCI, not on the wire */
++
++#define FW_EXTCODE_COMPARE_SWAP     0x2
++
++#define FW_RCODE_COMPLETE           0x0
++#define FW_RCODE_DATA_ERROR         0x5
++#define FW_RCODE_TYPE_ERROR         0x6
++#define FW_RCODE_ADDRESS_ERROR      0x7
++
++#define FW_ACK_NONE                 0x0
++#define FW_ACK_COMPLETE             0x1
++#define FW_ACK_PENDING              0x2
++#define FW_ACK_BUSY_X               0x4
++#define FW_ACK_DATA_ERROR           0xd
++#define FW_ACK_TYPE_ERROR           0xe
++
++enum {
++    FW_SPEED_S100,
++    FW_SPEED_S200,
++    FW_SPEED_S400,
++    FW_SPEED_S800,
++};
++
++/*
++ * The header has the quadlets as they are on the wire, which sends their most
++ * significant byte first, and the data has the bytes in the order of the wire.
++ */
++typedef struct FwPacket {
++    uint32_t header[4];
++    unsigned int header_len;    /* in quadlets, 0 for no packet */
++    unsigned int data_len;      /* in bytes, without the padding */
++    uint8_t speed;
++    uint8_t data[FW_MAX_PAYLOAD];
++} FwPacket;
++
++#define FW_CYCLE_TIMER_HZ   24576000
++#define FW_TICKS_PER_CYCLE  3072
++#define FW_CYCLES_PER_SEC   8000
++
++typedef struct FwCycleTimer {
++    int64_t base_ns;
++    uint64_t base_ticks;
++    bool running;
++} FwCycleTimer;
++
++#define FW_NO_CYCLE         (-1)
++
++typedef struct FwLinkOps {
++    void (*bus_reset)(void *opaque);
++    /* The self-ID packets of all nodes, each followed by its inverse */
++    void (*self_id)(void *opaque, const uint32_t *packets, unsigned int num);
++    /* An interrupt of the PHY */
++    void (*phy_event)(void *opaque);
++    /* Returns an acknowledge code, and may fill in the response */
++    int (*receive)(void *opaque, const FwPacket *packet, FwPacket *response);
++    /* What became of the response from receive() */
++    void (*response_sent)(void *opaque, const FwPacket *response, int ack);
++    void (*receive_stream)(void *opaque, const FwPacket *packet);
++    void (*receive_phy)(void *opaque, const uint32_t *packet);
++    /*
++     * A cycle start packet, with the timer of the cycle master and the number
++     * of the cycle.  A master sends one per cycle only if some node wants
++     * cycles.  Otherwise it tells the others when its timer has changed, which
++     * has FW_NO_CYCLE for the number.
++     */
++    void (*cycle_start)(void *opaque, const FwCycleTimer *timer,
++                        int64_t cycle);
++    bool (*is_cycle_master)(void *opaque);
++    bool (*wants_cycles)(void *opaque);
++    /* The answer to wants_cycles() of some node has changed */
++    void (*cycles_changed)(void *opaque);
++} FwLinkOps;
++
++typedef struct FwPhy FwPhy;
++
++typedef struct FwPort {
++    FwPhy *peer;
++    uint8_t peer_port;
++    uint8_t control;            /* the bits of register 9 that are kept */
++    uint8_t max_speed;
++    bool disabled;
++    bool hard_disabled;
++} FwPort;
++
++struct FwPhy {
++    const FwLinkOps *link;      /* NULL if the node only repeats */
++    void *opaque;
++    uint8_t num_ports;
++    uint8_t speed;
++    uint8_t default_power_class;
++
++    FwPort ports[FW_MAX_PORTS];
++    QEMUTimer *reset_timer;
++    uint8_t id;
++    uint8_t parent_port;        /* num_ports if this is the root */
++    uint8_t gap_count;
++    uint8_t power_class;
++    uint8_t int_control;        /* register 5 */
++    uint8_t bridge;
++    uint8_t page_select;        /* register 7 */
++    bool root;
++    bool root_holdoff;
++    bool gap_count_set;
++    bool link_on;               /* the LPS signal of the link */
++    bool link_control;
++    bool contender;
++    bool in_reset;
++    bool initiated_reset;
++};
++
++extern const VMStateDescription vmstate_fw_phy;
++
++#define VMSTATE_FW_PHY(_field, _state) \
++    VMSTATE_STRUCT(_field, _state, 1, vmstate_fw_phy, FwPhy)
++
++/* An object that has a PHY to connect to */
++#define TYPE_FIREWIRE_NODE "firewire-node"
++typedef struct FirewireNodeClass FirewireNodeClass;
++DECLARE_CLASS_CHECKERS(FirewireNodeClass, FIREWIRE_NODE, TYPE_FIREWIRE_NODE)
++
++struct FirewireNodeClass {
++    InterfaceClass parent_class;
++
++    FwPhy *(*get_phy)(Object *obj);
++};
++
++void fw_phy_init(FwPhy *phy, const FwLinkOps *link, void *opaque,
++                 unsigned int num_ports, unsigned int speed,
++                 unsigned int power_class);
++bool fw_phy_connect(FwPhy *phy, unsigned int port, Object *peer,
++                    unsigned int peer_port, Error **errp);
++void fw_phy_reset(FwPhy *phy);
++void fw_phy_set_link_on(FwPhy *phy, bool on);
++uint8_t fw_phy_read(FwPhy *phy, unsigned int reg);
++void fw_phy_write(FwPhy *phy, unsigned int reg, uint8_t val);
++
++/*
++ * Returns the acknowledge code.  If the packet was answered at once, the
++ * response is filled in and is to be passed on with fw_send_response(), which
++ * leaves the sender time to note the acknowledge first.
++ */
++int fw_send_async(FwPhy *phy, const FwPacket *packet, FwPacket *response,
++                  FwPhy **responder);
++void fw_send_response(FwPhy *responder, const FwPacket *response);
++void fw_send_stream(FwPhy *phy, const FwPacket *packet);
++void fw_send_phy(FwPhy *phy, const uint32_t *packet);
++void fw_send_cycle_start(FwPhy *phy, const FwCycleTimer *timer, int64_t cycle);
++bool fw_has_cycle_master(FwPhy *phy);
++bool fw_wants_cycles(FwPhy *phy);
++void fw_cycles_changed(FwPhy *phy);
++
++static inline unsigned int fw_tcode(const FwPacket *packet)
++{
++    return packet->header[0] >> 4 & 0xf;
++}
++
++#endif
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 5046d203..523d17cb 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -196,6 +196,7 @@
+ #define PCI_VENDOR_ID_APPLE              0x106b
+ #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
+ #define PCI_DEVICE_ID_APPLE_K2_USB       0x0040
++#define PCI_DEVICE_ID_APPLE_K2_FW        0x0042
+ #define PCI_DEVICE_ID_APPLE_K2_PCI1      0x0045
+ #define PCI_DEVICE_ID_APPLE_K2_PCI2      0x0046
+ #define PCI_DEVICE_ID_APPLE_K2_PCI3      0x0047
+diff --git a/meson.build b/meson.build
+index 54b9cafd..a1eeaf63 100644
+--- a/meson.build
++++ b/meson.build
+@@ -3653,6 +3653,7 @@ if have_system
+     'hw/char',
+     'hw/display',
+     'hw/dma',
++    'hw/firewire',
+     'hw/fsi',
+     'hw/hexagon',
+     'hw/hyperv',
+-- 
+2.54.0 (Apple Git-157)
+

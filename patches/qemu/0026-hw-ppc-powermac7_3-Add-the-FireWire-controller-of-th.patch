@@ -1,0 +1,72 @@
+From 67f8b57f5fb860623940633d6de5ef352c6682c4 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:38:33 +0900
+Subject: [PATCH 26/26] hw/ppc/powermac7_3: Add the FireWire controller of the
+ K2
+
+Its bus is empty unless a node is connected to it, as in
+
+  -device firewire-repeater,peer=/machine/firewire,port=0,peer-port=2
+
+which is the hub of an Apple Cinema Display.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig       |  1 +
+ hw/ppc/powermac7_3.c | 14 ++++++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index a2c8e555..1782519f 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -163,6 +163,7 @@ config POWERMAC7_3
+     select KEYWEST_I2C
+     select MAC_FCU
+     select MAX6690
++    select OHCI1394
+     select TAS3004
+     select TMP105
+     select UNIN_PCI
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 4414bd51..879181b5 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -91,6 +91,9 @@
+ #define KERNEL_LOAD_ADDR    0x01000000
+ #define KERNEL_GAP          0x00100000
+ 
++/* One of Apple's EUI-64s, with zero for the part that is unique */
++#define G5_FIREWIRE_GUID    0x000d93fffe000000ull
++
+ #define G5_ATA_DMA_IRQ      0x26
+ 
+ /* Two bays for disks, and then the two places on the cable of the ATA one */
+@@ -422,6 +425,16 @@ static void g5_init_usb2(PCIBus *bus, int slot)
+     g5_init_companion(bus, PCI_DEVFN(slot, 1), usb_bus, 1, 2);
+ }
+ 
++static void g5_init_firewire(MachineState *machine, PCIBus *bus)
++{
++    PCIDevice *dev = pci_new(PCI_DEVFN(14, 0), "ohci1394");
++
++    /* Where a node to connect to it finds it */
++    object_property_add_child(OBJECT(machine), "firewire", OBJECT(dev));
++    qdev_prop_set_uint64(DEVICE(dev), "guid", G5_FIREWIRE_GUID);
++    pci_realize_and_unref(dev, bus, &error_fatal);
++}
++
+ static void g5_init_gmac(PCIBus *bus)
+ {
+     /* It was a "sungem" before it had a model of its own */
+@@ -449,6 +462,7 @@ static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
+         g5_init_usb2(buses[G5_BRIDGE_USB2], 11);
+     }
+ 
++    g5_init_firewire(machine, buses[G5_BRIDGE_ATA]);
+     g5_init_gmac(buses[G5_BRIDGE_GMAC]);
+     pci_init_nic_devices(buses[G5_BRIDGE_PCIX_A],
+                          MACHINE_GET_CLASS(machine)->default_nic);
+-- 
+2.54.0 (Apple Git-157)
+

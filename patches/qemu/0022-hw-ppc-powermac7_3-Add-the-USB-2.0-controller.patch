@@ -1,0 +1,565 @@
+From 74c97fafc75f75a4317393b3fb32da32b59c278f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:38:32 +0900
+Subject: [PATCH 22/26] hw/ppc/powermac7_3: Add the USB 2.0 controller
+
+It is a NEC uPD720101: two OHCI functions, with interrupts of their own,
+that share their five ports with an EHCI function.  They take turns with
+the ports, which hcd-ehci.c does not know, so the EHCI function registers
+its companions one port at a time.
+
+The OHCI functions, and the two in the K2, get a type that is not that of
+the other machines, instead of a pci-ohci with a different ID.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/Kconfig              |   2 +-
+ hw/ppc/powermac7_3.c        |  30 ++++-
+ hw/usb/Kconfig              |   6 +
+ hw/usb/hcd-ehci-upd720101.c | 174 ++++++++++++++++++++++++++++
+ hw/usb/hcd-ohci-g5.c        | 224 ++++++++++++++++++++++++++++++++++++
+ hw/usb/meson.build          |   1 +
+ include/hw/pci/pci_ids.h    |   3 +
+ 7 files changed, 433 insertions(+), 7 deletions(-)
+ create mode 100644 hw/usb/hcd-ehci-upd720101.c
+ create mode 100644 hw/usb/hcd-ohci-g5.c
+
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 3a57b64c..a2c8e555 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -154,7 +154,6 @@ config POWERMAC7_3
+     depends on PPC64
+     imply PCI_DEVICES
+     imply TEST_DEVICES
+-    imply USB_OHCI_PCI
+     select AD7417
+     select AT24C
+     select DS1631
+@@ -170,6 +169,7 @@ config POWERMAC7_3
+     select U3_DART
+     select U3_HT
+     select U3_VSP
++    select USB_POWERMAC7_3
+     select FW_CFG_PPC
+ 
+ config E500
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 609ee4b8..4414bd51 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -91,9 +91,6 @@
+ #define KERNEL_LOAD_ADDR    0x01000000
+ #define KERNEL_GAP          0x00100000
+ 
+-/* IDs of what is in K2 */
+-#define G5_USB_DEVICE_ID    0x0040
+-
+ #define G5_ATA_DMA_IRQ      0x26
+ 
+ /* Two bays for disks, and then the two places on the cable of the ATA one */
+@@ -400,10 +397,29 @@ static void g5_connect_irqs(DeviceState *agp, DeviceState *ht,
+ 
+ static PCIDevice *g5_init_usb(PCIBus *bus, int slot)
+ {
+-    PCIDevice *ohci = pci_create_simple(bus, PCI_DEVFN(slot, 0), "pci-ohci");
++    return pci_create_simple(bus, PCI_DEVFN(slot, 0), "k2-ohci");
++}
+ 
+-    pci_config_set_device_id(ohci->config, G5_USB_DEVICE_ID);
+-    return ohci;
++static void g5_init_companion(PCIBus *bus, int devfn, const char *usb_bus,
++                              int first_port, int num_ports)
++{
++    PCIDevice *dev = pci_new_multifunction(devfn, "upd720101-ohci");
++
++    qdev_prop_set_string(DEVICE(dev), "masterbus", usb_bus);
++    qdev_prop_set_uint32(DEVICE(dev), "firstport", first_port);
++    qdev_prop_set_uint32(DEVICE(dev), "num-ports", num_ports);
++    pci_realize_and_unref(dev, bus, &error_fatal);
++}
++
++/* A uPD720101: the odd ports go to the first OHCI and the others to the 2nd */
++static void g5_init_usb2(PCIBus *bus, int slot)
++{
++    PCIDevice *ehci = pci_create_simple(bus, PCI_DEVFN(slot, 2),
++                                        "upd720101-ehci");
++    const char *usb_bus = QLIST_FIRST(&DEVICE(ehci)->child_bus)->name;
++
++    g5_init_companion(bus, PCI_DEVFN(slot, 0), usb_bus, 0, 3);
++    g5_init_companion(bus, PCI_DEVFN(slot, 1), usb_bus, 1, 2);
+ }
+ 
+ static void g5_init_gmac(PCIBus *bus)
+@@ -429,6 +445,8 @@ static void g5_init_pci_devices(MachineState *machine, PCIBus *agp_bus,
+         usb = USB_BUS(QLIST_FIRST(&DEVICE(ohci)->child_bus));
+         usb_create_simple(usb, "usb-kbd");
+         usb_create_simple(usb, "usb-mouse");
++
++        g5_init_usb2(buses[G5_BRIDGE_USB2], 11);
+     }
+ 
+     g5_init_gmac(buses[G5_BRIDGE_GMAC]);
+diff --git a/hw/usb/Kconfig b/hw/usb/Kconfig
+index 0403e186..64810d50 100644
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -38,6 +38,12 @@ config USB_EHCI_SYSBUS
+     bool
+     select USB_EHCI
+ 
++config USB_POWERMAC7_3
++    bool
++    depends on PCI
++    select USB_EHCI_PCI
++    select USB_OHCI
++
+ config USB_XHCI
+     bool
+     select USB
+diff --git a/hw/usb/hcd-ehci-upd720101.c b/hw/usb/hcd-ehci-upd720101.c
+new file mode 100644
+index 00000000..42e1dce5
+--- /dev/null
++++ b/hw/usb/hcd-ehci-upd720101.c
+@@ -0,0 +1,174 @@
++/*
++ * EHCI function of the NEC uPD720101
++ *
++ * The values are the defaults in the user's manual (S16336EJ4V0UM), chapter 4,
++ * which has the registers.  What differs is what hcd-ehci.c does not have:
++ *
++ * - the power of the ports is always on, for which the manual has the PPC bit
++ *   of EXT1 cleared,
++ * - the frame list only has its default size,
++ * - there is no power management capability.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/pci/pci_device.h"
++#include "hw/usb/hcd-ehci.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++
++#define UPD720101_NUM_PORTS     5
++
++#define UPD720101_PORTWAKECAP   0x62
++#define UPD720101_EXT1          0xe0
++#define UPD720101_USBLEGSUP     0xe8
++
++/* Table 4-26: five ports, no PPC, and the only values for the private bits */
++#define UPD720101_EXT1_VALUE    0x6c903305
++
++/* Table 4-23 */
++#define UPD720101_EHCI_BAR_SIZE 0x100
++
++#define UPD720101_CAP_N_PCC     0x05    /* second byte of HCSPARAMS */
++
++#define TYPE_UPD720101_EHCI "upd720101-ehci"
++OBJECT_DECLARE_TYPE(UPD720101EHCIState, UPD720101EHCIClass, UPD720101_EHCI)
++
++struct UPD720101EHCIState {
++    EHCIPCIState parent_obj;
++
++    /* Those of hcd-ehci.c, but for the companions */
++    USBBusOps bus_ops;
++    void (*register_companion)(USBBus *bus, USBPort *ports[],
++                               uint32_t portcount, uint32_t firstport,
++                               Error **errp);
++};
++
++struct UPD720101EHCIClass {
++    PCIDeviceClass parent_class;
++
++    void (*parent_realize)(PCIDevice *dev, Error **errp);
++};
++
++/*
++ * The two OHCI functions take turns with the ports, where hcd-ehci.c gives a
++ * companion ports that follow each other.  So give it one port at a time.
++ */
++static void upd720101_register_companion(USBBus *bus, USBPort *ports[],
++                                         uint32_t portcount,
++                                         uint32_t firstport, Error **errp)
++{
++    EHCIState *s = container_of(bus, EHCIState, bus);
++    EHCIPCIState *pci = container_of(s, EHCIPCIState, ehci);
++    UPD720101EHCIState *u = UPD720101_EHCI(pci);
++    int companions = s->companion_count + 1;
++    uint32_t most = s->caps[UPD720101_CAP_N_PCC] & 0xf;
++    uint32_t i;
++
++    if (!portcount || portcount > s->portnr || firstport >= s->portnr ||
++        firstport + (portcount - 1) * 2 >= s->portnr) {
++        error_setg(errp, "there are only %u ports to share", s->portnr);
++        return;
++    }
++    /* First, so that there is nothing to undo */
++    for (i = 0; i < portcount; i++) {
++        if (s->companion_ports[firstport + i * 2]) {
++            error_setg(errp, "port %u has a companion assigned already",
++                       firstport + i * 2);
++            return;
++        }
++    }
++    for (i = 0; i < portcount; i++) {
++        u->register_companion(bus, &ports[i], 1, firstport + i * 2,
++                              &error_abort);
++    }
++
++    /* N_CC, and N_PCC, which is that of the companion with the most ports */
++    s->companion_count = companions;
++    s->caps[UPD720101_CAP_N_PCC] = companions << 4 | MAX(most, portcount);
++}
++
++static void upd720101_ehci_realize(PCIDevice *dev, Error **errp)
++{
++    ERRP_GUARD();
++    UPD720101EHCIState *u = UPD720101_EHCI(dev);
++    EHCIState *s = &PCI_EHCI(dev)->ehci;
++    uint8_t *config = dev->config;
++
++    UPD720101_EHCI_GET_CLASS(dev)->parent_realize(dev, errp);
++    if (*errp) {
++        return;
++    }
++
++    /* The parent does not pass on what is wrong with a property */
++    if (!s->bus.ops) {
++        error_setg(errp, "maxframes has to be from 8 to 512");
++        return;
++    }
++
++    u->bus_ops = *s->bus.ops;
++    u->register_companion = u->bus_ops.register_companion;
++    u->bus_ops.register_companion = upd720101_register_companion;
++    s->bus.ops = &u->bus_ops;
++
++    /* The other types use INTD */
++    qemu_free_irq(s->irq);
++    pci_set_byte(config + PCI_INTERRUPT_PIN, 3);
++    s->irq = pci_allocate_irq(dev);
++
++    pci_set_word(config + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
++    pci_set_byte(config + PCI_MIN_GNT, 0x10);
++    pci_set_byte(config + PCI_MAX_LAT, 0x22);
++    pci_set_word(config + UPD720101_PORTWAKECAP, 0x003f);
++    /* USBLEGSUP and USBLEGCTLSTS are elsewhere in the other types */
++    memset(config + 0x64, 0, 0x70 - 0x64);
++    pci_set_long(config + UPD720101_EXT1, UPD720101_EXT1_VALUE);
++    pci_set_long(config + UPD720101_USBLEGSUP, 0x00000001);
++}
++
++static void upd720101_ehci_init(Object *obj)
++{
++    EHCIState *s = &PCI_EHCI(obj)->ehci;
++
++    s->portnr = UPD720101_NUM_PORTS;
++    memory_region_set_size(&s->mem, UPD720101_EHCI_BAR_SIZE);
++    memory_region_set_size(&s->mem_ports, 4 * s->portnr);
++    s->caps[0x04] = s->portnr | 0x80;       /* the routing is in PORTROUTE */
++    s->caps[0x09] = UPD720101_USBLEGSUP;    /* EECP */
++    /* PORTROUTE: ports 1, 3 and 5 to the first OHCI, and 2 and 4 to the 2nd */
++    s->caps[0x0c] = 0x10;
++    s->caps[0x0d] = 0x10;
++}
++
++static void upd720101_ehci_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    UPD720101_EHCI_CLASS(klass)->parent_realize = k->realize;
++    k->realize = upd720101_ehci_realize;
++    k->vendor_id = PCI_VENDOR_ID_NEC;
++    k->device_id = PCI_DEVICE_ID_NEC_UPD720101_EHCI;
++    k->revision = 0x04;
++    k->subsystem_vendor_id = PCI_VENDOR_ID_NEC;
++    k->subsystem_id = PCI_DEVICE_ID_NEC_UPD720101_EHCI;
++    dc->desc = "NEC uPD720101 USB 2.0 controller";
++    /* This is also what makes the parent type take companions */
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++}
++
++static const TypeInfo upd720101_ehci_types[] = {
++    {
++        .name          = TYPE_UPD720101_EHCI,
++        .parent        = TYPE_PCI_EHCI,
++        .instance_size = sizeof(UPD720101EHCIState),
++        .class_size    = sizeof(UPD720101EHCIClass),
++        .instance_init = upd720101_ehci_init,
++        .class_init    = upd720101_ehci_class_init,
++    },
++};
++
++DEFINE_TYPES(upd720101_ehci_types)
+diff --git a/hw/usb/hcd-ohci-g5.c b/hw/usb/hcd-ohci-g5.c
+new file mode 100644
+index 00000000..5ae5d85a
+--- /dev/null
++++ b/hw/usb/hcd-ohci-g5.c
+@@ -0,0 +1,224 @@
++/*
++ * The OHCI functions of the Power Mac G5: those of Apple's K2, and those of
++ * the NEC uPD720101
++ *
++ * This is only the PCI side; hcd-ohci.c is the controller.
++ *
++ * The values for the K2 are from a real machine.  Those for the uPD720101 are
++ * the defaults in its user's manual (S16336EJ4V0UM), chapter 4.  Its power
++ * management capability is not there.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hcd-ohci.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/pci_device.h"
++#include "hw/usb/usb.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++/* Tables 4-6 and 4-16 of the manual, and the same in the K2 */
++#define G5_OHCI_BAR_SIZE        0x1000
++
++#define TYPE_G5_OHCI "g5-ohci"
++OBJECT_DECLARE_SIMPLE_TYPE(G5OHCIState, G5_OHCI)
++
++struct G5OHCIState {
++    PCIDevice parent_obj;
++
++    OHCIState ohci;
++    char *masterbus;
++    uint32_t num_ports;
++    uint32_t firstport;
++};
++
++typedef struct G5OHCIInfo {
++    const char *desc;
++    uint16_t vendor_id;
++    uint16_t device_id;
++    uint16_t subsystem_vendor_id;
++    uint16_t subsystem_id;
++    uint8_t revision;
++} G5OHCIInfo;
++
++static void g5_ohci_die(OHCIState *ohci)
++{
++    G5OHCIState *s = container_of(ohci, G5OHCIState, ohci);
++
++    ohci_sysbus_die(ohci);
++    pci_word_test_and_set_mask(PCI_DEVICE(s)->config + PCI_STATUS,
++                               PCI_STATUS_DETECTED_PARITY);
++}
++
++static void g5_ohci_realize(PCIDevice *dev, uint8_t min_gnt, uint8_t max_lat,
++                            Error **errp)
++{
++    G5OHCIState *s = G5_OHCI(dev);
++    Error *err = NULL;
++
++    pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
++    pci_set_byte(dev->config + PCI_CLASS_PROG, 0x10);
++    /* INTA for function 0, and INTB for function 1 */
++    pci_set_byte(dev->config + PCI_INTERRUPT_PIN, PCI_FUNC(dev->devfn) + 1);
++    pci_set_byte(dev->config + PCI_MIN_GNT, min_gnt);
++    pci_set_byte(dev->config + PCI_MAX_LAT, max_lat);
++
++    usb_ohci_init(&s->ohci, DEVICE(dev), s->num_ports, 0, s->masterbus,
++                  s->firstport, pci_get_address_space(dev), g5_ohci_die, &err);
++    if (err) {
++        error_propagate(errp, err);
++        return;
++    }
++    s->ohci.irq = pci_allocate_irq(dev);
++    /* hcd-ohci.c takes any offset, and has nothing beyond its registers */
++    memory_region_set_size(&s->ohci.mem, G5_OHCI_BAR_SIZE);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->ohci.mem);
++}
++
++static void k2_ohci_realize(PCIDevice *dev, Error **errp)
++{
++    if (PCI_FUNC(dev->devfn) != 0) {
++        error_setg(errp, "k2-ohci has to be function 0");
++        return;
++    }
++    /* Without one in the class, it has that of QEMU */
++    pci_set_word(dev->config + PCI_SUBSYSTEM_VENDOR_ID, 0);
++    pci_set_word(dev->config + PCI_SUBSYSTEM_ID, 0);
++    g5_ohci_realize(dev, 0x03, 0x56, errp);
++}
++
++static void upd720101_ohci_realize(PCIDevice *dev, Error **errp)
++{
++    if (PCI_FUNC(dev->devfn) > 1) {
++        error_setg(errp, "upd720101-ohci has to be function 0 or 1");
++        return;
++    }
++    g5_ohci_realize(dev, 0x01, 0x2a, errp);
++}
++
++static void g5_ohci_exit(PCIDevice *dev)
++{
++    G5OHCIState *s = G5_OHCI(dev);
++
++    ohci_bus_stop(&s->ohci);
++    if (s->ohci.async_td) {
++        usb_cancel_packet(&s->ohci.usb_packet);
++        s->ohci.async_td = 0;
++    }
++    ohci_stop_endpoints(&s->ohci);
++    if (!s->masterbus) {
++        usb_bus_release(&s->ohci.bus);
++    }
++    timer_free(s->ohci.eof_timer);
++    qemu_free_irq(s->ohci.irq);
++}
++
++static void g5_ohci_reset(DeviceState *dev)
++{
++    ohci_hard_reset(&G5_OHCI(dev)->ohci);
++}
++
++static const Property g5_ohci_properties[] = {
++    DEFINE_PROP_STRING("masterbus", G5OHCIState, masterbus),
++    DEFINE_PROP_UINT32("num-ports", G5OHCIState, num_ports, 3),
++    DEFINE_PROP_UINT32("firstport", G5OHCIState, firstport, 0),
++};
++
++static const VMStateDescription vmstate_g5_ohci = {
++    .name = "g5-ohci",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, G5OHCIState),
++        VMSTATE_STRUCT(ohci, G5OHCIState, 1, vmstate_ohci_state, OHCIState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void g5_ohci_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->exit = g5_ohci_exit;
++    k->class_id = PCI_CLASS_SERIAL_USB;
++    dc->vmsd = &vmstate_g5_ohci;
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++    device_class_set_props(dc, g5_ohci_properties);
++    device_class_set_legacy_reset(dc, g5_ohci_reset);
++}
++
++static void g5_ohci_set_info(ObjectClass *klass, const G5OHCIInfo *info)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = info->desc;
++    k->vendor_id = info->vendor_id;
++    k->device_id = info->device_id;
++    k->subsystem_vendor_id = info->subsystem_vendor_id;
++    k->subsystem_id = info->subsystem_id;
++    k->revision = info->revision;
++}
++
++static void k2_ohci_class_init(ObjectClass *klass, const void *data)
++{
++    PCI_DEVICE_CLASS(klass)->realize = k2_ohci_realize;
++    g5_ohci_set_info(klass, data);
++}
++
++static void upd720101_ohci_class_init(ObjectClass *klass, const void *data)
++{
++    PCI_DEVICE_CLASS(klass)->realize = upd720101_ohci_realize;
++    g5_ohci_set_info(klass, data);
++}
++
++static const G5OHCIInfo k2_ohci_info = {
++    .desc = "Apple K2 USB controller",
++    .vendor_id = PCI_VENDOR_ID_APPLE,
++    .device_id = PCI_DEVICE_ID_APPLE_K2_USB,
++    .revision = 0x01,
++};
++
++static const G5OHCIInfo upd720101_ohci_info = {
++    .desc = "NEC uPD720101 USB 1.1 controller",
++    .vendor_id = PCI_VENDOR_ID_NEC,
++    .device_id = PCI_DEVICE_ID_NEC_UPD720101_OHCI,
++    .subsystem_vendor_id = PCI_VENDOR_ID_NEC,
++    .subsystem_id = PCI_DEVICE_ID_NEC_UPD720101_OHCI,
++    .revision = 0x43,
++};
++
++static const TypeInfo g5_ohci_types[] = {
++    {
++        .name          = TYPE_G5_OHCI,
++        .parent        = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(G5OHCIState),
++        .abstract      = true,
++        .class_init    = g5_ohci_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    },
++    {
++        .name          = "k2-ohci",
++        .parent        = TYPE_G5_OHCI,
++        .class_init    = k2_ohci_class_init,
++        .class_data    = &k2_ohci_info,
++    },
++    {
++        .name          = "upd720101-ohci",
++        .parent        = TYPE_G5_OHCI,
++        .class_init    = upd720101_ohci_class_init,
++        .class_data    = &upd720101_ohci_info,
++    },
++};
++
++DEFINE_TYPES(g5_ohci_types)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index ef63bcc6..d859d528 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_USB_EHCI', if_true: files('hcd-ehci.c'))
+ system_ss.add(when: 'CONFIG_USB_EHCI_PCI', if_true: files('hcd-ehci-pci.c'))
+ system_ss.add(when: 'CONFIG_USB_EHCI_PCI_ASPEED', if_true: files('hcd-ehci-pci-aspeed.c'))
+ system_ss.add(when: 'CONFIG_USB_EHCI_SYSBUS', if_true: files('hcd-ehci-sysbus.c'))
++system_ss.add(when: 'CONFIG_USB_POWERMAC7_3', if_true: files('hcd-ehci-upd720101.c', 'hcd-ohci-g5.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI', if_true: files('hcd-xhci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_PCI', if_true: files('hcd-xhci-pci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_SYSBUS', if_true: files('hcd-xhci-sysbus.c'))
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 7c99c4f2..5046d203 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -195,6 +195,7 @@
+ 
+ #define PCI_VENDOR_ID_APPLE              0x106b
+ #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
++#define PCI_DEVICE_ID_APPLE_K2_USB       0x0040
+ #define PCI_DEVICE_ID_APPLE_K2_PCI1      0x0045
+ #define PCI_DEVICE_ID_APPLE_K2_PCI2      0x0046
+ #define PCI_DEVICE_ID_APPLE_K2_PCI3      0x0047
+@@ -292,6 +293,8 @@
+ #define PCI_DEVICE_ID_XEN_PLATFORM       0x0001
+ 
+ #define PCI_VENDOR_ID_NEC                0x1033
++#define PCI_DEVICE_ID_NEC_UPD720101_OHCI 0x0035
++#define PCI_DEVICE_ID_NEC_UPD720101_EHCI 0x00e0
+ #define PCI_DEVICE_ID_NEC_UPD720200      0x0194
+ 
+ #define PCI_VENDOR_ID_TEWS               0x1498
+-- 
+2.54.0 (Apple Git-157)
+

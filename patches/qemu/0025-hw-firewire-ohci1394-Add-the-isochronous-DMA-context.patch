@@ -1,0 +1,874 @@
+From 5029c7fcf3dbde57c393a379403540aead280f4b Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:38:33 +0900
+Subject: [PATCH 25/26] hw/firewire/ohci1394: Add the isochronous DMA contexts
+
+There is a cycle every 125 us, with a cycle start packet from the root if
+it is the cycle master.  A timer runs only while a context waits for one,
+or an interrupt does.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/firewire/meson.build      |   1 +
+ hw/firewire/ohci1394-async.c |  18 +
+ hw/firewire/ohci1394-isoch.c | 625 +++++++++++++++++++++++++++++++++++
+ hw/firewire/ohci1394.c       |  22 ++
+ hw/firewire/ohci1394.h       |  14 +
+ 5 files changed, 680 insertions(+)
+ create mode 100644 hw/firewire/ohci1394-isoch.c
+
+diff --git a/hw/firewire/meson.build b/hw/firewire/meson.build
+index 5e3d876f..dbce010d 100644
+--- a/hw/firewire/meson.build
++++ b/hw/firewire/meson.build
+@@ -7,4 +7,5 @@ system_ss.add(when: 'CONFIG_FIREWIRE', if_true: files(
+ system_ss.add(when: 'CONFIG_OHCI1394', if_true: files(
+   'ohci1394.c',
+   'ohci1394-async.c',
++  'ohci1394-isoch.c',
+ ))
+diff --git a/hw/firewire/ohci1394-async.c b/hw/firewire/ohci1394-async.c
+index d90b57ed..93d87901 100644
+--- a/hw/firewire/ohci1394-async.c
++++ b/hw/firewire/ohci1394-async.c
+@@ -53,6 +53,8 @@ static unsigned int ohci1394_tx_header_len(unsigned int tcode)
+     case FW_TCODE_LOCK_REQUEST:
+     case FW_TCODE_LOCK_RESPONSE:
+         return 4;
++    case FW_TCODE_STREAM:
++        return 2;
+     default:
+         return 0;
+     }
+@@ -92,6 +94,19 @@ static void ohci1394_make_header(Ohci1394State *s, FwPacket *packet,
+     header[0] = destination | (header[0] & 0xffff);
+ }
+ 
++/* Send a stream packet, whose header is the same in 7.8.3 and 9.6 */
++static unsigned int ohci1394_send_stream(Ohci1394State *s, FwPacket *packet)
++{
++    if (packet->data_len != packet->header[1] >> 16) {
++        return EVT_ACK_DATA_ERROR;
++    }
++    packet->header[0] = (packet->header[1] & 0xffff0000) |
++                        (packet->header[0] & 0xffff);
++    packet->header_len = 1;
++    fw_send_stream(&s->phy, packet);
++    return EVT_ACK_COMPLETE;
++}
++
+ /* Returns the event code */
+ static unsigned int ohci1394_send(Ohci1394State *s, FwPacket *packet,
+                                   bool is_response, FwPhy **responder)
+@@ -109,6 +124,9 @@ static unsigned int ohci1394_send(Ohci1394State *s, FwPacket *packet,
+         return EVT_ACK_COMPLETE;
+     }
+     packet->speed = packet->header[0] >> 16 & 7;
++    if (tcode == FW_TCODE_STREAM) {
++        return ohci1394_send_stream(s, packet);
++    }
+     if (packet->data_len != (ohci1394_tcode_has_block(tcode) ?
+                              packet->header[3] >> 16 : 0)) {
+         return EVT_ACK_DATA_ERROR;
+diff --git a/hw/firewire/ohci1394-isoch.c b/hw/firewire/ohci1394-isoch.c
+new file mode 100644
+index 00000000..6f3f7d30
+--- /dev/null
++++ b/hw/firewire/ohci1394-isoch.c
+@@ -0,0 +1,625 @@
++/*
++ * 1394 Open Host Controller, cycles and isochronous transfers
++ *
++ * The numbers in the comments are clauses of the 1394 Open Host Controller
++ * Interface Specification, Release 1.1.
++ *
++ * There are 8000 cycles a second, so a timer runs for them only if a context or
++ * an interrupt needs it.  What the other events would have been is worked out
++ * when a register is read.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/host-utils.h"
++#include "ohci1394.h"
++
++/* How many cycles to make up for when the timer is late; a guess */
++#define MAX_LATE_CYCLES         64
++
++/* 6.1: when the seventh bit of the seconds changes */
++#define CYCLES_PER_64_SECONDS   (64 * FW_CYCLES_PER_SEC)
++
++bool ohci1394_is_cycle_master(void *opaque)
++{
++    Ohci1394State *s = opaque;
++
++    return ohci1394_link_enabled(s) && s->phy.root && !s->phy.in_reset &&
++           s->link_control & LINK_CYCLE_MASTER &&
++           s->link_control & LINK_CYCLE_TIMER;
++}
++
++static bool ohci1394_it_runs(Ohci1394Context *ctx)
++{
++    return ctx->control & CTX_RUN && !(ctx->control & CTX_DEAD) &&
++           ctx->control & (CTX_ACTIVE | CTX_WAKE | CTX_IT_CYCLE_MATCH_EN);
++}
++
++bool ohci1394_wants_cycles(void *opaque)
++{
++    Ohci1394State *s = opaque;
++    unsigned int i;
++
++    if (!ohci1394_link_enabled(s)) {
++        return false;
++    }
++    for (i = 0; i < OHCI1394_NUM_IT; i++) {
++        if (ohci1394_it_runs(&s->it[i])) {
++            return true;
++        }
++    }
++    for (i = 0; i < OHCI1394_NUM_IR; i++) {
++        if (s->ir[i].control & CTX_RUN &&
++            s->ir[i].control & CTX_IR_CYCLE_MATCH_EN) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* The next cycle that has something to do, or FW_NO_CYCLE */
++static int64_t ohci1394_next_event(Ohci1394State *s, int64_t cycle)
++{
++    uint32_t events = s->int_mask & ~s->int_event;
++
++    if (events & INT_CYCLE_LOST && fw_has_cycle_master(&s->phy)) {
++        events &= ~INT_CYCLE_LOST;
++    }
++    if (events & (INT_CYCLE_SYNCH | INT_CYCLE_LOST) ||
++        ohci1394_wants_cycles(s) ||
++        (ohci1394_is_cycle_master(s) && fw_wants_cycles(&s->phy))) {
++        return cycle + 1;
++    }
++    if (events & INT_CYCLE_64_SECONDS) {
++        return QEMU_ALIGN_UP(cycle + 1, CYCLES_PER_64_SECONDS);
++    }
++    return FW_NO_CYCLE;
++}
++
++static void ohci1394_arm_timer(Ohci1394State *s)
++{
++    int64_t cycle = ohci1394_cycle(s);
++    int64_t next = ohci1394_next_event(s, cycle);
++    uint64_t ticks;
++
++    if (!s->runs_cycles) {
++        /* Those that nobody has asked for are not made up for */
++        s->last_run = cycle;
++    }
++    s->runs_cycles = s->timer.running && next == cycle + 1;
++    if (!s->timer.running || next == FW_NO_CYCLE) {
++        timer_del(s->cycle_event);
++        return;
++    }
++    ticks = next * FW_TICKS_PER_CYCLE - s->timer.base_ticks;
++    timer_mod(s->cycle_event, s->timer.base_ns + 1 +
++              muldiv64(ticks, NANOSECONDS_PER_SECOND, FW_CYCLE_TIMER_HZ));
++}
++
++/* The events of the cycles that have started since the last time */
++void ohci1394_update_cycles(Ohci1394State *s)
++{
++    int64_t cycle = ohci1394_cycle(s);
++    uint32_t events = INT_CYCLE_SYNCH;
++
++    if (cycle == s->last_cycle) {
++        return;
++    }
++    if (cycle / CYCLES_PER_64_SECONDS !=
++        s->last_cycle / CYCLES_PER_64_SECONDS) {
++        events |= INT_CYCLE_64_SECONDS;
++    }
++    if (ohci1394_link_enabled(s) && !fw_has_cycle_master(&s->phy)) {
++        events |= INT_CYCLE_LOST;
++    }
++    s->last_cycle = cycle;
++    ohci1394_raise(s, events);
++}
++
++/* Something that ohci1394_next_event() depends on may be different now */
++void ohci1394_isoch_changed(Ohci1394State *s)
++{
++    ohci1394_cycles_changed(s);
++    fw_cycles_changed(&s->phy);
++}
++
++void ohci1394_cycles_changed(void *opaque)
++{
++    Ohci1394State *s = opaque;
++
++    if (ohci1394_is_cycle_master(s)) {
++        fw_send_cycle_start(&s->phy, &s->timer, FW_NO_CYCLE);
++    }
++    ohci1394_arm_timer(s);
++}
++
++/* 9.2.2 and 10.3.2: start the contexts that have waited for this cycle */
++static void ohci1394_match_cycle(Ohci1394State *s, int64_t cycle)
++{
++    unsigned int match = cycle / FW_CYCLES_PER_SEC % 4 << 13 |
++                         cycle % FW_CYCLES_PER_SEC;
++    unsigned int i;
++
++    if (s->int_event & INT_CYCLE_INCONSISTENT) {
++        return;
++    }
++    for (i = 0; i < OHCI1394_NUM_IT; i++) {
++        Ohci1394Context *ctx = &s->it[i];
++
++        if (ctx->control & CTX_RUN && ctx->control & CTX_IT_CYCLE_MATCH_EN &&
++            (ctx->control & CTX_IT_CYCLE_MATCH) >> 16 == match) {
++            ctx->control &= ~CTX_IT_CYCLE_MATCH_EN;
++            ctx->control |= CTX_ACTIVE;
++        }
++    }
++    for (i = 0; i < OHCI1394_NUM_IR; i++) {
++        Ohci1394Context *ctx = &s->ir[i];
++
++        if (ctx->control & CTX_RUN && ctx->control & CTX_IR_CYCLE_MATCH_EN &&
++            (ctx->match >> 12 & 0x7fff) == match) {
++            ctx->control &= ~CTX_IR_CYCLE_MATCH_EN;
++            ctx->control |= CTX_ACTIVE;
++        }
++    }
++}
++
++/* Returns the event code */
++static unsigned int ohci1394_it_send(Ohci1394State *s, FwPacket *packet)
++{
++    if (!packet->header_len) {
++        /* 9.1.4: nothing is to be sent in this cycle */
++        return EVT_ACK_COMPLETE;
++    }
++    if (fw_tcode(packet) != FW_TCODE_STREAM) {
++        return EVT_TCODE_ERR;
++    }
++    if (packet->data_len != packet->header[1] >> 16) {
++        return EVT_UNKNOWN;
++    }
++    packet->speed = packet->header[0] >> 16 & 7;
++    packet->header[0] = (packet->header[1] & 0xffff0000) |
++                        (packet->header[0] & 0xffff);
++    packet->header_len = 1;
++    fw_send_stream(&s->phy, packet);
++    return EVT_ACK_COMPLETE;
++}
++
++/* 9.3.3: the cycle was lost, so do what the program has for that case */
++static void ohci1394_it_skip(Ohci1394State *s, Ohci1394Context *ctx,
++                             const uint32_t *desc)
++{
++    if (DESC_INT(desc[0]) == DESC_INT_ALWAYS) {
++        ohci1394_context_interrupt(s, ctx);
++    }
++    ohci1394_context_next(s, ctx, DESC_ADDRESS(ctx->cmdptr), desc[2]);
++}
++
++/* 9.3.1: one descriptor block, which is one packet at the most */
++static void ohci1394_it_block(Ohci1394State *s, Ohci1394Context *ctx,
++                              int64_t cycle, bool lost)
++{
++    uint32_t block[DESC_MAX_Z * DESC_QUADS];
++    unsigned int first = 0;
++    const uint32_t *desc;
++    uint32_t address;
++    unsigned int event;
++    unsigned int last;
++    bool stored = true;
++
++    if (!ohci1394_context_fetch(s, ctx, block, 1)) {
++        return;
++    }
++    if (lost) {
++        ohci1394_it_skip(s, ctx, block);
++        return;
++    }
++    if (DESC_CMD(block[0]) == DESC_STORE_VALUE &&
++        DESC_KEY(block[0]) == DESC_KEY_STORE) {
++        /* 9.1.6 */
++        stored = ohci1394_write_quad(s, block[1] & ~3u, DESC_COUNT(block[0]));
++        first = 1;
++    }
++    if (!ohci1394_gather(s, block, DESC_Z(ctx->cmdptr), first, &s->tx, &last,
++                         &event) ||
++        (s->tx.header_len ? s->tx.header_len != 2 : s->tx.data_len)) {
++        ohci1394_context_die(s, ctx, EVT_UNKNOWN);
++        return;
++    }
++    desc = block + last * DESC_QUADS;
++    address = DESC_ADDRESS(ctx->cmdptr) + last * DESC_SIZE;
++    if (!stored) {
++        /* 13.2.4 */
++        event = EVT_DATA_WRITE;
++    } else if (event == EVT_ACK_DATA_ERROR) {
++        /* Not a status that this kind of context has */
++        event = EVT_UNKNOWN;
++    } else if (!event) {
++        event = ohci1394_it_send(s, &s->tx);
++    }
++    ohci1394_context_set_event(ctx, event);
++    if (desc[0] & DESC_STATUS &&
++        !ohci1394_write_quad(s, address + 12,
++                             (ctx->control & CTX_STATUS) << 16 |
++                             ohci1394_time_stamp(cycle))) {
++        ohci1394_context_die(s, ctx, event);
++        return;
++    }
++    if (DESC_INT(desc[0]) == DESC_INT_ALWAYS) {
++        ohci1394_context_interrupt(s, ctx);
++    }
++    ohci1394_context_next(s, ctx, address, desc[2]);
++}
++
++static void ohci1394_transmit(Ohci1394State *s, int64_t cycle, bool lost)
++{
++    unsigned int i;
++
++    if (!ohci1394_link_enabled(s)) {
++        return;
++    }
++    ohci1394_match_cycle(s, cycle);
++    for (i = 0; i < OHCI1394_NUM_IT; i++) {
++        if (ohci1394_context_ready(s, &s->it[i])) {
++            ohci1394_it_block(s, &s->it[i], cycle, lost);
++        }
++    }
++}
++
++/* A cycle of which this node is the master, or that has none */
++static void ohci1394_run_cycle(Ohci1394State *s, int64_t cycle)
++{
++    if (ohci1394_is_cycle_master(s)) {
++        fw_send_cycle_start(&s->phy, &s->timer, cycle);
++        ohci1394_transmit(s, cycle, false);
++    } else if (!fw_has_cycle_master(&s->phy)) {
++        ohci1394_transmit(s, cycle, true);
++    }
++}
++
++void ohci1394_cycle_event(void *opaque)
++{
++    Ohci1394State *s = opaque;
++    MemReentrancyGuard *guard = &DEVICE(s)->mem_reentrancy_guard;
++    int64_t cycle = ohci1394_cycle(s);
++    int64_t from = MAX(s->last_run + 1, cycle - MAX_LATE_CYCLES + 1);
++
++    /* The DMA of other nodes must not get at our registers meanwhile */
++    guard->engaged_in_io = true;
++    ohci1394_update_cycles(s);
++    s->last_run = MAX(s->last_run, cycle);
++    for (; from <= cycle; from++) {
++        ohci1394_run_cycle(s, from);
++    }
++    guard->engaged_in_io = false;
++    ohci1394_arm_timer(s);
++}
++
++void ohci1394_cycle_start(void *opaque, const FwCycleTimer *timer,
++                          int64_t cycle)
++{
++    Ohci1394State *s = opaque;
++    int64_t old = ohci1394_cycle(s);
++    int64_t wrap = 128 * FW_CYCLES_PER_SEC;
++
++    if (!ohci1394_link_enabled(s)) {
++        return;
++    }
++    /* 5.13: the timer takes over the time of the master */
++    ohci1394_update_cycles(s);
++    s->timer = *timer;
++    if (!(s->link_control & LINK_CYCLE_TIMER)) {
++        s->timer.running = true;
++        s->timer.base_ticks = (uint64_t)ohci1394_cycle(s) * FW_TICKS_PER_CYCLE;
++        s->timer.base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        s->timer.running = false;
++    }
++    s->last_cycle = ohci1394_cycle(s);
++    s->last_run = s->last_cycle;
++    if (old % wrap != s->last_cycle % wrap) {
++        ohci1394_raise(s, INT_CYCLE_INCONSISTENT);
++    }
++    if (cycle != FW_NO_CYCLE) {
++        ohci1394_transmit(s, cycle, false);
++    }
++    ohci1394_arm_timer(s);
++}
++
++/* 10.2.2: a packet of its own for each descriptor block */
++static void ohci1394_ir_packet(Ohci1394State *s, Ohci1394Context *ctx,
++                               const uint32_t *block, unsigned int len)
++{
++    unsigned int num = DESC_Z(ctx->cmdptr);
++    unsigned int event = EVT_ACK_COMPLETE;
++    const uint8_t *stream = s->stream;
++    const uint32_t *desc = NULL;
++    unsigned int last;
++    unsigned int done = 0;
++    unsigned int used = 0;
++    unsigned int i;
++
++    for (last = 0; last < num; last++) {
++        const uint32_t *d = block + last * DESC_QUADS;
++
++        if (DESC_KEY(d[0]) || (DESC_CMD(d[0]) != DESC_INPUT_MORE &&
++                               DESC_CMD(d[0]) != DESC_INPUT_LAST)) {
++            last = num;
++            break;
++        }
++        if (DESC_CMD(d[0]) == DESC_INPUT_LAST) {
++            break;
++        }
++    }
++    if (last >= num) {
++        ohci1394_context_die(s, ctx, EVT_UNKNOWN);
++        return;
++    }
++    for (i = 0; i <= last; i++) {
++        desc = block + i * DESC_QUADS;
++        used = MIN(DESC_COUNT(desc[0]), len - done);
++        if (used && !ohci1394_write_mem(s, desc[1], stream + done, used)) {
++            /* 13.2.6: this is not fatal here */
++            event = EVT_DATA_WRITE;
++            break;
++        }
++        done += used;
++        if (done == len) {
++            break;
++        }
++    }
++    if (event == EVT_ACK_COMPLETE && done < len) {
++        event = EVT_LONG_PACKET;
++        i = last;
++    }
++    ohci1394_context_set_event(ctx, event);
++    if (desc[0] & DESC_STATUS &&
++        !ohci1394_write_quad(s, DESC_ADDRESS(ctx->cmdptr) + i * DESC_SIZE + 12,
++                             (ctx->control & CTX_STATUS) << 16 |
++                             (DESC_COUNT(desc[0]) - used))) {
++        ohci1394_context_die(s, ctx, event);
++        return;
++    }
++    desc = block + last * DESC_QUADS;
++    if (DESC_INT(desc[0]) == DESC_INT_ALWAYS) {
++        ohci1394_context_interrupt(s, ctx);
++    }
++    ohci1394_context_next(s, ctx, DESC_ADDRESS(ctx->cmdptr) + last * DESC_SIZE,
++                          desc[2]);
++}
++
++/* 10.1.2: a DUALBUFFER descriptor */
++typedef struct Ohci1394DualBuffer {
++    uint32_t ptr;
++    uint32_t desc[2 * DESC_QUADS];
++    uint32_t first_left;
++    uint32_t second_left;
++    uint32_t used;              /* of the second buffer */
++} Ohci1394DualBuffer;
++
++static bool ohci1394_read_dual(Ohci1394State *s, Ohci1394Context *ctx,
++                               Ohci1394DualBuffer *buf)
++{
++    unsigned int event = EVT_UNKNOWN;
++
++    if (DESC_Z(buf->ptr) == 2) {
++        if (ohci1394_read_quads(s, DESC_ADDRESS(buf->ptr), buf->desc,
++                                ARRAY_SIZE(buf->desc))) {
++            buf->first_left = MIN(buf->desc[3] >> 16, buf->desc[1] >> 16);
++            buf->second_left = MIN(DESC_COUNT(buf->desc[3]),
++                                   DESC_COUNT(buf->desc[1]));
++            buf->used = 0;
++            return true;
++        }
++        event = EVT_DESCRIPTOR_READ;
++    }
++    ctx->cmdptr = buf->ptr;
++    ohci1394_context_die(s, ctx, event);
++    return false;
++}
++
++/*
++ * Find the buffers for a packet: the first part goes to the first buffer of the
++ * first descriptor that is not complete, and the rest to the second buffers
++ * from there on.  Returns how many there are, and 0 if they do not suffice.
++ */
++static unsigned int ohci1394_find_duals(Ohci1394State *s, Ohci1394Context *ctx,
++                                        Ohci1394DualBuffer *bufs,
++                                        unsigned int len, unsigned int sync)
++{
++    uint32_t ptr = ctx->cmdptr;
++    unsigned int num = 0;
++    unsigned int i;
++
++    for (i = 0; i < OHCI1394_MAX_BUFFERS; i++) {
++        Ohci1394DualBuffer *buf = &bufs[num];
++
++        buf->ptr = ptr;
++        if (!ohci1394_read_dual(s, ctx, buf)) {
++            return 0;
++        }
++        if (num || (buf->first_left && buf->second_left)) {
++            if (!num) {
++                if (DESC_WAIT(buf->desc[0]) == 3 &&
++                    (ctx->match >> 8 & 0xf) != sync) {
++                    return 0;
++                }
++                len -= MIN(len, DESC_COUNT(buf->desc[0]));
++            }
++            buf->used = MIN(len, buf->second_left);
++            len -= buf->used;
++            num++;
++            if (!len) {
++                return num;
++            }
++        }
++        ptr = buf->desc[2];
++        if (!DESC_Z(ptr)) {
++            return 0;
++        }
++    }
++    return 0;
++}
++
++static bool ohci1394_write_dual(Ohci1394State *s, Ohci1394DualBuffer *buf,
++                                const uint8_t *stream)
++{
++    uint32_t offset = DESC_COUNT(buf->desc[1]) - buf->second_left;
++
++    return !buf->used ||
++           ohci1394_write_mem(s, (uint64_t)buf->desc[6] + offset, stream,
++                              buf->used);
++}
++
++/* 10.2.3 */
++static void ohci1394_ir_dual(Ohci1394State *s, Ohci1394Context *ctx,
++                             unsigned int len, unsigned int sync)
++{
++    g_autofree Ohci1394DualBuffer *bufs = g_new(Ohci1394DualBuffer,
++                                                OHCI1394_MAX_BUFFERS);
++    unsigned int num = ohci1394_find_duals(s, ctx, bufs, len, sync);
++    const uint8_t *stream = s->stream;
++    unsigned int first_size;
++    unsigned int first;
++    unsigned int i;
++
++    if (!num) {
++        return;
++    }
++    /* A packet that is too short for it still takes all of the first size */
++    first_size = MIN(DESC_COUNT(bufs[0].desc[0]), bufs[0].first_left);
++    first = MIN(len, DESC_COUNT(bufs[0].desc[0]));
++    ohci1394_context_set_event(ctx, EVT_ACK_COMPLETE);
++    if (first && !ohci1394_write_mem(s, (uint64_t)bufs[0].desc[5] +
++                                     (bufs[0].desc[1] >> 16) -
++                                     bufs[0].first_left, stream,
++                                     MIN(first, first_size))) {
++        ctx->cmdptr = bufs[0].ptr;
++        ohci1394_context_die(s, ctx, EVT_DATA_WRITE);
++        return;
++    }
++    stream += first;
++    for (i = 0; i < num; i++) {
++        ctx->cmdptr = bufs[i].ptr;
++        if (!ohci1394_write_dual(s, &bufs[i], stream)) {
++            ohci1394_context_die(s, ctx, EVT_DATA_WRITE);
++            return;
++        }
++        stream += bufs[i].used;
++    }
++    bufs[0].first_left -= first_size;
++    for (i = num; i-- > 0; ) {
++        Ohci1394DualBuffer *buf = &bufs[i];
++
++        buf->second_left -= buf->used;
++        if (!ohci1394_write_quad(s, DESC_ADDRESS(buf->ptr) + 12,
++                                 buf->first_left << 16 | buf->second_left)) {
++            ctx->cmdptr = buf->ptr;
++            ohci1394_context_die(s, ctx, EVT_ACK_COMPLETE);
++            return;
++        }
++        if ((!buf->first_left || !buf->second_left) &&
++            DESC_INT(buf->desc[0]) == DESC_INT_ALWAYS) {
++            ohci1394_context_interrupt(s, ctx);
++        }
++    }
++}
++
++/* Put what goes into memory in s->stream, see 10.6; returns the length */
++static unsigned int ohci1394_ir_stream(Ohci1394State *s, Ohci1394Context *ctx,
++                                       const FwPacket *packet)
++{
++    bool fill = ctx->control & CTX_IR_BUFFER_FILL &&
++                !(ctx->control & CTX_IR_DUAL_BUFFER);
++    bool header = ctx->control & CTX_IR_ISOCH_HEADER;
++    uint16_t time_stamp = ohci1394_time_stamp(ohci1394_cycle(s));
++    unsigned int padded = ROUND_UP(packet->data_len, 4);
++    unsigned int len = 0;
++
++    if (header) {
++        if (!fill) {
++            stl_le_p(s->stream, time_stamp);
++            len += 4;
++        }
++        stl_le_p(s->stream + len, packet->header[0]);
++        len += 4;
++    }
++    memset(s->stream + len, 0, padded);
++    memcpy(s->stream + len, packet->data, packet->data_len);
++    ohci1394_swap_data(s, s->stream + len, padded);
++    if (!fill || !header) {
++        return len + packet->data_len;
++    }
++    stl_le_p(s->stream + len + padded,
++             (ctx->control & CTX_STATUS) << 16 | time_stamp);
++    return len + padded + 4;
++}
++
++static void ohci1394_ir_receive(Ohci1394State *s, Ohci1394Context *ctx,
++                                const FwPacket *packet)
++{
++    unsigned int sync = packet->header[0] & 0xf;
++    uint32_t block[DESC_MAX_Z * DESC_QUADS];
++    unsigned int len;
++
++    ctx->control = (ctx->control & ~(CTX_EVENT | CTX_SPEED)) |
++                   EVT_ACK_COMPLETE | packet->speed << CTX_SPEED_SHIFT;
++    len = ohci1394_ir_stream(s, ctx, packet);
++    if (ctx->control & CTX_IR_DUAL_BUFFER) {
++        ohci1394_ir_dual(s, ctx, len, sync);
++        return;
++    }
++    if (ctx->control & CTX_IR_BUFFER_FILL) {
++        ohci1394_fill(s, ctx, s->stream, len, sync);
++        return;
++    }
++    if (!ohci1394_context_fetch(s, ctx, block, 1)) {
++        return;
++    }
++    if (DESC_WAIT(block[0]) != 3 || (ctx->match >> 8 & 0xf) == sync) {
++        ohci1394_ir_packet(s, ctx, block, len);
++    }
++}
++
++/* 10.3.3 and 10.4: whether the context is for the packet */
++static bool ohci1394_ir_match(Ohci1394State *s, Ohci1394Context *ctx,
++                              uint32_t header)
++{
++    unsigned int tag = header >> 14 & 3;
++    unsigned int channel = header >> 8 & 0x3f;
++    bool tag1_sync = ctx->match & 1u << 6 ||
++                     s->link_control & LINK_TAG1_SYNC_LOCK;
++
++    if (!(ctx->match >> (28 + tag) & 1) ||
++        (tag == 1 && tag1_sync && header & 0xc)) {
++        return false;
++    }
++    if (ctx->control & CTX_IR_MULTI_CHAN) {
++        return s->ir_channels >> channel & 1;
++    }
++    return (ctx->match & 0x3f) == channel;
++}
++
++void ohci1394_receive_stream(void *opaque, const FwPacket *packet)
++{
++    Ohci1394State *s = opaque;
++    unsigned int pass;
++    unsigned int i;
++
++    if (!ohci1394_link_enabled(s) || packet->speed > ohci1394_link_speed(s)) {
++        return;
++    }
++    /* 10.4.3: a context for several channels goes first */
++    for (pass = 0; pass < 2; pass++) {
++        for (i = 0; i < OHCI1394_NUM_IR; i++) {
++            Ohci1394Context *ctx = &s->ir[i];
++            bool multi = ctx->control & CTX_IR_MULTI_CHAN;
++
++            if (multi == !pass && ohci1394_context_ready(s, ctx) &&
++                ohci1394_ir_match(s, ctx, packet->header[0])) {
++                ohci1394_ir_receive(s, ctx, packet);
++                return;
++            }
++        }
++    }
++}
+diff --git a/hw/firewire/ohci1394.c b/hw/firewire/ohci1394.c
+index 61670745..f8b5e254 100644
+--- a/hw/firewire/ohci1394.c
++++ b/hw/firewire/ohci1394.c
+@@ -201,6 +201,8 @@ static void ohci1394_cycle_timer_write(Ohci1394State *s, uint32_t val)
+     s->timer.base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     s->timer.base_ticks = cycle * FW_TICKS_PER_CYCLE + offset;
+     s->last_cycle = cycle;
++    s->last_run = cycle;
++    ohci1394_isoch_changed(s);
+ }
+ 
+ static void ohci1394_cycle_timer_enable(Ohci1394State *s, bool enable)
+@@ -504,6 +506,7 @@ static void ohci1394_context_changed(Ohci1394State *s, Ohci1394Context *ctx)
+         ohci1394_async_kick(s);
+         return;
+     }
++    ohci1394_isoch_changed(s);
+ }
+ 
+ /* 9.2.2 and 10.3.2: whether the context has to wait for a certain cycle */
+@@ -692,6 +695,7 @@ static void ohci1394_soft_reset(Ohci1394State *s)
+     ohci1394_cycle_timer_enable(s, false);
+     timer_del(s->async_timer);
+     qemu_bh_cancel(s->async_bh);
++    timer_del(s->cycle_event);
+     fw_phy_set_link_on(&s->phy, false);
+     ohci1394_update_irq(s);
+ }
+@@ -711,6 +715,8 @@ static void ohci1394_reset(DeviceState *dev)
+     s->timer.base_ns = 0;
+     s->timer.base_ticks = 0;
+     s->last_cycle = 0;
++    s->last_run = 0;
++    s->runs_cycles = false;
+     fw_phy_reset(&s->phy);
+ }
+ 
+@@ -774,6 +780,7 @@ static void ohci1394_self_id(void *opaque, const uint32_t *packets,
+ 
+     s->node_id = NODE_ID_VALID | (s->phy.root ? NODE_ID_ROOT : 0) |
+                  NODE_ID_CPS | NODE_ID_BUS | s->phy.id;
++    ohci1394_isoch_changed(s);
+     if (!ohci1394_link_enabled(s) || !(s->link_control & LINK_RCV_SELF_ID)) {
+         return;
+     }
+@@ -852,6 +859,7 @@ static void ohci1394_hc_control_set(Ohci1394State *s, uint32_t val)
+     }
+     s->hc_control |= val & writable;
+     fw_phy_set_link_on(&s->phy, s->hc_control & HCC_LPS);
++    ohci1394_isoch_changed(s);
+ }
+ 
+ static void ohci1394_hc_control_clear(Ohci1394State *s, uint32_t val)
+@@ -868,6 +876,7 @@ static void ohci1394_link_control_write(Ohci1394State *s, uint32_t val)
+ {
+     s->link_control = val;
+     ohci1394_cycle_timer_enable(s, val & LINK_CYCLE_TIMER);
++    ohci1394_isoch_changed(s);
+ }
+ 
+ static void ohci1394_int_clear(Ohci1394State *s, uint32_t val)
+@@ -880,6 +889,7 @@ static void ohci1394_int_clear(Ohci1394State *s, uint32_t val)
+     if (val & INT_BUS_RESET) {
+         ohci1394_async_kick(s);
+     }
++    ohci1394_isoch_changed(s);
+     ohci1394_update_irq(s);
+ }
+ 
+@@ -1021,6 +1031,7 @@ static void ohci1394_int_write(Ohci1394State *s, hwaddr addr, uint32_t val)
+         s->int_mask = ohci1394_set_clear(s->int_mask, addr,
+                                          val & (INT_EVENTS |
+                                                 INT_MASTER_ENABLE));
++        ohci1394_isoch_changed(s);
+         break;
+     case 0x090:
+     case 0x094:
+@@ -1155,6 +1166,7 @@ static uint64_t ohci1394_mmio_read(void *opaque, hwaddr addr, unsigned size)
+         ohci1394_raise(s, INT_REG_ACCESS_FAIL);
+         return 0;
+     }
++    ohci1394_update_cycles(s);
+     val = ctx ? ohci1394_context_read(s, ctx, reg) :
+                 ohci1394_reg_read(s, addr);
+     trace_ohci1394_read(addr, val);
+@@ -1173,6 +1185,7 @@ static void ohci1394_mmio_write(void *opaque, hwaddr addr, uint64_t val,
+         ohci1394_raise(s, INT_REG_ACCESS_FAIL);
+         return;
+     }
++    ohci1394_update_cycles(s);
+     if (ctx) {
+         ohci1394_context_write(s, ctx, reg, val);
+     } else {
+@@ -1198,6 +1211,11 @@ static const FwLinkOps ohci1394_link_ops = {
+     .receive = ohci1394_receive,
+     .response_sent = ohci1394_response_sent,
+     .receive_phy = ohci1394_receive_phy,
++    .receive_stream = ohci1394_receive_stream,
++    .cycle_start = ohci1394_cycle_start,
++    .is_cycle_master = ohci1394_is_cycle_master,
++    .wants_cycles = ohci1394_wants_cycles,
++    .cycles_changed = ohci1394_cycles_changed,
+ };
+ 
+ static void ohci1394_init_context(Ohci1394Context *ctx,
+@@ -1242,6 +1260,7 @@ static void ohci1394_realize(PCIDevice *dev, Error **errp)
+     s->async_bh = qemu_bh_new_guarded(ohci1394_async_run, s,
+                                       &DEVICE(s)->mem_reentrancy_guard);
+     s->async_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ohci1394_async_event, s);
++    s->cycle_event = timer_new_ns(QEMU_CLOCK_VIRTUAL, ohci1394_cycle_event, s);
+ 
+     memory_region_init_io(&s->mmio, OBJECT(s), &ohci1394_mmio_ops, s,
+                           "ohci1394", OHCI1394_MMIO_SIZE);
+@@ -1293,6 +1312,7 @@ static const VMStateDescription vmstate_ohci1394 = {
+         VMSTATE_PCI_DEVICE(parent_obj, Ohci1394State),
+         VMSTATE_FW_PHY(phy, Ohci1394State),
+         VMSTATE_TIMER_PTR(async_timer, Ohci1394State),
++        VMSTATE_TIMER_PTR(cycle_event, Ohci1394State),
+         VMSTATE_UINT32(at_retries, Ohci1394State),
+         VMSTATE_UINT32(csr_data, Ohci1394State),
+         VMSTATE_UINT32(csr_compare, Ohci1394State),
+@@ -1333,6 +1353,8 @@ static const VMStateDescription vmstate_ohci1394 = {
+         VMSTATE_UINT64(timer.base_ticks, Ohci1394State),
+         VMSTATE_BOOL(timer.running, Ohci1394State),
+         VMSTATE_INT64(last_cycle, Ohci1394State),
++        VMSTATE_INT64(last_run, Ohci1394State),
++        VMSTATE_BOOL(runs_cycles, Ohci1394State),
+         VMSTATE_BOOL(reset_packet, Ohci1394State),
+         VMSTATE_END_OF_LIST()
+     }
+diff --git a/hw/firewire/ohci1394.h b/hw/firewire/ohci1394.h
+index e467c313..850cbf69 100644
+--- a/hw/firewire/ohci1394.h
++++ b/hw/firewire/ohci1394.h
+@@ -174,6 +174,7 @@ struct Ohci1394State {
+ 
+     QEMUBH *async_bh;
+     QEMUTimer *async_timer;
++    QEMUTimer *cycle_event;
+ 
+     uint32_t at_retries;
+     uint32_t csr_data;
+@@ -214,6 +215,8 @@ struct Ohci1394State {
+ 
+     FwCycleTimer timer;
+     int64_t last_cycle;         /* whose events have been raised */
++    int64_t last_run;           /* whose packets have been sent */
++    bool runs_cycles;           /* the timer is for the very next cycle */
+     bool reset_packet;          /* one is due in the AR request context */
+ 
+     /* Not part of the state, but too big for the stack */
+@@ -271,4 +274,15 @@ int ohci1394_receive(void *opaque, const FwPacket *packet, FwPacket *response);
+ void ohci1394_response_sent(void *opaque, const FwPacket *response, int ack);
+ void ohci1394_receive_phy(void *opaque, const uint32_t *packet);
+ 
++/* ohci1394-isoch.c */
++void ohci1394_cycle_event(void *opaque);
++void ohci1394_update_cycles(Ohci1394State *s);
++void ohci1394_cycles_changed(void *opaque);
++void ohci1394_isoch_changed(Ohci1394State *s);
++void ohci1394_cycle_start(void *opaque, const FwCycleTimer *timer,
++                          int64_t cycle);
++bool ohci1394_is_cycle_master(void *opaque);
++bool ohci1394_wants_cycles(void *opaque);
++void ohci1394_receive_stream(void *opaque, const FwPacket *packet);
++
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

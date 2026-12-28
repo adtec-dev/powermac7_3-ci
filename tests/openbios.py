@@ -20,6 +20,7 @@ COMMANDS = [
                    r"/mac-io@7/timer@15000",
                    r"/mac-io@7/fans@4c/fan@3",
                    r"/mac-io@7/escc-legacy@12000/ch-a@12004",
+                   r"/usb@b\b", r"/usb@b,1", r"/usb@b,2", r"/firewire@e",
                    r"\A(?![\s\S]*extint-gpio1)"]),
     ("dev /u3/i2c/cpuid .properties", [r"cpuid", r"6f ?a0 ?0f ?09"]),
     ("dev /u3/i2c .properties", [r"keywest-i2c", r"f8001003"]),
@@ -32,6 +33,7 @@ COMMANDS = [
     ("dev /openprom .properties", [r"OpenFirmware 4"]),
     ("dev /aliases .properties", [
         r'uni-n +"/u3"', r'usb0 +"/ht/pci@3/@8"', r'pci7 +"/ht/pci@7"',
+        r'usb-2c +"/ht/pci@4/@b,2"', r'k2-fw +"/ht/pci@5/firewire"',
         r'ki2c +"/ht/pci@3/mac-io/i2c"', r'sata +"/ht/pci@7/k2-sata-root"',
         r'k2-enet +"/ht/pci@6/ethernet"']),
     ("dev /ht/pci@3/mac-io .properties", [
@@ -59,6 +61,21 @@ COMMANDS = [
                               r"\branges\s.*f9 08 00 00 00 00 00 00 "
                               r"f9 08 00 00 00 08 00 00"]),
     ("dev /vsp/veo@f9280000 .properties", [r"f9280000\s+00080000"]),
+    ("dev /ht/pci@4/usb@b .properties",
+     [r"pci1033,35", r"D3cold", r"interrupts\s+0*1\b", r"#address-cells",
+      r"82025810\s+0+\s+80102000\s+0+\s+00001000"]),
+    ("dev /ht/pci@4/usb@b,1 .properties",
+     [r"pci1033,35", r"D3cold", r"interrupts\s+0*2\b",
+      r"82025910\s+0+\s+80101000\s+0+\s+00001000"]),
+    ("dev /ht/pci@4/usb@b,2 .properties",
+     [r"70 63 69 31 30 33 33 2c 65 30", r"ehci", r"D3cold",
+      r"interrupts\s+0*3\b", r"devsel-speed\s+1\b",
+      r"82025a10\s+0+\s+80100000\s+0+\s+00000100"]),
+    ("dev /ht/pci@5/firewire@e .properties",
+     [r"ieee1394", r"pci106b,5811", r"tuned-fifos", r"fast-back-to-back",
+      r"interrupts\s.*00 00 00 28 00 00 00 01", r"interrupt-parent",
+      r"local-guid\s.*00 0d 93 ff fe 00 00 00",
+      r"82037010\s+0+\s+80200000\s+0+\s+00001000"]),
 ]
 
 
@@ -68,7 +85,8 @@ MEM_BASE = 0x80000000
 MB = 1 << 20
 # Those of the real machine that do not depend on what else is there
 FIXED = {"pci@3/mac-io": 0x80000000, "pci@3/usb@9": 0x80080000,
-         "pci@3/usb@8": 0x80081000}
+         "pci@3/usb@8": 0x80081000, "pci@5/ata-6": 0x80204000,
+         "pci@6/ethernet": 0x80400000, "pci@7/k2-sata-root": 0x80600000}
 
 
 def cells(text, name):

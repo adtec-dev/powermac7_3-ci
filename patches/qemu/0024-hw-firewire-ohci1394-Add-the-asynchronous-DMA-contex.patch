@@ -1,0 +1,982 @@
+From 919daf9d43b3793940d1c32625947dfb03c46264 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:38:33 +0900
+Subject: [PATCH 24/26] hw/firewire/ohci1394: Add the asynchronous DMA contexts
+
+That is the transmission and the reception of requests and responses, with
+the filters, and the physical response unit, which reads and writes the
+memory of the guest for the other nodes.
+
+The descriptors come from the guest and can go round in circles, so there
+is a limit to how many are run before the guest gets to run again.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/firewire/meson.build      |   1 +
+ hw/firewire/ohci1394-async.c | 623 +++++++++++++++++++++++++++++++++++
+ hw/firewire/ohci1394.c       | 204 ++++++++++++
+ hw/firewire/ohci1394.h       |  28 ++
+ 4 files changed, 856 insertions(+)
+ create mode 100644 hw/firewire/ohci1394-async.c
+
+diff --git a/hw/firewire/meson.build b/hw/firewire/meson.build
+index 7cb6f060..5e3d876f 100644
+--- a/hw/firewire/meson.build
++++ b/hw/firewire/meson.build
+@@ -6,4 +6,5 @@ system_ss.add(when: 'CONFIG_FIREWIRE', if_true: files(
+ ))
+ system_ss.add(when: 'CONFIG_OHCI1394', if_true: files(
+   'ohci1394.c',
++  'ohci1394-async.c',
+ ))
+diff --git a/hw/firewire/ohci1394-async.c b/hw/firewire/ohci1394-async.c
+new file mode 100644
+index 00000000..d90b57ed
+--- /dev/null
++++ b/hw/firewire/ohci1394-async.c
+@@ -0,0 +1,623 @@
++/*
++ * 1394 Open Host Controller, asynchronous transfers
++ *
++ * The numbers in the comments are clauses of the 1394 Open Host Controller
++ * Interface Specification, Release 1.1.
++ *
++ * A node does not hear its own packets on the bus.  A request to our own node
++ * therefore ends like one to a node that is not there, and it is up to software
++ * to handle it, which the drivers do.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/main-loop.h"
++#include "ohci1394.h"
++
++/*
++ * How many packets to send before the guest gets to run again.  A program may
++ * have a loop, so there has to be a limit.  The rest follows a cycle later.
++ */
++#define ASYNC_BUDGET            64
++#define ASYNC_PAUSE_NS          125000
++
++/* 5.5.1 and 5.5.6: offsets in the address space of a node */
++#define CSR_FIRST               0xfffff000021cull
++#define CSR_LAST                0xfffff0000228ull
++#define ROM_FIRST               0xfffff0000400ull
++#define ROM_LAST                0xfffff00007ffull
++#define ROM_SIZE                0x400
++/* 3.3.2: writes below this need no response */
++#define REGISTER_SPACE          0xffff00000000ull
++
++static unsigned int ohci1394_bus(Ohci1394State *s)
++{
++    return (s->node_id & NODE_ID_BUS) >> 6;
++}
++
++/* 7.8: the size of the header in the descriptor, and 0 for a bad tcode */
++static unsigned int ohci1394_tx_header_len(unsigned int tcode)
++{
++    switch (tcode) {
++    case FW_TCODE_WRITE_RESPONSE:
++    case FW_TCODE_READ_QUADLET:
++    case FW_TCODE_PHY:
++        return 3;
++    case FW_TCODE_WRITE_QUADLET:
++    case FW_TCODE_WRITE_BLOCK:
++    case FW_TCODE_READ_BLOCK:
++    case FW_TCODE_READ_QUADLET_RESP:
++    case FW_TCODE_READ_BLOCK_RESP:
++    case FW_TCODE_LOCK_REQUEST:
++    case FW_TCODE_LOCK_RESPONSE:
++        return 4;
++    default:
++        return 0;
++    }
++}
++
++static bool ohci1394_tcode_has_block(unsigned int tcode)
++{
++    return tcode == FW_TCODE_WRITE_BLOCK || tcode == FW_TCODE_READ_BLOCK_RESP ||
++           tcode == FW_TCODE_LOCK_REQUEST || tcode == FW_TCODE_LOCK_RESPONSE;
++}
++
++static bool ohci1394_tcode_has_quadlet(unsigned int tcode)
++{
++    return tcode == FW_TCODE_WRITE_QUADLET ||
++           tcode == FW_TCODE_READ_QUADLET_RESP;
++}
++
++/*
++ * Turn the header of the descriptor (7.8) into that of the wire, which has the
++ * destination where the speed and the like are
++ */
++static void ohci1394_make_header(Ohci1394State *s, FwPacket *packet,
++                                 unsigned int tcode)
++{
++    uint32_t *header = packet->header;
++    unsigned int bus = header[0] & 1u << 23 ? ohci1394_bus(s) : FW_LOCAL_BUS;
++    uint32_t source = bus << 6 | (s->node_id & NODE_ID_NODE);
++    uint32_t destination = header[1] & 0xffff0000;
++
++    if (ohci1394_tcode_has_quadlet(tcode)) {
++        stl_le_p(packet->data, header[3]);
++        packet->data_len = 4;
++        packet->header_len = 3;
++        ohci1394_swap_data(s, packet->data, 4);
++    }
++    header[1] = source << 16 | (header[1] & 0xffff);
++    header[0] = destination | (header[0] & 0xffff);
++}
++
++/* Returns the event code */
++static unsigned int ohci1394_send(Ohci1394State *s, FwPacket *packet,
++                                  bool is_response, FwPhy **responder)
++{
++    unsigned int tcode = fw_tcode(packet);
++    int ack;
++
++    if (!packet->header_len ||
++        packet->header_len != ohci1394_tx_header_len(tcode) ||
++        (tcode == FW_TCODE_PHY && is_response)) {
++        return EVT_TCODE_ERR;
++    }
++    if (tcode == FW_TCODE_PHY) {
++        fw_send_phy(&s->phy, &packet->header[1]);
++        return EVT_ACK_COMPLETE;
++    }
++    packet->speed = packet->header[0] >> 16 & 7;
++    if (packet->data_len != (ohci1394_tcode_has_block(tcode) ?
++                             packet->header[3] >> 16 : 0)) {
++        return EVT_ACK_DATA_ERROR;
++    }
++    if (!(s->node_id & NODE_ID_VALID)) {
++        return EVT_MISSING_ACK;
++    }
++    ohci1394_make_header(s, packet, tcode);
++    ack = fw_send_async(&s->phy, packet, &s->response, responder);
++    return ack == FW_ACK_NONE ? EVT_MISSING_ACK : EVT_ACK | ack;
++}
++
++/* 7.1.5.3.3 */
++static bool ohci1394_is_late(Ohci1394State *s, uint16_t time_stamp)
++{
++    uint16_t now = ohci1394_time_stamp(ohci1394_cycle(s));
++    unsigned int seconds = ((time_stamp >> 13) - (now >> 13)) & 7;
++
++    if (seconds) {
++        return seconds & 4;
++    }
++    return (time_stamp & 0x1fff) < (now & 0x1fff);
++}
++
++/* Process one descriptor block.  Returns whether there may be another one. */
++static bool ohci1394_at_block(Ohci1394State *s, Ohci1394Context *ctx)
++{
++    bool is_response = ctx->type == CTX_AT_RESPONSE;
++    uint32_t block[DESC_MAX_Z * DESC_QUADS];
++    FwPhy *responder = NULL;
++    const uint32_t *desc;
++    uint32_t address;
++    unsigned int event;
++    unsigned int last;
++    uint16_t time_stamp;
++
++    /* Every block has a header, which takes two descriptors */
++    if (!ohci1394_context_fetch(s, ctx, block, 2)) {
++        return false;
++    }
++    if (!ohci1394_gather(s, block, DESC_Z(ctx->cmdptr), 0, &s->tx, &last,
++                         &event)) {
++        ohci1394_context_die(s, ctx, EVT_UNKNOWN);
++        return false;
++    }
++    desc = block + last * DESC_QUADS;
++    address = DESC_ADDRESS(ctx->cmdptr) + last * DESC_SIZE;
++    if (s->int_event & INT_BUS_RESET) {
++        /* 7.2.3.2 */
++        event = EVT_FLUSHED;
++    } else if (is_response && ohci1394_is_late(s, block[3])) {
++        event = EVT_TIMEOUT;
++    } else if (!event) {
++        event = ohci1394_send(s, &s->tx, is_response, &responder);
++    }
++    ohci1394_context_set_event(ctx, event);
++
++    time_stamp = ohci1394_time_stamp(ohci1394_cycle(s));
++    if (desc[0] & DESC_PING) {
++        /* 7.1.5.3.2: the round trip took no time */
++        time_stamp = 0;
++    }
++    if (!ohci1394_write_quad(s, address + 12,
++                             (ctx->control & CTX_STATUS) << 16 | time_stamp)) {
++        ohci1394_context_die(s, ctx, event);
++    } else {
++        if (DESC_INT(desc[0]) == DESC_INT_ALWAYS ||
++            (DESC_INT(desc[0]) == DESC_INT_ERROR &&
++             event != EVT_ACK_COMPLETE && event != EVT_ACK_PENDING)) {
++            ohci1394_context_interrupt(s, ctx);
++        }
++        ohci1394_context_next(s, ctx, address, desc[2]);
++    }
++    /* Only now, so that the request has its status before the response comes */
++    if (responder && s->response.header_len) {
++        fw_send_response(responder, &s->response);
++    }
++    return true;
++}
++
++/*
++ * 8.4.2: append a packet and its trailer to the buffers of a context.  Data is
++ * padded to a quadlet.
++ */
++static Ohci1394Fill ohci1394_ar_store(Ohci1394State *s, Ohci1394Context *ctx,
++                                      const FwPacket *packet,
++                                      unsigned int event)
++{
++    unsigned int data_len = ROUND_UP(packet->data_len, 4);
++    unsigned int len = 0;
++    Ohci1394Fill result;
++    unsigned int i;
++
++    ctx->control = (ctx->control & ~(CTX_EVENT | CTX_SPEED)) | event |
++                   packet->speed << CTX_SPEED_SHIFT;
++    for (i = 0; i < packet->header_len; i++, len += 4) {
++        stl_le_p(s->stream + len, packet->header[i]);
++    }
++    memset(s->stream + len, 0, data_len);
++    memcpy(s->stream + len, packet->data, packet->data_len);
++    ohci1394_swap_data(s, s->stream + len, data_len);
++    len += data_len;
++    stl_le_p(s->stream + len, (ctx->control & CTX_STATUS) << 16 |
++                              ohci1394_time_stamp(ohci1394_cycle(s)));
++    result = ohci1394_fill(s, ctx, s->stream, len + 4, -1);
++    if (result == FILL_DONE) {
++        ohci1394_raise(s, ctx->type == CTX_AR_REQUEST ? INT_RQPKT : INT_RSPKT);
++    }
++    return result;
++}
++
++/* 8.4.2.3: false if the packet that tells of a bus reset is still due */
++static bool ohci1394_store_reset_packet(Ohci1394State *s)
++{
++    g_autofree FwPacket *packet = NULL;
++
++    if (!s->reset_packet) {
++        return true;
++    }
++    if (ohci1394_context_ready(s, &s->ar[0])) {
++        packet = g_new0(FwPacket, 1);
++        packet->header[0] = FW_TCODE_PHY << 4;
++        packet->header[2] = s->self_id_count & 0x00ff0000;
++        packet->header_len = 3;
++        if (ohci1394_ar_store(s, &s->ar[0], packet,
++                              EVT_BUS_RESET) == FILL_NO_ROOM) {
++            return false;
++        }
++    }
++    s->reset_packet = false;
++    return true;
++}
++
++/* Returns the acknowledge code; the one for success is given */
++static int ohci1394_ar_receive(Ohci1394State *s, Ohci1394Context *ctx,
++                               const FwPacket *packet, int ack)
++{
++    Ohci1394Fill result;
++
++    if (ctx->type == CTX_AR_REQUEST && !ohci1394_store_reset_packet(s)) {
++        return FW_ACK_BUSY_X;
++    }
++    if (ctx->control & CTX_DEAD) {
++        /* 3.3.1.1: the packet is dropped */
++        return FW_ACK_PENDING;
++    }
++    if (!ohci1394_context_ready(s, ctx)) {
++        return FW_ACK_NONE;
++    }
++    result = ohci1394_ar_store(s, ctx, packet, EVT_ACK | ack);
++    return result == FILL_NO_ROOM ? FW_ACK_BUSY_X : ack;
++}
++
++void ohci1394_async_run(void *opaque)
++{
++    Ohci1394State *s = opaque;
++    unsigned int budget = ASYNC_BUDGET;
++    bool more = true;
++    unsigned int i;
++
++    if (!ohci1394_link_enabled(s)) {
++        return;
++    }
++    ohci1394_store_reset_packet(s);
++    while (more && budget) {
++        more = false;
++        /* Take turns, as neither context may block the other one */
++        for (i = 0; i < 2 && budget; i++) {
++            if (ohci1394_context_ready(s, &s->at[i])) {
++                more |= ohci1394_at_block(s, &s->at[i]);
++                budget--;
++            }
++        }
++    }
++    if (more) {
++        timer_mod(s->async_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  ASYNC_PAUSE_NS);
++    }
++}
++
++void ohci1394_async_event(void *opaque)
++{
++    ohci1394_async_kick(opaque);
++}
++
++void ohci1394_async_kick(Ohci1394State *s)
++{
++    qemu_bh_schedule(s->async_bh);
++}
++
++/* 7.8: the retry code for a node without dual-phase retry */
++#define HEADER_RETRY_X          (1u << 8)
++
++/* 12.3; returns where the data goes, which has to be filled in */
++static uint8_t *ohci1394_make_response(Ohci1394State *s, FwPacket *response,
++                                       const FwPacket *request,
++                                       unsigned int rcode, unsigned int len)
++{
++    unsigned int tcode = fw_tcode(request);
++    unsigned int reply;
++
++    response->header_len = 3;
++    switch (tcode) {
++    case FW_TCODE_READ_QUADLET:
++        reply = FW_TCODE_READ_QUADLET_RESP;
++        break;
++    case FW_TCODE_READ_BLOCK:
++        reply = FW_TCODE_READ_BLOCK_RESP;
++        response->header_len = 4;
++        break;
++    case FW_TCODE_LOCK_REQUEST:
++        reply = FW_TCODE_LOCK_RESPONSE;
++        response->header_len = 4;
++        break;
++    default:
++        reply = FW_TCODE_WRITE_RESPONSE;
++        break;
++    }
++    response->header[0] = (request->header[1] & 0xffff0000) |
++                          (request->header[0] & 0xfc00) | HEADER_RETRY_X |
++                          reply << 4;
++    response->header[1] = (request->header[0] & 0xffc00000) |
++                          (s->node_id & NODE_ID_NODE) << 16 | rcode << 12;
++    response->header[2] = 0;
++    response->header[3] = len << 16;
++    if (tcode == FW_TCODE_LOCK_REQUEST) {
++        response->header[3] |= request->header[3] & 0xffff;
++    }
++    response->speed = request->speed;
++    response->data_len = len;
++    memset(response->data, 0, ROUND_UP(len, 4));
++    return response->data;
++}
++
++/* Read memory in the order of the wire */
++static bool ohci1394_read_payload(Ohci1394State *s, uint64_t addr,
++                                  uint8_t *data, unsigned int len)
++{
++    unsigned int padded = ROUND_UP(len, 4);
++
++    /* With swapped data, the last bytes come from the end of their quadlet */
++    if (!ohci1394_read_mem(s, addr, data,
++                           s->hc_control & HCC_NO_BYTE_SWAP ? padded : len)) {
++        return false;
++    }
++    ohci1394_swap_data(s, data, padded);
++    memset(data + len, 0, padded - len);
++    return true;
++}
++
++static uint64_t ohci1394_offset(const FwPacket *packet)
++{
++    return (uint64_t)(packet->header[1] & 0xffff) << 32 | packet->header[2];
++}
++
++/* 5.5.1: bus management CSRs */
++static int ohci1394_csr_request(Ohci1394State *s, const FwPacket *packet,
++                                FwPacket *response)
++{
++    unsigned int sel = (ohci1394_offset(packet) - CSR_FIRST) / 4;
++    unsigned int tcode = fw_tcode(packet);
++    uint32_t old;
++
++    if (packet->header[2] & 3) {
++        return FW_ACK_TYPE_ERROR;
++    }
++    if (tcode == FW_TCODE_READ_QUADLET) {
++        old = s->csr[sel];
++    } else if (tcode == FW_TCODE_LOCK_REQUEST && packet->data_len == 8 &&
++               (packet->header[3] & 0xffff) == FW_EXTCODE_COMPARE_SWAP) {
++        old = ohci1394_compare_swap(s, sel, ldl_be_p(packet->data),
++                                    ldl_be_p(packet->data + 4));
++    } else {
++        return FW_ACK_TYPE_ERROR;
++    }
++    stl_be_p(ohci1394_make_response(s, response, packet, FW_RCODE_COMPLETE, 4),
++             old);
++    return FW_ACK_PENDING;
++}
++
++/* 5.5.2 to 5.5.5: the start of the configuration ROM is in registers */
++static bool ohci1394_rom_register(Ohci1394State *s, unsigned int index,
++                                  uint32_t *val)
++{
++    const uint32_t regs[] = {
++        s->rom_header, 0x31333934, s->bus_options, s->guid_hi, s->guid_lo,
++    };
++
++    if (index >= ARRAY_SIZE(regs)) {
++        return false;
++    }
++    *val = regs[index];
++    return true;
++}
++
++static int ohci1394_rom_request(Ohci1394State *s, const FwPacket *packet,
++                                FwPacket *response)
++{
++    unsigned int offset = ohci1394_offset(packet) - ROM_FIRST;
++    unsigned int tcode = fw_tcode(packet);
++    unsigned int len = 4;
++    uint32_t val;
++    uint8_t *data;
++
++    if (tcode == FW_TCODE_READ_BLOCK && s->hc_control & HCC_BIB_IMAGE_VALID) {
++        len = packet->header[3] >> 16;
++        if (packet->header[3] & 0xffff || len > ROM_SIZE - offset) {
++            return FW_ACK_TYPE_ERROR;
++        }
++    } else if (tcode != FW_TCODE_READ_QUADLET || offset % 4) {
++        return FW_ACK_TYPE_ERROR;
++    }
++    if (s->rom_error) {
++        /* 5.5.6: no responses until there is a soft reset */
++        return FW_ACK_NONE;
++    }
++    data = ohci1394_make_response(s, response, packet, FW_RCODE_COMPLETE, len);
++    if (tcode == FW_TCODE_READ_QUADLET &&
++        ohci1394_rom_register(s, offset / 4, &val)) {
++        stl_be_p(data, val);
++    } else if (!ohci1394_read_payload(s, (uint64_t)s->rom_map + offset, data,
++                                      len)) {
++        ohci1394_make_response(s, response, packet, FW_RCODE_DATA_ERROR,
++                               tcode == FW_TCODE_READ_BLOCK ? 0 : 4);
++    }
++    return FW_ACK_PENDING;
++}
++
++/* 5.14: whether a filter lets the sender of a request through */
++static bool ohci1394_filter(Ohci1394State *s, uint64_t filter,
++                            const FwPacket *packet)
++{
++    unsigned int source = packet->header[1] >> 16;
++    unsigned int bus = source >> 6;
++
++    if (filter >> 63) {
++        return true;
++    }
++    if (bus != FW_LOCAL_BUS && bus != ohci1394_bus(s)) {
++        return false;
++    }
++    return filter >> (source & 0x3f) & 1;
++}
++
++static int ohci1394_physical_write(Ohci1394State *s, const FwPacket *packet,
++                                   FwPacket *response)
++{
++    uint64_t offset = ohci1394_offset(packet);
++    unsigned int len = packet->data_len;
++    unsigned int padded = ROUND_UP(len, 4);
++    /* 13.2.8: the one error that can be recorded has to be free for a post */
++    bool posted = s->hc_control & HCC_POSTED_WRITE &&
++                  !(s->int_event & INT_POSTED_WRITE_ERR);
++    bool swap = s->hc_control & HCC_NO_BYTE_SWAP;
++
++    memset(s->stream, 0, padded);
++    memcpy(s->stream, packet->data, len);
++    ohci1394_swap_data(s, s->stream, padded);
++    if (!ohci1394_write_mem(s, offset, s->stream, swap ? padded : len)) {
++        if (posted) {
++            uint64_t source = packet->header[1] >> 16;
++
++            s->posted_write_address = source << 48 | offset;
++            ohci1394_raise(s, INT_POSTED_WRITE_ERR);
++            return FW_ACK_COMPLETE;
++        }
++        ohci1394_make_response(s, response, packet, FW_RCODE_DATA_ERROR, 0);
++        return FW_ACK_PENDING;
++    }
++    if (posted) {
++        return FW_ACK_COMPLETE;
++    }
++    ohci1394_make_response(s, response, packet, FW_RCODE_COMPLETE, 0);
++    return FW_ACK_PENDING;
++}
++
++static int ohci1394_physical_read(Ohci1394State *s, const FwPacket *packet,
++                                  FwPacket *response)
++{
++    bool is_block = fw_tcode(packet) == FW_TCODE_READ_BLOCK;
++    unsigned int len = is_block ? packet->header[3] >> 16 : 4;
++    uint8_t *data;
++
++    /* What the response could not carry at this speed */
++    if (len > 512u << packet->speed) {
++        return FW_ACK_TYPE_ERROR;
++    }
++    data = ohci1394_make_response(s, response, packet, FW_RCODE_COMPLETE, len);
++    if (!ohci1394_read_payload(s, ohci1394_offset(packet), data, len)) {
++        /* 13.2.7 */
++        ohci1394_make_response(s, response, packet, FW_RCODE_DATA_ERROR,
++                               is_block ? 0 : 4);
++    }
++    return FW_ACK_PENDING;
++}
++
++static bool ohci1394_is_physical(Ohci1394State *s, const FwPacket *packet)
++{
++    unsigned int tcode = fw_tcode(packet);
++    uint64_t end = (uint64_t)s->phys_upper_bound << 16;
++    unsigned int len = 4;
++
++    if (tcode == FW_TCODE_LOCK_REQUEST) {
++        return false;
++    }
++    if (tcode == FW_TCODE_WRITE_BLOCK || tcode == FW_TCODE_READ_BLOCK) {
++        if (packet->header[3] & 0xffff) {
++            return false;
++        }
++        len = packet->header[3] >> 16;
++    }
++    return ohci1394_offset(packet) + len <= end &&
++           ohci1394_filter(s, s->phys_filter, packet);
++}
++
++/* 3.3.2: the acknowledge for a request that software is going to handle */
++static int ohci1394_request_ack(Ohci1394State *s, const FwPacket *packet)
++{
++    unsigned int tcode = fw_tcode(packet);
++    uint64_t offset = ohci1394_offset(packet);
++
++    if (offset < (uint64_t)s->phys_upper_bound << 16 ||
++        offset >= REGISTER_SPACE) {
++        return FW_ACK_PENDING;
++    }
++    if (tcode == FW_TCODE_WRITE_QUADLET ||
++        (tcode == FW_TCODE_WRITE_BLOCK && !(packet->header[3] & 0xffff))) {
++        return FW_ACK_COMPLETE;
++    }
++    return FW_ACK_PENDING;
++}
++
++static int ohci1394_request(Ohci1394State *s, const FwPacket *packet,
++                            FwPacket *response)
++{
++    uint64_t offset = ohci1394_offset(packet);
++    unsigned int tcode = fw_tcode(packet);
++
++    if (offset >= CSR_FIRST && offset < CSR_LAST + 4) {
++        return ohci1394_csr_request(s, packet, response);
++    }
++    if (offset >= ROM_FIRST && offset <= ROM_LAST) {
++        return ohci1394_rom_request(s, packet, response);
++    }
++    if (!ohci1394_filter(s, s->async_filter, packet)) {
++        return FW_ACK_NONE;
++    }
++    if (ohci1394_is_physical(s, packet)) {
++        if (tcode == FW_TCODE_WRITE_QUADLET || tcode == FW_TCODE_WRITE_BLOCK) {
++            return ohci1394_physical_write(s, packet, response);
++        }
++        return ohci1394_physical_read(s, packet, response);
++    }
++    /* 5.5.4 */
++    if (packet->data_len > 2u << (s->bus_options >> 12 & 0xf)) {
++        return FW_ACK_TYPE_ERROR;
++    }
++    return ohci1394_ar_receive(s, &s->ar[0], packet,
++                               ohci1394_request_ack(s, packet));
++}
++
++int ohci1394_receive(void *opaque, const FwPacket *packet, FwPacket *response)
++{
++    Ohci1394State *s = opaque;
++    unsigned int bus = packet->header[0] >> 22;
++
++    if (!ohci1394_link_enabled(s) || packet->speed > ohci1394_link_speed(s) ||
++        (bus != FW_LOCAL_BUS && bus != ohci1394_bus(s))) {
++        return FW_ACK_NONE;
++    }
++    switch (fw_tcode(packet)) {
++    case FW_TCODE_WRITE_QUADLET:
++    case FW_TCODE_WRITE_BLOCK:
++    case FW_TCODE_READ_QUADLET:
++    case FW_TCODE_READ_BLOCK:
++    case FW_TCODE_LOCK_REQUEST:
++        return ohci1394_request(s, packet, response);
++    case FW_TCODE_WRITE_RESPONSE:
++    case FW_TCODE_READ_QUADLET_RESP:
++    case FW_TCODE_READ_BLOCK_RESP:
++    case FW_TCODE_LOCK_RESPONSE:
++        return ohci1394_ar_receive(s, &s->ar[1], packet, FW_ACK_COMPLETE);
++    default:
++        return FW_ACK_NONE;
++    }
++}
++
++/* 5.5.1 and 12.4: only a lock response has somebody who wants to know */
++void ohci1394_response_sent(void *opaque, const FwPacket *response, int ack)
++{
++    if (fw_tcode(response) == FW_TCODE_LOCK_RESPONSE &&
++        ack != FW_ACK_COMPLETE) {
++        ohci1394_raise(opaque, INT_LOCK_RESP_ERR);
++    }
++}
++
++/* 8.7.1.4 */
++void ohci1394_receive_phy(void *opaque, const uint32_t *quads)
++{
++    Ohci1394State *s = opaque;
++    g_autofree FwPacket *packet = NULL;
++
++    if (!ohci1394_link_enabled(s) || !(s->link_control & LINK_RCV_PHY_PKT)) {
++        return;
++    }
++    packet = g_new0(FwPacket, 1);
++    packet->header[0] = FW_TCODE_PHY << 4;
++    packet->header[1] = quads[0];
++    packet->header[2] = quads[1];
++    packet->header_len = 3;
++    ohci1394_ar_receive(s, &s->ar[0], packet, FW_ACK_COMPLETE);
++}
+diff --git a/hw/firewire/ohci1394.c b/hw/firewire/ohci1394.c
+index f9e12099..61670745 100644
+--- a/hw/firewire/ohci1394.c
++++ b/hw/firewire/ohci1394.c
+@@ -321,8 +321,189 @@ bool ohci1394_context_fetch(Ohci1394State *s, Ohci1394Context *ctx,
+     return true;
+ }
+ 
++/*
++ * Collect the header, still in the format of the descriptor, and the data of a
++ * packet.  Returns false if the block does not follow the rules in 7.1 or 9.1.
++ * What can go wrong otherwise is returned as an event code.
++ */
++bool ohci1394_gather(Ohci1394State *s, const uint32_t *block,
++                     unsigned int num, unsigned int first, FwPacket *packet,
++                     unsigned int *last, unsigned int *error)
++{
++    unsigned int i = first;
++
++    packet->header_len = 0;
++    packet->data_len = 0;
++    *error = 0;
++    while (i < num) {
++        const uint32_t *desc = block + i * DESC_QUADS;
++        unsigned int cmd = DESC_CMD(desc[0]);
++        unsigned int count = DESC_COUNT(desc[0]);
++
++        *last = i;
++        if (cmd != DESC_OUTPUT_MORE && cmd != DESC_OUTPUT_LAST) {
++            return false;
++        }
++        if (DESC_KEY(desc[0]) == DESC_KEY_IMMEDIATE) {
++            /* Only the header is immediate, and it comes first */
++            if (i != first || i + 2 > num || count > 16 || count % 4) {
++                return false;
++            }
++            memcpy(packet->header, desc + DESC_QUADS, count);
++            packet->header_len = count / 4;
++            i++;
++        } else if (DESC_KEY(desc[0])) {
++            return false;
++        } else if (count > FW_MAX_PAYLOAD - packet->data_len) {
++            *error = EVT_ACK_DATA_ERROR;
++        } else if (!*error && count) {
++            if (!ohci1394_read_mem(s, desc[1], packet->data + packet->data_len,
++                                   count)) {
++                *error = EVT_DATA_READ;
++            }
++            packet->data_len += count;
++        }
++        i++;
++        if (cmd == DESC_OUTPUT_LAST) {
++            memset(packet->data + packet->data_len, 0, -packet->data_len & 3);
++            ohci1394_swap_data(s, packet->data, packet->data_len);
++            return true;
++        }
++    }
++    return false;
++}
++
++typedef struct Ohci1394Buffer {
++    uint32_t ptr;
++    uint32_t desc[DESC_QUADS];
++    uint32_t space;
++    uint32_t used;
++} Ohci1394Buffer;
++
++/*
++ * Find the buffers that a packet of the given length goes to.  The first one
++ * may be full already, and the last one is the current one from then on.
++ */
++static Ohci1394Fill ohci1394_find_buffers(Ohci1394State *s,
++                                          Ohci1394Context *ctx,
++                                          Ohci1394Buffer *bufs,
++                                          unsigned int *num, unsigned int len,
++                                          int sync)
++{
++    uint32_t ptr = ctx->cmdptr;
++    unsigned int i;
++
++    for (i = 0; i < OHCI1394_MAX_BUFFERS; i++) {
++        Ohci1394Buffer *buf = &bufs[i];
++
++        buf->ptr = ptr;
++        if (DESC_Z(ptr) != 1) {
++            ctx->cmdptr = ptr;
++            ohci1394_context_die(s, ctx, EVT_UNKNOWN);
++            return FILL_DEAD;
++        }
++        if (!ohci1394_read_quads(s, DESC_ADDRESS(ptr), buf->desc,
++                                 DESC_QUADS)) {
++            ctx->cmdptr = ptr;
++            ohci1394_context_die(s, ctx, EVT_DESCRIPTOR_READ);
++            return FILL_DEAD;
++        }
++        if (DESC_CMD(buf->desc[0]) != DESC_INPUT_MORE ||
++            DESC_KEY(buf->desc[0])) {
++            ctx->cmdptr = ptr;
++            ohci1394_context_die(s, ctx, EVT_UNKNOWN);
++            return FILL_DEAD;
++        }
++        buf->space = MIN(DESC_COUNT(buf->desc[3]), DESC_COUNT(buf->desc[0]));
++        /* 10.1.1: the wait applies to each packet that starts in the buffer */
++        if (buf->space && sync >= 0) {
++            if (DESC_WAIT(buf->desc[0]) == 3 &&
++                (ctx->match >> 8 & 0xf) != sync) {
++                return FILL_FILTERED;
++            }
++            sync = -1;
++        }
++        buf->used = MIN(buf->space, len);
++        len -= buf->used;
++        if (!len) {
++            *num = i + 1;
++            return FILL_DONE;
++        }
++        ptr = buf->desc[2];
++        if (!DESC_Z(ptr)) {
++            return FILL_NO_ROOM;
++        }
++    }
++    return FILL_NO_ROOM;
++}
++
++/*
++ * 8.4.2 and 10.2.1: append a packet to the buffers of a context.  Nothing is
++ * written unless there is room for all of it.
++ */
++Ohci1394Fill ohci1394_fill(Ohci1394State *s, Ohci1394Context *ctx,
++                           const uint8_t *stream, unsigned int len, int sync)
++{
++    g_autofree Ohci1394Buffer *bufs = g_new(Ohci1394Buffer,
++                                            OHCI1394_MAX_BUFFERS);
++    unsigned int first;
++    unsigned int num = 0;
++    unsigned int i;
++    bool complete = false;
++    Ohci1394Fill result;
++
++    ctx->control &= ~CTX_WAKE;
++    result = ohci1394_find_buffers(s, ctx, bufs, &num, len, sync);
++    if (result != FILL_DONE) {
++        return result;
++    }
++    for (i = 0; i < num; i++) {
++        Ohci1394Buffer *buf = &bufs[i];
++        uint32_t offset = DESC_COUNT(buf->desc[0]) - buf->space;
++
++        ctx->cmdptr = buf->ptr;
++        if (buf->used && !ohci1394_write_mem(s, (uint64_t)buf->desc[1] + offset,
++                                             stream, buf->used)) {
++            ohci1394_context_die(s, ctx, EVT_DATA_WRITE);
++            return FILL_DEAD;
++        }
++        stream += buf->used;
++    }
++    for (first = 0; first < num - 1 && !bufs[first].used; first++) {
++        /* full already */
++    }
++    /* The status goes to the last buffer and then to the first one */
++    for (i = num; i-- > first; ) {
++        Ohci1394Buffer *buf = &bufs[i];
++        uint32_t left = buf->space - buf->used;
++
++        if ((i == num - 1 || i == first) &&
++            !ohci1394_write_quad(s, DESC_ADDRESS(buf->ptr) + 12,
++                                 (ctx->control & CTX_STATUS) << 16 | left)) {
++            ctx->cmdptr = buf->ptr;
++            ohci1394_context_die(s, ctx, ctx->control & CTX_EVENT);
++            return FILL_DEAD;
++        }
++        if (!left && DESC_INT(buf->desc[0]) == DESC_INT_ALWAYS) {
++            complete = true;
++        }
++    }
++    if (bufs[num - 1].space == bufs[num - 1].used &&
++        DESC_Z(bufs[num - 1].desc[2])) {
++        ctx->cmdptr = bufs[num - 1].desc[2];
++    }
++    if (complete) {
++        ohci1394_context_interrupt(s, ctx);
++    }
++    return FILL_DONE;
++}
++
+ static void ohci1394_context_changed(Ohci1394State *s, Ohci1394Context *ctx)
+ {
++    if (ctx->type < CTX_IT) {
++        ohci1394_async_kick(s);
++        return;
++    }
+ }
+ 
+ /* 9.2.2 and 10.3.2: whether the context has to wait for a certain cycle */
+@@ -509,6 +690,8 @@ static void ohci1394_soft_reset(Ohci1394State *s)
+     s->phys_upper_bound = 0x10000;
+     s->reset_packet = false;
+     ohci1394_cycle_timer_enable(s, false);
++    timer_del(s->async_timer);
++    qemu_bh_cancel(s->async_bh);
+     fw_phy_set_link_on(&s->phy, false);
+     ohci1394_update_irq(s);
+ }
+@@ -557,6 +740,7 @@ static void ohci1394_bus_reset(void *opaque)
+ {
+     Ohci1394State *s = opaque;
+     unsigned int generation = (s->self_id_count >> 16) + 1;
++    unsigned int i;
+ 
+     s->self_id_count = (generation & 0xff) << 16 | (s->self_id_count & 0x7fc);
+     s->node_id = (s->node_id & NODE_ID_NODE) | NODE_ID_BUS;
+@@ -564,6 +748,16 @@ static void ohci1394_bus_reset(void *opaque)
+     s->phys_filter = 0;
+     ohci1394_reset_csrs(s);
+     ohci1394_load_rom(s);
++    for (i = 0; i < 2; i++) {
++        /* 7.2.3.2: what is queued is not going to be sent any more */
++        if (s->at[i].control & CTX_ACTIVE) {
++            ohci1394_async_kick(s);
++        }
++    }
++    if (ohci1394_link_enabled(s) && s->ar[0].control & CTX_ACTIVE) {
++        s->reset_packet = true;
++        ohci1394_async_kick(s);
++    }
+     s->int_event &= ~INT_SELF_ID_COMPLETE;
+     ohci1394_raise(s, INT_BUS_RESET);
+ }
+@@ -683,6 +877,9 @@ static void ohci1394_int_clear(Ohci1394State *s, uint32_t val)
+         val &= ~INT_BUS_RESET;
+     }
+     s->int_event &= ~val;
++    if (val & INT_BUS_RESET) {
++        ohci1394_async_kick(s);
++    }
+     ohci1394_update_irq(s);
+ }
+ 
+@@ -998,6 +1195,9 @@ static const FwLinkOps ohci1394_link_ops = {
+     .bus_reset = ohci1394_bus_reset,
+     .self_id = ohci1394_self_id,
+     .phy_event = ohci1394_phy_event,
++    .receive = ohci1394_receive,
++    .response_sent = ohci1394_response_sent,
++    .receive_phy = ohci1394_receive_phy,
+ };
+ 
+ static void ohci1394_init_context(Ohci1394Context *ctx,
+@@ -1039,6 +1239,9 @@ static void ohci1394_realize(PCIDevice *dev, Error **errp)
+         return;
+     }
+ 
++    s->async_bh = qemu_bh_new_guarded(ohci1394_async_run, s,
++                                      &DEVICE(s)->mem_reentrancy_guard);
++    s->async_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ohci1394_async_event, s);
+ 
+     memory_region_init_io(&s->mmio, OBJECT(s), &ohci1394_mmio_ops, s,
+                           "ohci1394", OHCI1394_MMIO_SIZE);
+@@ -1089,6 +1292,7 @@ static const VMStateDescription vmstate_ohci1394 = {
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(parent_obj, Ohci1394State),
+         VMSTATE_FW_PHY(phy, Ohci1394State),
++        VMSTATE_TIMER_PTR(async_timer, Ohci1394State),
+         VMSTATE_UINT32(at_retries, Ohci1394State),
+         VMSTATE_UINT32(csr_data, Ohci1394State),
+         VMSTATE_UINT32(csr_compare, Ohci1394State),
+diff --git a/hw/firewire/ohci1394.h b/hw/firewire/ohci1394.h
+index 3ebbcad5..e467c313 100644
+--- a/hw/firewire/ohci1394.h
++++ b/hw/firewire/ohci1394.h
+@@ -172,6 +172,8 @@ struct Ohci1394State {
+     uint32_t peer_port;
+     uint64_t guid;
+ 
++    QEMUBH *async_bh;
++    QEMUTimer *async_timer;
+ 
+     uint32_t at_retries;
+     uint32_t csr_data;
+@@ -213,6 +215,11 @@ struct Ohci1394State {
+     FwCycleTimer timer;
+     int64_t last_cycle;         /* whose events have been raised */
+     bool reset_packet;          /* one is due in the AR request context */
++
++    /* Not part of the state, but too big for the stack */
++    FwPacket tx;
++    FwPacket response;
++    uint8_t stream[OHCI1394_STREAM_SIZE];
+ };
+ 
+ /* ohci1394.c */
+@@ -241,6 +248,27 @@ bool ohci1394_context_next(Ohci1394State *s, Ohci1394Context *ctx,
+                            uint32_t desc, uint32_t branch);
+ bool ohci1394_context_fetch(Ohci1394State *s, Ohci1394Context *ctx,
+                             uint32_t *block, unsigned int min_z);
++bool ohci1394_gather(Ohci1394State *s, const uint32_t *block,
++                     unsigned int num, unsigned int first, FwPacket *packet,
++                     unsigned int *last, unsigned int *error);
++
++typedef enum Ohci1394Fill {
++    FILL_DONE,
++    FILL_NO_ROOM,
++    FILL_FILTERED,
++    FILL_DEAD,
++} Ohci1394Fill;
++
++Ohci1394Fill ohci1394_fill(Ohci1394State *s, Ohci1394Context *ctx,
++                           const uint8_t *stream, unsigned int len, int sync);
++
+ 
++/* ohci1394-async.c */
++void ohci1394_async_event(void *opaque);
++void ohci1394_async_run(void *opaque);
++void ohci1394_async_kick(Ohci1394State *s);
++int ohci1394_receive(void *opaque, const FwPacket *packet, FwPacket *response);
++void ohci1394_response_sent(void *opaque, const FwPacket *response, int ack);
++void ohci1394_receive_phy(void *opaque, const uint32_t *packet);
+ 
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,232 @@
+From d962805e631925181225863a4f7b76f2c0c70ad1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 08:04:01 +0900
+Subject: [PATCH] ppc: finish the USB 2.0 and FireWire nodes of the Power Mac
+ G5
+
+The USB 2.0 chip is a NEC uPD720101, with two OHCI functions, whose ports
+the firmware drives like those of the K2, and an EHCI function, for which
+there is only a node.  The FireWire controller is part of the K2 and has
+its interrupt as the one in mac-io numbers it.
+
+The properties are those of a real machine, except for "local-guid", which
+is what the controller has in its registers.  All of it is in a file of its
+own, which goes over the nodes after the PCI scan, so nothing changes for
+the other machines.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/build.xml |   1 +
+ drivers/g5_pci.c  | 153 ++++++++++++++++++++++++++++++++++++++++++++++
+ drivers/g5_pci.h  |   6 ++
+ drivers/k2.c      |   2 +
+ 4 files changed, 162 insertions(+)
+ create mode 100644 drivers/g5_pci.c
+ create mode 100644 drivers/g5_pci.h
+
+diff --git a/drivers/build.xml b/drivers/build.xml
+index b2d981a..dd280bb 100644
+--- a/drivers/build.xml
++++ b/drivers/build.xml
+@@ -20,6 +20,7 @@
+   <object source="vga_set_mode.c" condition="DRIVER_VGA"/>
+   <object source="macio.c" condition="DRIVER_MACIO"/>
+   <object source="k2.c" condition="DRIVER_MACIO"/>
++  <object source="g5_pci.c" condition="DRIVER_MACIO"/>
+   <object source="u3.c" condition="DRIVER_MACIO"/>
+   <object source="pc_kbd.c" condition="DRIVER_PC_KBD"/>
+   <object source="pc_serial.c" condition="DRIVER_PC_SERIAL"/>
+diff --git a/drivers/g5_pci.c b/drivers/g5_pci.c
+new file mode 100644
+index 0000000..97c4bc8
+--- /dev/null
++++ b/drivers/g5_pci.c
+@@ -0,0 +1,153 @@
++/*
++ *   The USB 2.0 chip and the FireWire controller of the Power Mac G5
++ *
++ *   By now the PCI code has made a node for each of them, with what is in the
++ *   configuration space.  What is missing is what Open Firmware 5.1.8f7 has
++ *   on a PowerMac7,3 in addition.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/byteorder.h"
++#include "libc/stdlib.h"
++#include "libc/string.h"
++#include "asm/io.h"
++
++#include "drivers/drivers.h"
++#include "drivers/pci.h"
++#include "drivers/usb.h"
++#include "pci.h"
++#include "g5_pci.h"
++
++/* The low part of the first cell of "reg": bus, device and function */
++#define G5_REG_DEVFN        0x00ffff00
++
++/* GlobalUniqueIDHi and Lo, 5.5.5 of the 1394 OHCI specification 1.1 */
++#define OHCI1394_GUID_HI    0x24
++#define OHCI1394_GUID_LO    0x28
++
++typedef struct {
++    u32 vendor, device;
++    const char *name, *type;
++    const char *compat;
++    int compat_len;
++    void (*init)(phandle_t ph, phandle_t k2_mpic);
++} g5_pci_t;
++
++#define STRS(s)             s, sizeof(s)
++
++static void
++upd720101_ohci_init(phandle_t ph, phandle_t k2_mpic)
++{
++    static const char state[] = "D3cold";
++
++    set_property(ph, "sleep-power-state", state, sizeof(state));
++    set_int_property(ph, "#address-cells", 1);
++    set_int_property(ph, "#size-cells", 0);
++
++#ifdef CONFIG_DRIVER_USB
++    {
++        const u32 *reg = (const u32 *)get_property(ph, "reg", NULL);
++        char *path = get_path_from_ph(ph);
++        phandle_t save_ph = get_cur_dev();
++        u32 devfn;
++
++        if (reg && path) {
++            devfn = reg[0] & G5_REG_DEVFN;
++            /* A keyboard gets a node below the active one */
++            activate_dev(ph);
++            ob_usb_ohci_init(path, PCI_ADDR(PCI_BUS(devfn), PCI_DEV(devfn),
++                                            PCI_FN(devfn)));
++            activate_dev(save_ph);
++        }
++        free(path);
++    }
++#endif
++}
++
++static void
++upd720101_ehci_init(phandle_t ph, phandle_t k2_mpic)
++{
++    static const char state[] = "D3cold";
++
++    set_property(ph, "sleep-power-state", state, sizeof(state));
++}
++
++/* Its interrupt is the one in mac-io numbers, as with the disks of the K2 */
++static void
++k2_firewire_init(phandle_t ph, phandle_t k2_mpic)
++{
++    static const u32 irqs[] = { 0x28, 1 };
++    const u32 *assigned;
++    unsigned long regs;
++    u32 guid[2];
++    int len;
++
++    set_int_property(ph, "#address-cells", 4);
++    set_int_property(ph, "#size-cells", 2);
++    set_property(ph, "interrupts", (const char *)irqs, sizeof(irqs));
++    set_int_property(ph, "interrupt-parent", k2_mpic);
++    set_property(ph, "tuned-fifos", "", 0);
++
++    assigned = (const u32 *)get_property(ph, "assigned-addresses", &len);
++    if (!assigned || len < 5 * sizeof(u32) || !assigned[2])
++        return;
++    regs = assigned[2];
++    guid[0] = in_le32((volatile uint32_t *)(regs + OHCI1394_GUID_HI));
++    guid[1] = in_le32((volatile uint32_t *)(regs + OHCI1394_GUID_LO));
++    set_property(ph, "local-guid", (const char *)guid, sizeof(guid));
++}
++
++static const g5_pci_t g5_pci_devices[] = {
++    {
++        0x1033, 0x0035, "usb", "usb",
++        STRS("pci1033,35\0pciclass,0c0310"),
++        upd720101_ohci_init,
++    },
++    {
++        /* A real machine has the empty string as well */
++        0x1033, 0x00e0, "usb", "ehci",
++        STRS("pci1033,e0\0pci1033,e0\0pciclass,0c0320\0\0ehci\0"),
++        upd720101_ehci_init,
++    },
++    {
++        0x106b, 0x0042, "firewire", "ieee1394",
++        STRS("pci106b,5811\0pci106b,42\0pciclass,0c0010"),
++        k2_firewire_init,
++    },
++    { 0, 0, NULL, NULL, NULL, 0, NULL },
++};
++
++static void
++g5_pci_set_properties(phandle_t ph, const g5_pci_t *dev, phandle_t k2_mpic)
++{
++    set_property(ph, "name", dev->name, strlen(dev->name) + 1);
++    set_property(ph, "device_type", dev->type, strlen(dev->type) + 1);
++    set_property(ph, "compatible", dev->compat, dev->compat_len);
++    dev->init(ph, k2_mpic);
++}
++
++void
++g5_pci_init(phandle_t k2_mpic)
++{
++    const g5_pci_t *dev;
++    phandle_t ph = 0;
++
++    while ((ph = dt_iterate(ph))) {
++        /* Not every node with a "device-id" is a PCI device */
++        if (!get_property(ph, "class-code", NULL))
++            continue;
++        for (dev = g5_pci_devices; dev->name; dev++) {
++            if (get_int_property(ph, "vendor-id", NULL) == dev->vendor &&
++                get_int_property(ph, "device-id", NULL) == dev->device) {
++                g5_pci_set_properties(ph, dev, k2_mpic);
++                break;
++            }
++        }
++    }
++}
+diff --git a/drivers/g5_pci.h b/drivers/g5_pci.h
+new file mode 100644
+index 0000000..8959e6a
+--- /dev/null
++++ b/drivers/g5_pci.h
+@@ -0,0 +1,6 @@
++#ifndef G5_PCI_H
++#define G5_PCI_H
++
++void g5_pci_init(phandle_t k2_mpic);
++
++#endif /* G5_PCI_H */
+diff --git a/drivers/k2.c b/drivers/k2.c
+index 1c6317c..cb99248 100644
+--- a/drivers/k2.c
++++ b/drivers/k2.c
+@@ -18,6 +18,7 @@
+ #include "libc/vsprintf.h"
+ 
+ #include "drivers/drivers.h"
++#include "g5_pci.h"
+ #include "u3.h"
+ 
+ #define K2_MACIO            "/ht/pci@3/mac-io"
+@@ -295,6 +296,7 @@ ob_k2_init(void)
+         printk("Warning: no K2 in this machine\n");
+         return;
+     }
++    g5_pci_init(mpic);
+     k2_change_nodes(mpic);
+     k2_add_nodes(K2_MACIO, k2_macio_nodes, mpic);
+     k2_add_nodes(K2_GMAC, k2_phy_nodes, mpic);
+-- 
+2.54.0 (Apple Git-157)
+
