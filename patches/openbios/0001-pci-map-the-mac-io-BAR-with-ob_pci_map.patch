@@ -1,7 +1,7 @@
-From 8a1fc090e4277d635bda9f81825310d7cce1df00 Mon Sep 17 00:00:00 2001
+From d034f44122d4f37d0a0106762c8062e6bfd43677 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 15:49:30 +0000
-Subject: [PATCH] pci: map the mac-io BAR with ob_pci_map()
+Subject: [PATCH 01/11] pci: map the mac-io BAR with ob_pci_map()
 
 The mac-io callbacks passed the raw BAR address to the macio drivers,
 so the ESCC, CUDA/PMU, IDE and OpenPIC registers were only reachable

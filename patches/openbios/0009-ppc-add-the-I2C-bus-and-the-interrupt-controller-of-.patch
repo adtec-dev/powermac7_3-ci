@@ -1,7 +1,7 @@
-From 620976e7f4a1726bd930a65e4f5aac02726a11d5 Mon Sep 17 00:00:00 2001
+From af60035ca89d6be3babed8a94e27f4ffb61a0e2a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:41:43 +0900
-Subject: [PATCH] ppc: add the I2C bus and the interrupt controller of U3
+Subject: [PATCH 09/11] ppc: add the I2C bus and the interrupt controller of U3
 
 The device tree of a Power Mac G5 has the temperature sensors and the fan
 controller below them, and the calibration data of the processor, which is
@@ -70,7 +70,7 @@ index eff7103..54de00f 100644
      fword("new-device");
 diff --git a/drivers/u3.c b/drivers/u3.c
 new file mode 100644
-index 0000000..9c18149
+index 0000000..090be6c
 --- /dev/null
 +++ b/drivers/u3.c
 @@ -0,0 +1,442 @@
@@ -336,7 +336,7 @@ index 0000000..9c18149
 +    char buf[sizeof(ucell) * 2 + 1];
 +    ucell addr = POP();
 +
-+    snprintf(buf, sizeof(buf), FMT_ucellx, addr);
++    snprintf(buf, sizeof(buf), "%lx", (unsigned long)addr);
 +    push_str(buf);
 +}
 +

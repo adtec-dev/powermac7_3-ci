@@ -1,7 +1,7 @@
-From de57e456824367e284d5a522a0f10fbf54b71425 Mon Sep 17 00:00:00 2001
+From 24cdc35bd6c47dbeaede8d7fa9b452aa21ce5110 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 04:44:12 +0900
-Subject: [PATCH] pci: do not touch mac-io devices that are not there
+Subject: [PATCH 11/11] pci: do not touch mac-io devices that are not there
 
 The mac-io of the Power Mac G5 has neither the two ata-3 buses nor a
 via-cuda, and setting their "interrupt-parent" printed "set_property: NULL

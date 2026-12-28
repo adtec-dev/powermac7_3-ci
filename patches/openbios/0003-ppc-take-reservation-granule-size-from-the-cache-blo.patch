@@ -1,7 +1,7 @@
-From 318f723c5d00570b176d9ff94921066308a86d5c Mon Sep 17 00:00:00 2001
+From 8adf071f7ff37d0c41e2781a07529766cc87536a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 08:55:56 +0000
-Subject: [PATCH 2/2] ppc: take reservation-granule-size from the cache block
+Subject: [PATCH 03/11] ppc: take reservation-granule-size from the cache block
  size
 
 It was 32 bytes for every CPU. That is right for the 32-bit ones, whose
@@ -30,5 +30,5 @@ index 75f7ca8..31c304b 100644
      push_str("reservation-granule-size");
      fword("property");
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

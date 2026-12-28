@@ -1,7 +1,7 @@
-From e8c01a35c82b1d992633671652ea5c0df8ccfdc5 Mon Sep 17 00:00:00 2001
+From c7213323a2e20acaea57a9cf13075c327daa5046 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 13:17:46 +0000
-Subject: [PATCH 4/4] ppc: do not keep the exception stack in SPRG0
+Subject: [PATCH 07/11] ppc: do not keep the exception stack in SPRG0
 
 The exception handlers took their stack from SPRG0, which a client may
 change while they are still in place.  NetBSD points it at its per-CPU
@@ -73,5 +73,5 @@ index 4f4678f..281a7a4 100644
  	/* setup stack */
  
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

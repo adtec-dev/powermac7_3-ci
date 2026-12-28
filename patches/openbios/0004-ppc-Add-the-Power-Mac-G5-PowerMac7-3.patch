@@ -1,7 +1,7 @@
-From d581238a5e8d9f45949d3eac50416ddb24e41f55 Mon Sep 17 00:00:00 2001
+From 30035a8b94c7c3bee76ddf61f1139f8e358101a5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 10:55:45 +0000
-Subject: [PATCH 1/4] ppc: Add the Power Mac G5 (PowerMac7,3)
+Subject: [PATCH 04/11] ppc: Add the Power Mac G5 (PowerMac7,3)
 
 U3 has two PCI buses, AGP and HyperTransport, so scan both and leave the
 one with the boot devices in "arch".  Configuration space of the second
@@ -225,7 +225,7 @@ index 496bab1..6f77692 100644
  {
      fword("new-device");
 diff --git a/drivers/pci.c b/drivers/pci.c
-index f30e427..d4b4c0d 100644
+index 2dc23e2..7839af6 100644
 --- a/drivers/pci.c
 +++ b/drivers/pci.c
 @@ -575,6 +575,24 @@ int host_config_cb(const pci_config_t *config)
@@ -253,7 +253,7 @@ index f30e427..d4b4c0d 100644
  static int sabre_configure(phandle_t dev)
  {
          uint32_t props[28];
-@@ -1522,6 +1540,16 @@ static void ob_scan_pci_bus(int *bus_num, unsigned long *mem_base,
+@@ -1530,6 +1548,16 @@ static void ob_scan_pci_bus(int *bus_num, unsigned long *mem_base,
  
  	PCI_DPRINTF("\nScanning bus %d at %s...\n", bus, path);
  
@@ -270,7 +270,7 @@ index f30e427..d4b4c0d 100644
  	for (devnum = 0; devnum < 32; devnum++) {
  		is_multi = 0;
  		for (fn = 0; fn==0 || (is_multi && fn<8); fn++) {
-@@ -1596,12 +1624,29 @@ static void ob_scan_sabre_pci_bus(int *bus_num, unsigned long *mem_base,
+@@ -1604,12 +1632,29 @@ static void ob_scan_sabre_pci_bus(int *bus_num, unsigned long *mem_base,
  }
  #endif
  
@@ -301,7 +301,7 @@ index f30e427..d4b4c0d 100644
      uint16_t cmd;
      phandle_t ph;
  
-@@ -1648,6 +1693,12 @@ static void ob_configure_pci_bridge(pci_addr addr,
+@@ -1656,6 +1701,12 @@ static void ob_configure_pci_bridge(pci_addr addr,
      pci_config_write16(addr, PCI_IO_LIMIT_UPPER, (io_scan_limit >> 16));
      pci_config_write8(addr, PCI_IO_LIMIT, (io_scan_limit >> 8) & ~(0xf));
  
@@ -314,7 +314,7 @@ index f30e427..d4b4c0d 100644
      /* make pci bridge parent device, prepare for recursion */
      
  #if defined(CONFIG_SPARC64)
-@@ -1694,6 +1745,13 @@ static void ob_configure_pci_bridge(pci_addr addr,
+@@ -1702,6 +1753,13 @@ static void ob_configure_pci_bridge(pci_addr addr,
      }
  
      pci_set_bus_range(config);
@@ -328,7 +328,7 @@ index f30e427..d4b4c0d 100644
  }
  
  static int ob_pci_read_identification(int bus, int devnum, int fn,
-@@ -1845,6 +1903,11 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
+@@ -1853,6 +1911,11 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
          rom_bar  = PCI_ROM_ADDRESS;
      }
  
@@ -340,7 +340,7 @@ index f30e427..d4b4c0d 100644
      ob_pci_configure(addr, &config, num_bars, rom_bar,
                       mem_base, io_base);
  
-@@ -1902,6 +1965,70 @@ static void ob_pci_set_available(phandle_t host, unsigned long mem_base, unsigne
+@@ -1910,6 +1973,70 @@ static void ob_pci_set_available(phandle_t host, unsigned long mem_base, unsigne
  }
  
  #if defined(CONFIG_PPC)
@@ -411,7 +411,7 @@ index f30e427..d4b4c0d 100644
  static phandle_t ob_pci_host_set_interrupt_map(phandle_t host)
  {
      /* Set the host bridge interrupt map, returning the phandle
-@@ -1918,62 +2045,8 @@ static phandle_t ob_pci_host_set_interrupt_map(phandle_t host)
+@@ -1926,62 +2053,8 @@ static phandle_t ob_pci_host_set_interrupt_map(phandle_t host)
      dnode = dt_iterate_type(0, "open-pic");
      path = get_path_from_ph(host);
      if (dnode && path) {
@@ -475,7 +475,7 @@ index f30e427..d4b4c0d 100644
  
          target_node = find_dev(path);
          set_int_property(target_node, "interrupt-parent", dnode);
-@@ -2080,14 +2153,14 @@ static void ob_pci_bus_set_interrupt_map(phandle_t pcibus, phandle_t dnode,
+@@ -2088,14 +2161,14 @@ static void ob_pci_bus_set_interrupt_map(phandle_t pcibus, phandle_t dnode,
      }
  }
  
@@ -492,7 +492,7 @@ index f30e427..d4b4c0d 100644
  
      PCI_DPRINTF("Initializing PCI host bridge...\n");
  
-@@ -2129,6 +2202,94 @@ int ob_pci_init(void)
+@@ -2137,6 +2210,94 @@ int ob_pci_init(void)
      /* create available attributes for the PCI bridge */
      ob_pci_set_available(phandle_host, mem_base, io_base);
  
@@ -839,5 +839,5 @@ index 990d071..4fbc831 100644
  
  #define PCI_VENDOR_ID_SUN                0x108e
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

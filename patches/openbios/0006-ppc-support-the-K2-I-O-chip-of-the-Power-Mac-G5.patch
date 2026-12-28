@@ -1,7 +1,7 @@
-From 9fcfcb2e97b49f5c47032e37d1072b60622a487d Mon Sep 17 00:00:00 2001
+From eb7c8681b1e4c1e0859e4131cbc536e3ace30918 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 13:14:26 +0000
-Subject: [PATCH 3/4] ppc: support the K2 I/O chip of the Power Mac G5
+Subject: [PATCH 06/11] ppc: support the K2 I/O chip of the Power Mac G5
 
 The G5 has its mac-io, SATA and ATA functions in the K2, behind the
 HyperTransport bridges.  Add their PCI ids and build the nodes the way
@@ -504,10 +504,10 @@ index 36cc4bf..f0c0e87 100644
  void ob_macio_keylargo_init(const char *path, phys_addr_t addr);
 +void ob_macio_k2_init(const char *path, phys_addr_t addr);
 diff --git a/drivers/pci.c b/drivers/pci.c
-index d4b4c0d..cb58b7a 100644
+index 7839af6..9c890e9 100644
 --- a/drivers/pci.c
 +++ b/drivers/pci.c
-@@ -1020,6 +1020,48 @@ int macio_keylargo_config_cb (const pci_config_t *config)
+@@ -1028,6 +1028,48 @@ int macio_keylargo_config_cb (const pci_config_t *config)
          return 0;
  }
  
@@ -684,5 +684,5 @@ index 4fbc831..f9e9f96 100644
  
  #define PCI_VENDOR_ID_SUN                0x108e
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

@@ -1,8 +1,8 @@
-From 4adcf222fa8a76b1405ce7e54005add8066ea6a0 Mon Sep 17 00:00:00 2001
+From 427fad3d568ee5cddae4e28a9cc908cf8daa8bb2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 08:57:36 +0000
-Subject: [PATCH 1/2] ppc: correct the number of instruction cache sets of the
- 970FX
+Subject: [PATCH 02/11] ppc: correct the number of instruction cache sets of
+ the 970FX
 
 The 970FX has the same 64 KB direct-mapped instruction cache with
 128-byte lines as the 970 (PowerPC 970FX User's Manual, table 3-1),
@@ -34,5 +34,5 @@ index 253394c..75f7ca8 100644
          .icache_block_size = 0x80,
          .dcache_block_size = 0x80,
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 
