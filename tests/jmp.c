@@ -70,9 +70,10 @@ typedef sigjmp_buf jmp_buf_t;
 
 /*
  * Jump with something else in the other argument registers: right after
- * setjmp() they may still hold the address of the buffer.
+ * setjmp() they may still hold the address of the buffer.  __noipa__
+ * keeps the compiler from dropping the arguments.
  */
-static void __attribute__((__noinline__))
+static void __attribute__((__noipa__))
 leap(jmp_buf env, int val, long a, long b, long c, long d)
 {
 
