@@ -1,7 +1,7 @@
-From 132c297e79c4b4355f1fc2566ffca9c5be20aa48 Mon Sep 17 00:00:00 2001
+From c9ed55a0b74fca6c45c068f85b58271731447964 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 10:55:42 +0000
-Subject: [PATCH 2/6] hw/ppc: Add a powermac7_3 machine
+Subject: [PATCH 02/11] hw/ppc: Add a powermac7_3 machine
 
 mac99 with a 970 calls itself a PowerMac3,1 and matches no machine that
 was ever sold.  This one follows the device tree of a dual 2.5GHz
@@ -22,7 +22,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 hw/ppc/powermac7_3.c
 
 diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
-index 347dcce690..b4a64416fe 100644
+index 347dcce..b4a6441 100644
 --- a/hw/ppc/Kconfig
 +++ b/hw/ppc/Kconfig
 @@ -148,6 +148,21 @@ config MAC_NEWWORLD
@@ -48,7 +48,7 @@ index 347dcce690..b4a64416fe 100644
      bool
      imply AT24C
 diff --git a/hw/ppc/meson.build b/hw/ppc/meson.build
-index 37aa535db2..e13e5b3343 100644
+index 37aa535..e13e5b3 100644
 --- a/hw/ppc/meson.build
 +++ b/hw/ppc/meson.build
 @@ -77,6 +77,7 @@ ppc_ss.add(when: 'CONFIG_RS6000_MC', if_true: files('rs6000_mc.c'))
@@ -61,7 +61,7 @@ index 37aa535db2..e13e5b3343 100644
  ppc_ss.add(when: 'CONFIG_MPC8544DS', if_true: files('mpc8544ds.c'))
 diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
 new file mode 100644
-index 0000000000..e322f0ff2d
+index 0000000..e322f0f
 --- /dev/null
 +++ b/hw/ppc/powermac7_3.c
 @@ -0,0 +1,510 @@
@@ -576,7 +576,7 @@ index 0000000000..e322f0ff2d
 +
 +DEFINE_TYPES(powermac7_3_types)
 diff --git a/include/hw/ppc/ppc.h b/include/hw/ppc/ppc.h
-index cb51d704c6..dae5428b4c 100644
+index cb51d70..dae5428 100644
 --- a/include/hw/ppc/ppc.h
 +++ b/include/hw/ppc/ppc.h
 @@ -100,6 +100,7 @@ enum {
@@ -588,5 +588,5 @@ index cb51d704c6..dae5428b4c 100644
  
  #define FW_CFG_PPC_WIDTH        (FW_CFG_ARCH_LOCAL + 0x00)
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

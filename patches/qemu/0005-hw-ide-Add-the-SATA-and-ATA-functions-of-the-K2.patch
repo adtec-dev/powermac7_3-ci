@@ -1,7 +1,7 @@
-From 64a89749dbe589802afc5ec317681de541fb96d6 Mon Sep 17 00:00:00 2001
+From 139116ac5efc12b4207bedaf506005349443d260 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 13:17:44 +0000
-Subject: [PATCH 5/6] hw/ide: Add the SATA and ATA functions of the K2
+Subject: [PATCH 05/11] hw/ide: Add the SATA and ATA functions of the K2
 
 There is no public documentation for the SATA function, a ServerWorks
 part.  The registers are the ones the Linux sata_svw and the NetBSD
@@ -20,7 +20,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  create mode 100644 include/hw/ide/k2.h
 
 diff --git a/hw/ide/Kconfig b/hw/ide/Kconfig
-index b55507b836..7fa4e461e8 100644
+index b55507b..7fa4e46 100644
 --- a/hw/ide/Kconfig
 +++ b/hw/ide/Kconfig
 @@ -58,6 +58,12 @@ config AHCI_SYSBUS
@@ -38,7 +38,7 @@ index b55507b836..7fa4e461e8 100644
      select IDE_PCI
 diff --git a/hw/ide/k2_sata.c b/hw/ide/k2_sata.c
 new file mode 100644
-index 0000000000..ba57f33bcd
+index 0000000..ba57f33
 --- /dev/null
 +++ b/hw/ide/k2_sata.c
 @@ -0,0 +1,328 @@
@@ -372,7 +372,7 @@ index 0000000000..ba57f33bcd
 +DEFINE_TYPES(k2_sata_types)
 diff --git a/hw/ide/k2_uata.c b/hw/ide/k2_uata.c
 new file mode 100644
-index 0000000000..8dcccf58b6
+index 0000000..8dcccf5
 --- /dev/null
 +++ b/hw/ide/k2_uata.c
 @@ -0,0 +1,172 @@
@@ -549,7 +549,7 @@ index 0000000000..8dcccf58b6
 +
 +DEFINE_TYPES(k2_uata_types)
 diff --git a/hw/ide/meson.build b/hw/ide/meson.build
-index be82ee8974..f0058d26a7 100644
+index be82ee8..f0058d2 100644
 --- a/hw/ide/meson.build
 +++ b/hw/ide/meson.build
 @@ -8,6 +8,7 @@ system_ss.add(when: 'CONFIG_IDE_CMD646', if_true: files('cmd646.c'))
@@ -562,7 +562,7 @@ index be82ee8974..f0058d26a7 100644
  system_ss.add(when: 'CONFIG_IDE_PCI', if_true: files('pci.c'))
 diff --git a/include/hw/ide/k2.h b/include/hw/ide/k2.h
 new file mode 100644
-index 0000000000..eef93fb060
+index 0000000..eef93fb
 --- /dev/null
 +++ b/include/hw/ide/k2.h
 @@ -0,0 +1,24 @@
@@ -591,5 +591,5 @@ index 0000000000..eef93fb060
 +
 +#endif
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

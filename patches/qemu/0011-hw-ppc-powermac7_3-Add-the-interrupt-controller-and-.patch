@@ -1,4 +1,4 @@
-From d6c0340b5e72dc0baa3ecd0af60619a0f4770196 Mon Sep 17 00:00:00 2001
+From e5f83f640b0472975f6ce147f76d8865f6fc7edd Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
 Subject: [PATCH 11/11] hw/ppc/powermac7_3: Add the interrupt controller and

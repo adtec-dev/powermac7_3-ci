@@ -1,4 +1,4 @@
-From a70755779d82c8c43c42cb595864ebecd07a591a Mon Sep 17 00:00:00 2001
+From fb96aa91f18b550da1384d6c046736c1a47302c2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
 Subject: [PATCH 09/11] hw/misc: Add the fan control unit of the Power Mac G5

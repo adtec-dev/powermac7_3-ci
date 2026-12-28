@@ -1,4 +1,4 @@
-From 978ae479979bdfb55979e921417ec80468c32f1a Mon Sep 17 00:00:00 2001
+From eadd5921fcf71456c189438a6b2d07ef22ae7fe6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
 Subject: [PATCH 10/11] hw/intc/openpic: Add the model in Apple's U3

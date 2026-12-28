@@ -1,7 +1,7 @@
-From 7771d116eb940cedc70c07c4e0ad19d0cd20987d Mon Sep 17 00:00:00 2001
+From e8b59cfbdd0ab5aeff0ea3ed1b81230db6716a67 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 13:17:44 +0000
-Subject: [PATCH 3/6] hw/intc/openpic: Add the model in Apple's K2
+Subject: [PATCH 03/11] hw/intc/openpic: Add the model in Apple's K2
 
 The interrupt controller of the K2 I/O chip has 120 sources, against the
 64 of the KeyLargo one.
@@ -13,7 +13,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 10 insertions(+), 4 deletions(-)
 
 diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
-index 6f9a562163..8e9b601c70 100644
+index 6f9a562..8e9b601 100644
 --- a/hw/intc/openpic.c
 +++ b/hw/intc/openpic.c
 @@ -1570,16 +1570,18 @@ static void openpic_realize(DeviceState *dev, Error **errp)
@@ -40,7 +40,7 @@ index 6f9a562163..8e9b601c70 100644
          opp->mpic_mode_mask = GCR_MODE_MIXED;
  
 diff --git a/include/hw/ppc/openpic.h b/include/hw/ppc/openpic.h
-index 5856955af9..f611a5124b 100644
+index 5856955..f611a51 100644
 --- a/include/hw/ppc/openpic.h
 +++ b/include/hw/ppc/openpic.h
 @@ -24,6 +24,7 @@ typedef struct IrqLines { qemu_irq irq[OPENPIC_OUTPUT_NB]; } IrqLines;
@@ -62,5 +62,5 @@ index 5856955af9..f611a5124b 100644
      int max_ext;
  } FslMpicInfo;
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

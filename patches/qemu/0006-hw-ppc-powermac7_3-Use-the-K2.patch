@@ -1,7 +1,7 @@
-From 282eab4286c5e9f5632f8824880a634e1c7530be Mon Sep 17 00:00:00 2001
+From 78df8bfd6a3d6166c3ea303ffe4bfe89e495dc33 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 13:17:44 +0000
-Subject: [PATCH 6/6] hw/ppc/powermac7_3: Use the K2
+Subject: [PATCH 06/11] hw/ppc/powermac7_3: Use the K2
 
 Replace the KeyLargo mac-io with the K2 one, put the first two drives in
 the SATA bays and the next two, the optical drive among them, on the ATA
@@ -14,7 +14,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 55 insertions(+), 17 deletions(-)
 
 diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
-index b4a64416fe..cc76c94f04 100644
+index b4a6441..cc76c94 100644
 --- a/hw/ppc/Kconfig
 +++ b/hw/ppc/Kconfig
 @@ -156,6 +156,7 @@ config POWERMAC7_3
@@ -26,7 +26,7 @@ index b4a64416fe..cc76c94f04 100644
      select MACIO_GPIO
      select MAC_PMU
 diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
-index e322f0ff2d..d79c111d6c 100644
+index e322f0f..d79c111 100644
 --- a/hw/ppc/powermac7_3.c
 +++ b/hw/ppc/powermac7_3.c
 @@ -19,6 +19,7 @@
@@ -166,5 +166,5 @@ index e322f0ff2d..d79c111d6c 100644
  
      g5_init_nvram();
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

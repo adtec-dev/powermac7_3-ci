@@ -1,7 +1,7 @@
-From ad57c1a31de01b8a3fe38188862cb71fd1abb0d2 Mon Sep 17 00:00:00 2001
+From 144da9456b5b60878e88cd7dbb56038349baad1c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 28 Dec 2026 13:17:44 +0000
-Subject: [PATCH 4/6] hw/misc/macio: Add the K2
+Subject: [PATCH 04/11] hw/misc/macio: Add the K2
 
 The mac-io function of the K2 has no ATA cells of its own and its serial
 ports use interrupts 0x16 and 0x17.  Split out the parts it shares with
@@ -14,7 +14,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 130 insertions(+), 32 deletions(-)
 
 diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
-index 2813705c03..1f068263b5 100644
+index 2813705..1f06826 100644
 --- a/hw/misc/macio/macio.c
 +++ b/hw/misc/macio/macio.c
 @@ -259,24 +259,71 @@ static const MemoryRegionOps timer_ops = {
@@ -221,7 +221,7 @@ index 2813705c03..1f068263b5 100644
  
  type_init(macio_register_types)
 diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
-index 16aa95b876..d2f02a5ee3 100644
+index 16aa95b..d2f02a5 100644
 --- a/include/hw/misc/macio/macio.h
 +++ b/include/hw/misc/macio/macio.h
 @@ -59,6 +59,10 @@
@@ -254,5 +254,5 @@ index 16aa95b876..d2f02a5ee3 100644
 +
  #endif /* MACIO_H */
 -- 
-2.55.0
+2.54.0 (Apple Git-157)
 

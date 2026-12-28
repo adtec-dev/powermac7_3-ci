@@ -1,4 +1,4 @@
-From ec999aaf6c2e4cdfb8203c53b079a373a295148f Mon Sep 17 00:00:00 2001
+From 4d8d8c4ba95a61d0de2cd1827297a2bfc29c158a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 03:39:23 +0900
 Subject: [PATCH 08/11] hw/sensor: Add AD7417, MAX6690 and DS1631
@@ -621,7 +621,7 @@ index 0000000..6e1372f
 +DEFINE_TYPES(ds1631_types)
 diff --git a/hw/sensor/max6690.c b/hw/sensor/max6690.c
 new file mode 100644
-index 0000000..72d3ca2
+index 0000000..ea3a86f
 --- /dev/null
 +++ b/hw/sensor/max6690.c
 @@ -0,0 +1,296 @@
@@ -690,7 +690,7 @@ index 0000000..72d3ca2
 +
 +    int16_t temperature[MAX6690_NUM_SENSORS]; /* in units of 1/256 degree */
 +    /* High and low of the local sensor, and then of the remote one */
-+    int8_t limit[MAX6690_NUM_SENSORS * 2];
++    uint8_t limit[MAX6690_NUM_SENSORS * 2]; /* signed degrees */
 +
 +    uint8_t pointer;
 +    uint8_t config;
@@ -731,10 +731,10 @@ index 0000000..72d3ca2
 +    for (i = 0; i < MAX6690_NUM_SENSORS; i++) {
 +        int8_t value = max6690_degrees(s, i);
 +
-+        if (value >= s->limit[i * 2]) {
++        if (value >= (int8_t)s->limit[i * 2]) {
 +            faults |= MAX6690_STATUS_LHIGH >> (i * 2);
 +        }
-+        if (value <= s->limit[i * 2 + 1]) {
++        if (value <= (int8_t)s->limit[i * 2 + 1]) {
 +            faults |= MAX6690_STATUS_LHIGH >> (i * 2 + 1);
 +        }
 +    }
@@ -859,7 +859,7 @@ index 0000000..72d3ca2
 +
 +    for (i = 0; i < MAX6690_NUM_SENSORS; i++) {
 +        s->limit[i * 2] = MAX6690_HIGH_DEFAULT;
-+        s->limit[i * 2 + 1] = (int8_t)MAX6690_LOW_DEFAULT;
++        s->limit[i * 2 + 1] = MAX6690_LOW_DEFAULT;
 +    }
 +    s->pointer = MAX6690_REG_LOCAL;
 +    s->config = 0;
@@ -875,7 +875,7 @@ index 0000000..72d3ca2
 +    .fields = (const VMStateField[]) {
 +        VMSTATE_I2C_SLAVE(parent_obj, MAX6690State),
 +        VMSTATE_INT16_ARRAY(temperature, MAX6690State, MAX6690_NUM_SENSORS),
-+        VMSTATE_INT8_ARRAY(limit, MAX6690State, MAX6690_NUM_SENSORS * 2),
++        VMSTATE_UINT8_ARRAY(limit, MAX6690State, MAX6690_NUM_SENSORS * 2),
 +        VMSTATE_UINT8(pointer, MAX6690State),
 +        VMSTATE_UINT8(config, MAX6690State),
 +        VMSTATE_UINT8(rate, MAX6690State),
