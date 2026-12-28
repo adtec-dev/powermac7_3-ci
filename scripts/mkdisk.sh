@@ -29,6 +29,14 @@ cat > "$R/etc/rc.local" <<'EOF'
 echo ENVSTAT-BEGIN
 envstat
 echo ENVSTAT-END
+for c in /*.core; do
+	[ -f "$c" ] || continue
+	echo "CORE $c"
+	n=$(basename "$c" .core)
+	gdb -batch -ex bt -ex 'x/8i $pc-16' -ex 'info registers' \
+	    -ex 'info sharedlibrary' "$(command -v "$n" || echo /usr/sbin/$n)" \
+	    "$c" 2>&1
+done
 EOF
 {
 	sed -e 's/ size=[0-9]*//' -e 's/ sha256=[0-9a-f]*//' "$D/METALOG.sanitised"

@@ -17,7 +17,8 @@ on:
 
 concurrency:
   group: boot-${{ github.ref }}
-  cancel-in-progress: true
+  # a new run would stop one that is about to finish
+  cancel-in-progress: false
 
 permissions:
   contents: read
