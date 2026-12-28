@@ -13,6 +13,7 @@ on:
       - scripts/mkdisk.sh
       - scripts/apm.py
       - scripts/boot.py
+      - tests/jmp.c
       - .github/workflows/boot.yml
 
 concurrency:
@@ -48,6 +49,12 @@ jobs:
               gh run download $id -D in
           done
           echo ready=yes >> $GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        if: steps.fetch.outputs.ready == 'yes'
+        with:
+          path: /home/runner/w/tools
+          key: tools-9f5971584-1
+          fail-on-cache-miss: true
       - name: make the disk
         if: steps.fetch.outputs.ready == 'yes'
         run: |
@@ -55,6 +62,8 @@ jobs:
           sudo apt-get install -qy hfsutils libglib2.0-0t64 libpixman-1-0 \
               libfdt1 libslirp0 libasan8 libubsan1
           mkdir u && tar -x --zstd -f in/userland/userland.tar.zst -C u
+          /home/runner/w/tools/bin/powerpc64--netbsd-gcc \
+              --sysroot=$PWD/u/destdir -O2 -Wall -o u/jmp tests/jmp.c
           sh scripts/mkdisk.sh u/destdir u/tools u in/kernel/netbsd \
               in/kernel/ofwboot.xcf g5.img
       - name: boot

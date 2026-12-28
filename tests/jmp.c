@@ -68,9 +68,21 @@ name(long n)								\
 
 typedef sigjmp_buf jmp_buf_t;
 
+/*
+ * Jump with something else in the other argument registers: right after
+ * setjmp() they may still hold the address of the buffer.
+ */
+static void __attribute__((__noinline__))
+leap(jmp_buf env, int val, long a, long b, long c, long d)
+{
+
+	__asm volatile("" : : "r"(a), "r"(b), "r"(c), "r"(d));
+	longjmp(env, val);
+}
+
 TEST(sig_1, sigsetjmp(env, 1), siglongjmp(env, 42), 1)
 TEST(sig_0, sigsetjmp(env, 0), siglongjmp(env, 42), 0)
-TEST(plain, setjmp(env), longjmp(env, 42), 1)
+TEST(plain, setjmp(env), leap(env, 42, 8, 8, 8, 8), 1)
 TEST(under, _setjmp(env), _longjmp(env, 42), 0)
 
 int

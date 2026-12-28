@@ -7,7 +7,6 @@ on:
     paths:
       - patches/netbsd/**
       - scripts/getsrc.sh
-      - tests/jmp.c
       - .github/workflows/netbsd.yml
 
 concurrency:
@@ -99,7 +98,7 @@ jobs:
         with:
           path: /home/runner/w/userland.tar.zst
           # 2: with patches/netbsd
-          key: userland-9f5971584-2-${{ hashFiles('patches/netbsd/*libc*', 'tests/jmp.c') }}
+          key: userland-9f5971584-2-${{ hashFiles('patches/netbsd/*libc*') }}
       - uses: actions/cache/restore@v4
         if: steps.user.outputs.cache-hit != 'true'
         with:
@@ -120,12 +119,10 @@ jobs:
               { grep -n -B12 '\*\*\*' $W/user.log | head -80; tail -20 $W/user.log; exit 1; }
           (cd distrib/sets && $W/tools/bin/nbmake-ofppc64 sanitise_METALOG)
           ls -l $W/destdir/METALOG*
-          $W/tools/bin/powerpc64--netbsd-gcc --sysroot=$W/destdir -O2 -Wall \
-              -o $W/jmp $GITHUB_WORKSPACE/tests/jmp.c
           mkdir $W/etc
           cp etc/group etc/master.passwd $W/etc/
           cd $W
-          tar -c --zstd -f userland.tar.zst destdir etc jmp \
+          tar -c --zstd -f userland.tar.zst destdir etc \
               tools/bin/nbmakefs tools/bin/nbmknod
           ls -l userland.tar.zst
       - uses: actions/upload-artifact@v4
