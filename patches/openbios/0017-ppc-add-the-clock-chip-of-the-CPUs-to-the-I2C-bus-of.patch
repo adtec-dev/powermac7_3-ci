@@ -1,0 +1,83 @@
+From 0c1f2981f034ffe66fe63c76f2f7bea3a3549488 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:25:38 +0900
+Subject: [PATCH] ppc: add the clock chip of the CPUs to the I2C bus of the
+ Power Mac G5
+
+NetBSD looks for the device whose "hwctrl-location" is "CPU CLOCK", names
+it on the console and calls its "slew-high", all before it has exception
+vectors of its own.  None of that was run without the node.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/u3.c | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/u3.c b/drivers/u3.c
+index c4601f4..b3e8b11 100644
+--- a/drivers/u3.c
++++ b/drivers/u3.c
+@@ -168,6 +168,31 @@ static const u3_node_t u3_i2c_devices[] = {
+     { NULL, NULL, NULL },
+ };
+ 
++/*
++ * The clock of the CPUs.  QEMU has no such chip: the speed is always the
++ * full one, so its methods have nothing to do.
++ */
++static const u3_node_t u3_hwclock_node = {
++    "i2c-hwclock",
++    PROPS(INTS("reg", 0xd4), STRS("device_type", "i2c-hwclock"),
++          STRS("compatible", "pulsar-legacy-slewing\0pulsar\0i2c-hwclock\0"
++               "hwclock"),
++          INTS("#address-cells", 1), INTS("#size-cells", 0),
++          INTS("vcore-latency", 100),
++          INTS("hwctrl-params-version", 1), INTS("hwctrl-id", 0x10),
++          INTS("hwctrl-zone", 0), STRS("hwctrl-type", "slew"),
++          STRS("hwctrl-location", "CPU CLOCK"), FLAG("built-in")),
++    NULL,
++};
++
++static const u3_node_t u3_hwclock_children[] = {
++    { "clock", PROPS(INTS("reg", 0x19), STRS("device_type", "slew"),
++                     STRS("location", "CPU CLOCK"), INTS("control-id", 0x10),
++                     INTS("zone", 0), INTS("version", 2), FLAG("built-in")),
++      NULL },
++    { NULL, NULL, NULL },
++};
++
+ static const u3_node_t u3_cpuid_node = {
+     "cpuid",
+     PROPS(INTS("reg", 0xa0), STRS("device_type", "24256"),
+@@ -427,6 +452,20 @@ u3_add_cpuid(void)
+     fword("finish-device");
+ }
+ 
++static void
++u3_add_hwclock(void)
++{
++    phandle_t ph = u3_begin_node(&u3_hwclock_node);
++
++    BIND_NODE_METHODS(ph, ob_u3);
++    feval(": open true ;");
++    feval(": close ;");
++    feval(": slew-high ;");
++    feval(": slew-low ;");
++    u3_add_devices(u3_hwclock_children, 0);
++    fword("finish-device");
++}
++
+ /* The interrupts of U3 go through the controller in the I/O chip */
+ static phandle_t
+ u3_find_k2_mpic(void)
+@@ -461,6 +500,7 @@ ob_u3_init(void)
+     ph = u3_begin_node(&u3_i2c_node);
+     BIND_NODE_METHODS(ph, ob_u3);
+     set_int_property(ph, "interrupt-parent", mpic);
++    u3_add_hwclock();
+     u3_add_devices(u3_i2c_devices, mpic);
+     u3_add_cpuid();
+     fword("finish-device");
+-- 
+2.54.0 (Apple Git-157)
+

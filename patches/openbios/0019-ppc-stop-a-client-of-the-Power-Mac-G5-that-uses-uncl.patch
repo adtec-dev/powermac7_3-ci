@@ -1,0 +1,163 @@
+From 40400a74150dd3176ed6382172bec97e9a7a04b0 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:25:38 +0900
+Subject: [PATCH] ppc: stop a client of the Power Mac G5 that uses unclaimed
+ memory
+
+Memory without a translation was mapped 1:1 when a client touched it.
+The firmware of a real machine reports an invalid memory access, which is
+what happened to a boot loader that worked here.
+
+Claim the sections of an XCOFF program, so that it can run at all.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c      |  5 +++++
+ arch/ppc/qemu/ofmem.c     | 26 +++++++++++++++++++++++++-
+ include/drivers/drivers.h |  1 +
+ libopenbios/xcoff_load.c  | 27 +++++++++++++++++++++++++++
+ 4 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index eedcf0f..c95e947 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -87,6 +87,11 @@ int is_oldworld(void)
+     return machine_id == ARCH_HEATHROW;
+ }
+ 
++int is_powermac7_3(void)
++{
++    return machine_id == ARCH_POWERMAC7_3;
++}
++
+ int is_newworld(void)
+ {
+     return (machine_id == ARCH_MAC99) ||
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index aa3a542..a659df8 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -20,6 +20,7 @@
+ #include "libc/string.h"
+ #include "libopenbios/ofmem.h"
+ #include "kernel.h"
++#include "drivers/drivers.h"
+ #include "mmutypes.h"
+ #include "asm/processor.h"
+ 
+@@ -464,16 +465,38 @@ static void hash_page(unsigned long ea, phys_addr_t phys, ucell mode)
+         hash_page_32(ea, phys, mode);
+ }
+ 
++/* A client that uses memory nobody claimed runs on every other machine
++ * here, as what has no translation is mapped 1:1. The firmware of the
++ * Power Mac G5 maps claimed memory only, and stops the client.
++ */
++static void
++check_client_access(unsigned long ea, unsigned long nip)
++{
++    ofmem_t *ofmem = ofmem_arch_get_private();
++    ucell mode;
++
++    if (!is_powermac7_3() || nip >= OF_CODE_START || ea >= ofmem->ramsize ||
++        ofmem_translate(ea, &mode) != -1)
++        return;
++
++    printk("Invalid memory access at   %%SRR0: %08lx   %%DAR: %08lx\n",
++           nip, ea);
++    for (;;) {
++    }
++}
++
+ void
+ dsi_exception(void)
+ {
+-    unsigned long dar, dsisr;
++    unsigned long dar, dsisr, nip;
+     ucell mode;
+     phys_addr_t phys;
+ 
+     asm volatile("mfdar %0" : "=r" (dar) : );
+     asm volatile("mfdsisr %0" : "=r" (dsisr) : );
++    asm volatile("mfsrr0 %0" : "=r" (nip) : );
+ 
++    check_client_access(dar, nip);
+     phys = ea_to_phys(dar, &mode);
+     hash_page(dar, phys, mode);
+ }
+@@ -488,6 +511,7 @@ isi_exception(void)
+     asm volatile("mfsrr0 %0" : "=r" (nip) : );
+     asm volatile("mfsrr1 %0" : "=r" (srr1) : );
+ 
++    check_client_access(nip, nip);
+     phys = ea_to_phys(nip, &mode);
+     hash_page(nip, phys, mode);
+ }
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index 8f59177..c5f0ba5 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -23,6 +23,7 @@ int ob_pci_init(void);
+ extern int is_apple(void);
+ extern int is_oldworld(void);
+ extern int is_newworld(void);
++extern int is_powermac7_3(void);
+ extern int has_pmu(void);
+ extern int has_adb(void);
+ #else
+diff --git a/libopenbios/xcoff_load.c b/libopenbios/xcoff_load.c
+index 108da5c..c03c343 100644
+--- a/libopenbios/xcoff_load.c
++++ b/libopenbios/xcoff_load.c
+@@ -17,6 +17,7 @@
+ #include "config.h"
+ #include "libopenbios/bindings.h"
+ #include "libopenbios/initprogram.h"
++#include "libopenbios/ofmem.h"
+ #include "libopenbios/xcoff_load.h"
+ #include "libc/diskio.h"
+ 
+@@ -36,6 +37,27 @@ extern void             flush_icache_range( char *start, char *stop );
+     do { } while (0)
+ #endif
+ 
++#ifdef CONFIG_PPC
++/* The program finds its sections claimed and mapped */
++static void
++claim_section(COFF_scnhdr_t *shdr)
++{
++	ucell start = shdr->s_vaddr & ~(PAGE_SIZE - 1);
++	ucell size = ((shdr->s_vaddr + shdr->s_size + PAGE_SIZE - 1) &
++	    ~(PAGE_SIZE - 1)) - start;
++
++	if (shdr->s_size == 0)
++		return;
++
++	/* Two sections can share a page: what is claimed already stays so */
++	ofmem_claim_phys(start, size, 0);
++	ofmem_claim_virt(start, size, 0);
++	ofmem_map(start, start, size, -1);
++}
++#else
++#define claim_section(shdr)	do { } while (0)
++#endif
++
+ int 
+ is_xcoff(COFF_filehdr_t *fhdr)
+ {
+@@ -201,6 +223,11 @@ xcoff_init_program(void)
+ 			shdr->s_name, offset, shdr->s_scnptr,
+ 			shdr->s_vaddr, shdr->s_size);
+ 
++		if (strcmp(shdr->s_name, ".text") == 0 ||
++		    strcmp(shdr->s_name, ".data") == 0 ||
++		    strcmp(shdr->s_name, ".bss") == 0)
++			claim_section(shdr);
++
+ 		if (strcmp(shdr->s_name, ".text") == 0) {
+ 
+ 			memcpy((char*)(uintptr_t)shdr->s_vaddr, base + shdr->s_scnptr,
+-- 
+2.54.0 (Apple Git-157)
+
