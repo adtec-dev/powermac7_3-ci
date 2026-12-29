@@ -1,0 +1,42 @@
+From 02038d54a3a97533badf51faecb77ca539233200 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 11:46:07 +0900
+Subject: [PATCH 09/10] powerpc/oea: map what is not memory uncached again
+
+pmap_enter() says it does, and pmap_kenter_pa() does, but since rev. 1.77
+pmap_enter() caches it unless told not to: PTE_IG became PTE_G when
+PMAP_MD_PREFETCHABLE was added.  Drivers do tell it, and a 32-bit kernel
+has BATs over the devices, but restore_ofmap() has the 64-bit kernels map
+the devices of Open Firmware this way.
+---
+ sys/arch/powerpc/oea/pmap.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
+index 393dcf1..67922d4 100644
+--- a/sys/arch/powerpc/oea/pmap.c
++++ b/sys/arch/powerpc/oea/pmap.c
+@@ -1201,9 +1201,8 @@ pmap_pte_set(volatile struct pte *pt, struct pte *pvo_pt)
+ 		/*
+ 		 * H_ENTER takes system memory only as WIMG 0010 and I/O
+ 		 * only as 01** (14.5.4.1.2).  A device page mapped
+-		 * cacheable -- PMAP_MD_PREFETCHABLE, or anything outside
+-		 * mem[] without PMAP_NOCACHE -- would be refused, so it is
+-		 * entered cache inhibited.
++		 * cacheable -- PMAP_MD_PREFETCHABLE without PMAP_NOCACHE --
++		 * would be refused, so it is entered cache inhibited.
+ 		 */
+ 		if ((pvo_pt->pte_lo & (PTE_M|PTE_I)) == 0)
+ 			pvo_pt->pte_lo = (pvo_pt->pte_lo & ~PTE_W) | PTE_I;
+@@ -3362,7 +3361,7 @@ pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, vm_prot_t prot, u_int flags)
+ 	if (flags & PMAP_MD_PREFETCHABLE) {
+ 		pte_lo = 0;
+ 	} else
+-		pte_lo = PTE_G;
++		pte_lo = PTE_IG;
+ 
+ 	if ((flags & PMAP_NOCACHE) == 0) {
+ 		for (mp = mem; mp->size; mp++) {
+-- 
+2.54.0 (Apple Git-157)
+

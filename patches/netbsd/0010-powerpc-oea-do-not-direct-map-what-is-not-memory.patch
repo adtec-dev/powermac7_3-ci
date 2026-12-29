@@ -1,4 +1,4 @@
-From 0f7f7de1a1bd92ea271ecb641422c389594cb17d Mon Sep 17 00:00:00 2001
+From 363e4d851cc1716fece106c0c4703599b4a7e5af Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 11:39:42 +0900
 Subject: [PATCH 10/10] powerpc/oea: do not direct map what is not memory
@@ -11,10 +11,10 @@ between.  Map only what the firmware lists as memory.
  1 file changed, 11 insertions(+)
 
 diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
-index 393dcf1..b2ecdf4 100644
+index 67922d4..3c824fd 100644
 --- a/sys/arch/powerpc/oea/pmap.c
 +++ b/sys/arch/powerpc/oea/pmap.c
-@@ -4786,6 +4786,17 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+@@ -4785,6 +4785,17 @@ pmap_setup_segment0_map(int use_large_pages, ...)
  	}
  
  	for (va = SEGMENT_LENGTH; va < top; va += 1UL << ADDR_LPIDX_SHFT) {
