@@ -138,6 +138,20 @@ jobs:
             ofwboot.xcf
           compression-level: 0
           retention-days: 7
+      - name: boot with the screen as console
+        if: always() && steps.fetch.outputs.ready == 'yes'
+        run: |
+          chmod +x in/qemu/build/qemu-system-ppc64
+          timeout 700 python3 -u scripts/boot_screen.py \
+              in/qemu/build/qemu-system-ppc64 \
+              in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img \
+              shots 600
+          cat shots/trace.txt shots/serial.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
       - name: again with the sanitizers
         # slow, and only of use when QEMU itself went wrong
         if: failure() && steps.boot.outputs.qemu-died == 'yes'

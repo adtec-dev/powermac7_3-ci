@@ -1,0 +1,1655 @@
+From 0b695eae926f848c41ced88b80e0d3d547112588 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:58:04 +0900
+Subject: [PATCH] hw/display: Add the ATI RV360 of the Power Mac G5
+
+The card in the AGP slot of the powermac7_3 machine is the standard VGA,
+which is not a card that a Power Mac G5 can have had. Add the Radeon 9600 of a PowerMac7,3: the IDs and BARs of its device
+tree, and as much of the chip as a frame buffer driver uses. That is the
+CRTCs, the palettes, the cursor, DDC, byte swapping in the apertures, and
+the solid fills, copies and host data blits of the 2D engine.
+
+This is not another chip in ati-vga. That one is built on the VGA core and
+on the registers of the Rage 128, and other machines depend on what it does.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/display/Kconfig      |    6 +
+ hw/display/meson.build  |    1 +
+ hw/display/rv360.c      | 1397 +++++++++++++++++++++++++++++++++++++++
+ hw/display/rv360_regs.h |  172 +++++
+ hw/display/trace-events |    6 +
+ 5 files changed, 1582 insertions(+)
+ create mode 100644 hw/display/rv360.c
+ create mode 100644 hw/display/rv360_regs.h
+
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index 060274b1..d0856eba 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -137,6 +137,12 @@ config ATI_VGA
+     select BITBANG_I2C
+     select DDC
+ 
++config RV360
++    bool
++    depends on PCI
++    select BITBANG_I2C
++    select DDC
++
+ config MACFB
+     bool
+     select FRAMEBUFFER
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index d8b4e121..f3973c62 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -64,6 +64,7 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
+ system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
+ 
+ system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
++system_ss.add(when: 'CONFIG_RV360', if_true: [files('rv360.c'), pixman])
+ 
+ system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
+ system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_MMIO'],    if_true: [files('apple-gfx.m', 'apple-gfx-mmio.m')])
+diff --git a/hw/display/rv360.c b/hw/display/rv360.c
+new file mode 100644
+index 00000000..1c53c368
+--- /dev/null
++++ b/hw/display/rv360.c
+@@ -0,0 +1,1397 @@
++/*
++ * ATI RV360 (Radeon 9600), the AGP display card of the Power Mac G5
++ *
++ * This is enough of the card for a frame buffer driver: two CRTCs, of which
++ * one is shown at a time, the palettes, the hardware cursor, DDC, and the
++ * solid fills, copies and host data blits of the 2D engine.
++ *
++ * A register that has no case of its own in rv360_reg_read32() and
++ * rv360_reg_write32() is only stored: it reads back what was last written and
++ * does nothing. That goes for the DACs, TMDS, LVDS and TV outputs, the sync
++ * positions, the clocks, the bus and memory controllers, the overlay, the
++ * tiling, HDP_APER_CNTL, and for all of the 3D engine and the command
++ * processor. The PLLs are only stored too; every mode runs at 60 Hz.
++ *
++ * What the registers mean was taken from NetBSD's radeonfb.c and
++ * radeonfbreg.h, Linux's radeonfb and xf86-video-ati, the IDs and the BARs
++ * from the device tree of a PowerMac7,3.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/display/edid.h"
++#include "hw/display/i2c-ddc.h"
++#include "hw/i2c/bitbang_i2c.h"
++#include "hw/pci/pci_device.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "ui/console.h"
++#include "ui/qemu-pixman.h"
++#include "rv360_regs.h"
++#include "trace.h"
++
++#define TYPE_RV360 "ati-rv360"
++OBJECT_DECLARE_SIMPLE_TYPE(RV360State, RV360)
++
++#define RV360_VRAM_SIZE         (128 * MiB)
++#define RV360_REGS_SIZE         (64 * KiB)
++#define RV360_ROM_SIZE          (128 * KiB)
++#define RV360_NUM_APERTURES     2
++#define RV360_NUM_CRTCS         2
++#define RV360_NUM_PLLS          64
++#define RV360_NUM_COLORS        256
++#define RV360_FRAME_NS          (NANOSECONDS_PER_SECOND / 60)
++#define RV360_MAX_WIDTH         0x3fff
++#define RV360_CURSOR_SIZE       64
++#define RV360_CURSOR_STRIDE     16
++
++typedef struct RV360Mode {
++    uint64_t offset;            /* in the video memory */
++    uint32_t stride;            /* in bytes */
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;            /* CRTC_PIX_WIDTH; 0 is a blank screen */
++    uint32_t crtc;
++} RV360Mode;
++
++typedef struct RV360Aperture {
++    RV360State *s;
++    MemoryRegion direct;
++    MemoryRegion swapped;
++    unsigned int index;
++} RV360Aperture;
++
++struct RV360State {
++    PCIDevice parent_obj;
++
++    MemoryRegion vram;
++    MemoryRegion bar0;
++    MemoryRegion mmio;
++    MemoryRegion rom;
++    RV360Aperture aper[RV360_NUM_APERTURES];
++    uint8_t *vram_ptr;
++
++    QemuConsole *con;
++    QEMUTimer *vblank;
++    bitbang_i2c_interface ddc;
++    qemu_edid_info edid_info;
++
++    /* What is on the screen now */
++    RV360Mode mode;
++    bool redraw;
++    bool cursor_changed;
++
++    uint32_t regs[RV360_REGS_SIZE / 4];
++    uint32_t pll[RV360_NUM_PLLS];
++    /* 10 bits for each colour, as in PALETTE_30_DATA */
++    uint32_t palette[RV360_NUM_CRTCS][RV360_NUM_COLORS];
++    /* The last frame that CRTC_VBLANK_SAVE was cleared in */
++    int64_t frame_ack[RV360_NUM_CRTCS];
++    /* The pixels a blit still wants from HOST_DATA, and how many it had */
++    uint32_t host_left;
++    uint32_t host_done;
++
++    uint8_t line[RV360_MAX_WIDTH * 4];
++};
++
++static inline uint32_t *rv360_reg(RV360State *s, hwaddr addr)
++{
++    return &s->regs[addr / 4];
++}
++
++static inline uint32_t rv360_crtc_reg(RV360State *s, unsigned int crtc,
++                                      hwaddr addr)
++{
++    return *rv360_reg(s, addr + crtc * CRTC_BLOCK_SIZE);
++}
++
++static inline uint32_t rv360_gen_cntl(RV360State *s, unsigned int crtc)
++{
++    return *rv360_reg(s, crtc ? CRTC2_GEN_CNTL : CRTC_GEN_CNTL);
++}
++
++/*
++ * The CRTCs and the 2D engine see the video memory where MC_FB_LOCATION puts
++ * it. The result can be outside of it, it is for the caller to check.
++ */
++static int64_t rv360_mc_to_vram(RV360State *s, uint64_t addr)
++{
++    return addr - ((uint64_t)(*rv360_reg(s, MC_FB_LOCATION) & 0xffff) << 16);
++}
++
++static bool rv360_in_vram(int64_t offset, uint64_t len)
++{
++    return offset >= 0 && len <= RV360_VRAM_SIZE &&
++           offset <= RV360_VRAM_SIZE - len;
++}
++
++/* The bytes of a pixel, for CRTC_PIX_WIDTH and GMC_DST_DATATYPE alike */
++static unsigned int rv360_format_bytes(uint32_t format)
++{
++    switch (format) {
++    case GMC_DST_8BPP_CI:
++        return 1;
++    case GMC_DST_15BPP:
++    case GMC_DST_16BPP:
++        return 2;
++    case GMC_DST_32BPP:
++        return 4;
++    default:
++        return 0;
++    }
++}
++
++/* Vertical blank */
++
++static int64_t rv360_frame(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / RV360_FRAME_NS;
++}
++
++/* A frame starts with its vertical blank */
++static uint32_t rv360_vline(RV360State *s, unsigned int crtc)
++{
++    uint32_t v = rv360_crtc_reg(s, crtc, CRTC_V_TOTAL_DISP);
++    uint32_t total = extract32(v, 0, 11) + 1;
++    uint32_t disp = extract32(v, 16, 11) + 1;
++    int64_t phase = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % RV360_FRAME_NS;
++
++    return (disp + muldiv64(phase, total, RV360_FRAME_NS)) % total;
++}
++
++static uint32_t rv360_crtc_status(RV360State *s, unsigned int crtc)
++{
++    uint32_t v = rv360_crtc_reg(s, crtc, CRTC_V_TOTAL_DISP);
++    uint32_t status = 0;
++
++    if (!(rv360_gen_cntl(s, crtc) & CRTC_EN) ||
++        rv360_vline(s, crtc) > extract32(v, 16, 11)) {
++        status |= CRTC_VBLANK_CUR;
++    }
++    if (rv360_frame() > s->frame_ack[crtc]) {
++        status |= CRTC_VBLANK_SAVE;
++    }
++    return status;
++}
++
++static void rv360_update_irq(RV360State *s)
++{
++    uint32_t enabled = *rv360_reg(s, GEN_INT_CNTL) & (VSYNC_INT | VSYNC2_INT);
++
++    pci_set_irq(PCI_DEVICE(s),
++                !!(*rv360_reg(s, GEN_INT_STATUS) & enabled));
++    if (!enabled) {
++        timer_del(s->vblank);
++    } else if (!timer_pending(s->vblank)) {
++        timer_mod(s->vblank, (rv360_frame() + 1) * RV360_FRAME_NS);
++    }
++}
++
++static void rv360_vblank(void *opaque)
++{
++    RV360State *s = opaque;
++
++    if (rv360_gen_cntl(s, 0) & CRTC_EN) {
++        *rv360_reg(s, GEN_INT_STATUS) |= VSYNC_INT;
++    }
++    if (rv360_gen_cntl(s, 1) & CRTC_EN) {
++        *rv360_reg(s, GEN_INT_STATUS) |= VSYNC2_INT;
++    }
++    rv360_update_irq(s);
++}
++
++/* The two apertures to the video memory */
++
++static unsigned int rv360_swap_bits(uint32_t info, unsigned int aper)
++{
++    return info >> (aper ? SURF_AP1_SWP_SHIFT : SURF_AP0_SWP_SHIFT) & 3;
++}
++
++/* What to flip in the address of a byte to swap it */
++static unsigned int rv360_swap_xor(RV360State *s, unsigned int aper,
++                                   hwaddr addr)
++{
++    uint32_t info = *rv360_reg(s, SURFACE_CNTL);
++
++    if (!(info & SURF_TRANSLATION_DIS)) {
++        for (int i = 0; i < NUM_SURFACES; i++) {
++            uint32_t *surface = rv360_reg(s, SURFACE0_LOWER_BOUND +
++                                             i * SURFACE_STRIDE);
++
++            if (surface[2] && addr >= surface[0] && addr <= surface[1]) {
++                info = surface[2];
++                break;
++            }
++        }
++    }
++    switch (rv360_swap_bits(info, aper)) {
++    case SURF_SWP_16BPP:
++        return 1;
++    case SURF_SWP_32BPP:
++        return 3;
++    default:
++        return 0;
++    }
++}
++
++static uint64_t rv360_swapped_read(void *opaque, hwaddr addr,
++                                   unsigned int size)
++{
++    RV360Aperture *aper = opaque;
++    RV360State *s = aper->s;
++    unsigned int flip = rv360_swap_xor(s, aper->index, addr);
++    uint64_t val = 0;
++
++    for (unsigned int i = 0; i < size; i++) {
++        val |= (uint64_t)s->vram_ptr[(addr + i) ^ flip] << (i * 8);
++    }
++    return val;
++}
++
++static void rv360_swapped_write(void *opaque, hwaddr addr, uint64_t val,
++                                unsigned int size)
++{
++    RV360Aperture *aper = opaque;
++    RV360State *s = aper->s;
++    unsigned int flip = rv360_swap_xor(s, aper->index, addr);
++
++    for (unsigned int i = 0; i < size; i++) {
++        s->vram_ptr[(addr + i) ^ flip] = val >> (i * 8);
++    }
++    memory_region_set_dirty(&s->vram, addr & ~7ULL, 8);
++}
++
++/* An access is aligned, so that flipping its address stays in the memory */
++static const MemoryRegionOps rv360_swapped_ops = {
++    .read = rv360_swapped_read,
++    .write = rv360_swapped_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++    },
++};
++
++/* Only an aperture that swaps something is slow */
++static void rv360_update_apertures(RV360State *s)
++{
++    uint32_t cntl = *rv360_reg(s, SURFACE_CNTL);
++    uint32_t info = cntl;
++
++    if (!(cntl & SURF_TRANSLATION_DIS)) {
++        for (int i = 0; i < NUM_SURFACES; i++) {
++            info |= *rv360_reg(s, SURFACE0_INFO + i * SURFACE_STRIDE);
++        }
++    }
++    memory_region_transaction_begin();
++    for (int i = 0; i < RV360_NUM_APERTURES; i++) {
++        memory_region_set_enabled(&s->aper[i].swapped,
++                                  rv360_swap_bits(info, i) != 0);
++    }
++    memory_region_transaction_commit();
++}
++
++/* The 2D engine */
++
++typedef struct RV360Blit {
++    int64_t dst;                /* offsets in the video memory */
++    int64_t src;
++    uint32_t dst_stride;
++    uint32_t src_stride;
++    uint32_t bytes;             /* of a pixel */
++    int32_t dst_x, dst_y;
++    int32_t src_x, src_y;
++    int32_t width, height;
++    int32_t left, top, right, bottom;   /* right and bottom are outside */
++    uint32_t mask;
++    uint8_t rop;
++} RV360Blit;
++
++static int32_t rv360_coord(RV360State *s, hwaddr addr)
++{
++    return sextract32(*rv360_reg(s, addr), 0, 14);
++}
++
++/* Bit 15 is the sign of a scissor register, see SC_SIGN_MASK_LO */
++static int32_t rv360_scissor(RV360State *s, hwaddr addr)
++{
++    uint32_t val = *rv360_reg(s, addr);
++
++    return val & BIT(15) ? sextract32(val, 0, 14) : extract32(val, 0, 14);
++}
++
++static bool rv360_blit_setup(RV360State *s, RV360Blit *b)
++{
++    uint32_t gmc = *rv360_reg(s, DP_GUI_MASTER_CNTL);
++    uint32_t dst = *rv360_reg(s, DST_PITCH_OFFSET);
++    uint32_t src = *rv360_reg(s, SRC_PITCH_OFFSET);
++    uint32_t dir = *rv360_reg(s, DP_CNTL);
++
++    b->bytes = rv360_format_bytes(extract32(gmc, 8, 4));
++    if (!b->bytes || (dst & PITCH_OFFSET_TILE_MASK)) {
++        qemu_log_mask(LOG_UNIMP, "rv360: blit to format %u, tiling %u\n",
++                      extract32(gmc, 8, 4), extract32(dst, 30, 2));
++        return false;
++    }
++
++    b->dst = rv360_mc_to_vram(s, (uint64_t)extract32(dst, 0, 22) << 10);
++    b->src = rv360_mc_to_vram(s, (uint64_t)extract32(src, 0, 22) << 10);
++    b->dst_stride = extract32(dst, 22, 8) * 64;
++    b->src_stride = extract32(src, 22, 8) * 64;
++    b->width = extract32(*rv360_reg(s, DST_WIDTH), 0, 14);
++    b->height = extract32(*rv360_reg(s, DST_HEIGHT), 0, 14);
++    b->dst_x = rv360_coord(s, DST_X);
++    b->dst_y = rv360_coord(s, DST_Y);
++    b->src_x = rv360_coord(s, SRC_X);
++    b->src_y = rv360_coord(s, SRC_Y);
++
++    /* From here on x and y are the top left corner */
++    if (!(dir & DST_X_LEFT_TO_RIGHT)) {
++        b->dst_x -= b->width - 1;
++        b->src_x -= b->width - 1;
++    }
++    if (!(dir & DST_Y_TOP_TO_BOTTOM)) {
++        b->dst_y -= b->height - 1;
++        b->src_y -= b->height - 1;
++    }
++
++    b->left = MAX(rv360_scissor(s, SC_LEFT), b->dst_x);
++    b->top = MAX(rv360_scissor(s, SC_TOP), b->dst_y);
++    b->right = MIN(rv360_scissor(s, SC_RIGHT), b->dst_x + b->width);
++    b->bottom = MIN(rv360_scissor(s, SC_BOTTOM), b->dst_y + b->height);
++
++    b->rop = extract32(gmc, 16, 8);
++    b->mask = gmc & GMC_WR_MSK_DIS ? UINT32_MAX :
++                                     *rv360_reg(s, DP_WRITE_MASK);
++    if (!(gmc & GMC_CLR_CMP_CNTL_DIS) &&
++        extract32(*rv360_reg(s, CLR_CMP_CNTL), 0, 3)) {
++        qemu_log_mask(LOG_UNIMP, "rv360: colour compare\n");
++    }
++    return true;
++}
++
++static bool rv360_rop_uses_source(uint8_t rop)
++{
++    return ((rop >> 2) ^ rop) & 0x33;
++}
++
++static bool rv360_rop_uses_pattern(uint8_t rop)
++{
++    return ((rop >> 4) ^ rop) & 0x0f;
++}
++
++/* A ROP3 is the truth table of the pattern, the source and the destination */
++static uint32_t rv360_rop3(uint8_t rop, uint32_t pat, uint32_t src,
++                           uint32_t dst)
++{
++    uint32_t val = 0;
++
++    for (int i = 0; i < 8; i++) {
++        if (rop & BIT(i)) {
++            val |= (i & 4 ? pat : ~pat) & (i & 2 ? src : ~src) &
++                   (i & 1 ? dst : ~dst);
++        }
++    }
++    return val;
++}
++
++static uint32_t rv360_get_pixel(const uint8_t *p, unsigned int bytes)
++{
++    return ldn_le_p(p, bytes);
++}
++
++static void rv360_put_pixel(const RV360Blit *b, uint8_t *p, uint32_t pat,
++                            uint32_t src)
++{
++    uint32_t old, val;
++
++    if (b->mask == UINT32_MAX && b->rop == 0xcc) {
++        val = src;
++    } else if (b->mask == UINT32_MAX && b->rop == 0xf0) {
++        val = pat;
++    } else {
++        old = rv360_get_pixel(p, b->bytes);
++        val = rv360_rop3(b->rop, pat, src, old);
++        val = (val & b->mask) | (old & ~b->mask);
++    }
++    stn_le_p(p, b->bytes, val);
++}
++
++/*
++ * Where the pixels x to x + n of a line are. The coordinates and the stride
++ * have at most 14 bits, so nothing of this can overflow.
++ */
++static bool rv360_find_line(int64_t base, uint32_t stride, uint32_t bytes,
++                            int32_t x, int32_t y, uint32_t n, int64_t *offset)
++{
++    *offset = base + (int64_t)y * stride + (int64_t)x * bytes;
++    return rv360_in_vram(*offset, (uint64_t)n * bytes);
++}
++
++static void rv360_blit_line(RV360State *s, const RV360Blit *b, int32_t y,
++                            bool copy, uint32_t brush)
++{
++    uint32_t n = b->right - b->left;
++    int64_t dst, src;
++    uint8_t *p;
++
++    if (!rv360_find_line(b->dst, b->dst_stride, b->bytes, b->left, y, n,
++                         &dst)) {
++        return;
++    }
++    if (copy) {
++        if (!rv360_find_line(b->src, b->src_stride, b->bytes,
++                             b->src_x + (b->left - b->dst_x),
++                             b->src_y + (y - b->dst_y), n, &src)) {
++            return;
++        }
++        /* The two may overlap */
++        memcpy(s->line, s->vram_ptr + src, n * b->bytes);
++    }
++    p = s->vram_ptr + dst;
++    for (uint32_t i = 0; i < n; i++, p += b->bytes) {
++        rv360_put_pixel(b, p, brush, copy ?
++                        rv360_get_pixel(&s->line[i * b->bytes], b->bytes) : 0);
++    }
++    memory_region_set_dirty(&s->vram, dst, n * b->bytes);
++}
++
++static void rv360_blit_memory(RV360State *s, const RV360Blit *b)
++{
++    uint32_t gmc = *rv360_reg(s, DP_GUI_MASTER_CNTL);
++    bool copy = rv360_rop_uses_source(b->rop);
++    uint32_t brush = *rv360_reg(s, DP_BRUSH_FRGD_CLR);
++
++    if ((rv360_rop_uses_pattern(b->rop) &&
++         extract32(gmc, 4, 4) != GMC_BRUSH_SOLID_COLOR) ||
++        (copy &&
++         (extract32(gmc, 24, 3) != GMC_SRC_SOURCE_MEMORY ||
++          extract32(gmc, 12, 2) != GMC_SRC_COLOR ||
++          (*rv360_reg(s, SRC_PITCH_OFFSET) & PITCH_OFFSET_TILE_MASK)))) {
++        qemu_log_mask(LOG_UNIMP, "rv360: blit with DP_GUI_MASTER_CNTL 0x%x\n",
++                      gmc);
++        return;
++    }
++    if (b->left >= b->right || b->top >= b->bottom) {
++        return;
++    }
++    if (*rv360_reg(s, DP_CNTL) & DST_Y_TOP_TO_BOTTOM) {
++        for (int32_t y = b->top; y < b->bottom; y++) {
++            rv360_blit_line(s, b, y, copy, brush);
++        }
++    } else {
++        for (int32_t y = b->bottom - 1; y >= b->top; y--) {
++            rv360_blit_line(s, b, y, copy, brush);
++        }
++    }
++}
++
++static void rv360_blit_start(RV360State *s)
++{
++    uint32_t gmc = *rv360_reg(s, DP_GUI_MASTER_CNTL);
++    RV360Blit b;
++
++    s->host_left = 0;
++    s->host_done = 0;
++    if (!rv360_blit_setup(s, &b)) {
++        return;
++    }
++    trace_rv360_blit(gmc, b.dst, b.dst_x, b.dst_y, b.width, b.height);
++    if (extract32(gmc, 24, 3) == GMC_SRC_SOURCE_HOST_DATA &&
++        rv360_rop_uses_source(b.rop)) {
++        s->host_left = b.width * b.height;
++    } else {
++        rv360_blit_memory(s, &b);
++    }
++}
++
++/* The next pixel from the host. They come without any gap between the lines */
++static void rv360_host_pixel(RV360State *s, const RV360Blit *b, uint32_t src,
++                             bool draw)
++{
++    int32_t x = b->dst_x + (int32_t)(s->host_done % b->width);
++    int32_t y = b->dst_y + (int32_t)(s->host_done / b->width);
++    int64_t dst;
++
++    s->host_done++;
++    s->host_left--;
++    if (!draw || x < b->left || x >= b->right || y < b->top ||
++        y >= b->bottom ||
++        !rv360_find_line(b->dst, b->dst_stride, b->bytes, x, y, 1, &dst)) {
++        return;
++    }
++    rv360_put_pixel(b, s->vram_ptr + dst, *rv360_reg(s, DP_BRUSH_FRGD_CLR),
++                    src);
++    memory_region_set_dirty(&s->vram, dst, b->bytes);
++}
++
++static void rv360_host_mono(RV360State *s, const RV360Blit *b, uint32_t gmc,
++                            uint32_t val)
++{
++    uint32_t fg = *rv360_reg(s, DP_SRC_FRGD_CLR);
++    uint32_t bg = *rv360_reg(s, DP_SRC_BKGD_CLR);
++    bool opaque = extract32(gmc, 12, 2) == GMC_SRC_MONO_FG_BG;
++
++    /* The bytes always go from the lowest one up */
++    for (unsigned int i = 0; i < 32 && s->host_left; i++) {
++        bool on = val & BIT(gmc & GMC_BYTE_LSB_TO_MSB ? i : i ^ 7);
++
++        rv360_host_pixel(s, b, on ? fg : bg, on || opaque);
++    }
++}
++
++static uint32_t rv360_host_swap(RV360State *s, uint32_t val)
++{
++    switch (*rv360_reg(s, RBBM_GUICNTL) & HOST_DATA_SWAP_MASK) {
++    case HOST_DATA_SWAP_16BIT:
++        return bswap16(val >> 16) << 16 | bswap16(val);
++    case HOST_DATA_SWAP_32BIT:
++        return bswap32(val);
++    case HOST_DATA_SWAP_HDW:
++        return ror32(val, 16);
++    default:
++        return val;
++    }
++}
++
++static void rv360_host_data(RV360State *s, uint32_t val)
++{
++    uint32_t gmc = *rv360_reg(s, DP_GUI_MASTER_CNTL);
++    RV360Blit b;
++
++    /* The registers may not be the ones the blit was started with any more */
++    if (!s->host_left || !rv360_blit_setup(s, &b) || !b.width) {
++        s->host_left = 0;
++        return;
++    }
++    val = rv360_host_swap(s, val);
++    switch (extract32(gmc, 12, 2)) {
++    case GMC_SRC_MONO_FG_BG:
++    case GMC_SRC_MONO_FG_LA:
++        rv360_host_mono(s, &b, gmc, val);
++        break;
++    case GMC_SRC_COLOR:
++        for (unsigned int i = 0; i < 4 && s->host_left; i += b.bytes) {
++            rv360_host_pixel(s, &b, extract32(val, i * 8, b.bytes * 8), true);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "rv360: host data with format 2\n");
++        s->host_left = 0;
++        break;
++    }
++}
++
++/* What is not left alone goes back to the defaults */
++static void rv360_write_gmc(RV360State *s, uint32_t val)
++{
++    uint32_t sc = *rv360_reg(s, DEFAULT_SC_BOTTOM_RIGHT);
++
++    if (!(val & GMC_SRC_PITCH_OFFSET_CNTL)) {
++        *rv360_reg(s, SRC_PITCH_OFFSET) = *rv360_reg(s, DEFAULT_PITCH_OFFSET);
++    }
++    if (!(val & GMC_DST_PITCH_OFFSET_CNTL)) {
++        *rv360_reg(s, DST_PITCH_OFFSET) = *rv360_reg(s, DEFAULT_PITCH_OFFSET);
++    }
++    if (val & GMC_SRC_CLIPPING) {
++        qemu_log_mask(LOG_UNIMP, "rv360: clipping of the source\n");
++    }
++    if (!(val & GMC_DST_CLIPPING)) {
++        *rv360_reg(s, SC_LEFT) = 0;
++        *rv360_reg(s, SC_TOP) = 0;
++        *rv360_reg(s, SC_RIGHT) = extract32(sc, 0, 16);
++        *rv360_reg(s, SC_BOTTOM) = extract32(sc, 16, 16);
++    }
++}
++
++/* Two registers in one, the first of them in the low half */
++static void rv360_write_pair(RV360State *s, uint32_t val, hwaddr low,
++                             hwaddr high)
++{
++    *rv360_reg(s, low) = extract32(val, 0, 16);
++    *rv360_reg(s, high) = extract32(val, 16, 16);
++}
++
++/* Returns false if the register is not one of the 2D engine */
++static bool rv360_write_2d(RV360State *s, hwaddr addr, uint32_t val)
++{
++    switch (addr) {
++    case DP_GUI_MASTER_CNTL:
++        rv360_write_gmc(s, val);
++        break;
++    case SRC_X_Y:
++        rv360_write_pair(s, val, SRC_Y, SRC_X);
++        break;
++    case SRC_Y_X:
++        rv360_write_pair(s, val, SRC_X, SRC_Y);
++        break;
++    case DST_X_Y:
++        rv360_write_pair(s, val, DST_Y, DST_X);
++        break;
++    case DST_Y_X:
++        rv360_write_pair(s, val, DST_X, DST_Y);
++        break;
++    case SC_TOP_LEFT:
++        rv360_write_pair(s, val, SC_LEFT, SC_TOP);
++        break;
++    case SC_BOTTOM_RIGHT:
++        rv360_write_pair(s, val, SC_RIGHT, SC_BOTTOM);
++        break;
++    case DST_WIDTH_HEIGHT:
++        rv360_write_pair(s, val, DST_HEIGHT, DST_WIDTH);
++        rv360_blit_start(s);
++        break;
++    case DST_HEIGHT_WIDTH:
++        rv360_write_pair(s, val, DST_WIDTH, DST_HEIGHT);
++        rv360_blit_start(s);
++        break;
++    case DST_WIDTH_X:
++        rv360_write_pair(s, val, DST_X, DST_WIDTH);
++        rv360_blit_start(s);
++        break;
++    case HOST_DATA0 ... HOST_DATA_LAST:
++        rv360_host_data(s, val);
++        break;
++    default:
++        return false;
++    }
++    return true;
++}
++
++/* DDC */
++
++/* A line is only ever pulled down, or let go */
++static bool rv360_gpio_level(uint32_t val, uint32_t enable, uint32_t out)
++{
++    return !(val & enable) || (val & out);
++}
++
++static uint32_t rv360_write_gpio(RV360State *s, hwaddr addr, uint32_t val)
++{
++    bool sda = rv360_gpio_level(val, GPIO_EN_0, GPIO_A_0);
++    bool scl = rv360_gpio_level(val, GPIO_EN_1, GPIO_A_1);
++
++    /* The one monitor is on the DVI connector */
++    if (addr == GPIO_DVI_DDC) {
++        bitbang_i2c_set(&s->ddc, BITBANG_I2C_SCL, scl);
++        sda = bitbang_i2c_set(&s->ddc, BITBANG_I2C_SDA, sda);
++    }
++    val &= ~(GPIO_Y_0 | GPIO_Y_1);
++    return val | (sda ? GPIO_Y_0 : 0) | (scl ? GPIO_Y_1 : 0);
++}
++
++/* The palettes */
++
++static uint32_t *rv360_palette_entry(RV360State *s, unsigned int shift)
++{
++    unsigned int crtc = !!(*rv360_reg(s, DAC_CNTL2) & DAC2_PALETTE_ACC_CTL);
++
++    return &s->palette[crtc][extract32(*rv360_reg(s, PALETTE_INDEX), shift, 8)];
++}
++
++static void rv360_palette_next(RV360State *s, unsigned int shift)
++{
++    uint32_t *index = rv360_reg(s, PALETTE_INDEX);
++
++    *index = deposit32(*index, shift, 8, extract32(*index, shift, 8) + 1);
++}
++
++/* The index to read from is in bits 16 to 23, the one to write to in 0 to 7 */
++static uint32_t rv360_read_palette(RV360State *s, hwaddr addr)
++{
++    uint32_t val = *rv360_palette_entry(s, 16);
++
++    rv360_palette_next(s, 16);
++    if (addr == PALETTE_30_DATA) {
++        return val;
++    }
++    return extract32(val, 22, 8) << 16 | extract32(val, 12, 8) << 8 |
++           extract32(val, 2, 8);
++}
++
++static void rv360_write_palette(RV360State *s, hwaddr addr, uint32_t val)
++{
++    if (addr == PALETTE_DATA) {
++        val = extract32(val, 16, 8) << 22 | extract32(val, 8, 8) << 12 |
++              extract32(val, 0, 8) << 2;
++    }
++    *rv360_palette_entry(s, 0) = extract32(val, 0, 30);
++    rv360_palette_next(s, 0);
++    s->redraw = true;
++}
++
++/* All the other registers */
++
++static uint32_t rv360_read_pll(RV360State *s)
++{
++    return s->pll[*rv360_reg(s, CLOCK_CNTL_INDEX) & PLL_INDEX_MASK];
++}
++
++static void rv360_write_pll(RV360State *s, uint32_t val)
++{
++    uint32_t index = *rv360_reg(s, CLOCK_CNTL_INDEX);
++
++    if (!(index & PLL_WR_EN)) {
++        return;
++    }
++    index &= PLL_INDEX_MASK;
++    if (index == PPLL_REF_DIV || index == P2PLL_REF_DIV) {
++        /* The new dividers are taken over at once */
++        val &= ~PPLL_ATOMIC_UPDATE;
++    }
++    s->pll[index] = val;
++}
++
++static uint32_t rv360_reg_read32(RV360State *s, hwaddr addr)
++{
++    PCIDevice *dev = PCI_DEVICE(s);
++
++    switch (addr) {
++    case CLOCK_CNTL_DATA:
++        return rv360_read_pll(s);
++    case CRTC_STATUS:
++        return rv360_crtc_status(s, 0);
++    case CRTC2_STATUS:
++        return rv360_crtc_status(s, 1);
++    case CRTC_VLINE_CRNT_VLINE:
++    case CRTC_VLINE_CRNT_VLINE + CRTC_BLOCK_SIZE:
++        return deposit32(*rv360_reg(s, addr), 16, 11,
++                         rv360_vline(s, addr != CRTC_VLINE_CRNT_VLINE));
++    case CRTC_CRNT_FRAME:
++    case CRTC_CRNT_FRAME + CRTC_BLOCK_SIZE:
++        return extract64(rv360_frame(), 0, 21);
++    case PALETTE_DATA:
++    case PALETTE_30_DATA:
++        return rv360_read_palette(s, addr);
++    case CONFIG_MEMSIZE:
++    case CONFIG_APER_SIZE:
++        return RV360_VRAM_SIZE;
++    case CONFIG_APER_0_BASE:
++        return pci_get_long(dev->config + PCI_BASE_ADDRESS_0) &
++               PCI_BASE_ADDRESS_MEM_MASK;
++    case CONFIG_APER_1_BASE:
++        return (pci_get_long(dev->config + PCI_BASE_ADDRESS_0) &
++                PCI_BASE_ADDRESS_MEM_MASK) + RV360_VRAM_SIZE;
++    case CONFIG_REG_1_BASE:
++        return pci_get_long(dev->config + PCI_BASE_ADDRESS_2) &
++               PCI_BASE_ADDRESS_MEM_MASK;
++    case CONFIG_REG_APER_SIZE:
++        return RV360_REGS_SIZE;
++    case RBBM_STATUS:
++        /* A blit is done as soon as it is started */
++        return RBBM_FIFO_FREE;
++    case DSTCACHE_CTLSTAT:
++    case RB2D_DSTCACHE_CTLSTAT:
++        return *rv360_reg(s, addr) & ~DC_BUSY;
++    case PCI_CONFIG_MIRROR ... PCI_CONFIG_MIRROR + PCI_CONFIG_SPACE_SIZE - 1:
++        return pci_get_long(dev->config + addr - PCI_CONFIG_MIRROR);
++    default:
++        return *rv360_reg(s, addr);
++    }
++}
++
++static bool rv360_is_surface_reg(hwaddr addr)
++{
++    return addr >= SURFACE_CNTL &&
++           addr < SURFACE_CNTL + NUM_SURFACES * SURFACE_STRIDE;
++}
++
++static bool rv360_is_cursor_reg(hwaddr addr)
++{
++    return (addr >= CUR_OFFSET && addr <= CUR_CLR1) ||
++           (addr >= CUR_OFFSET + CRTC_BLOCK_SIZE &&
++            addr <= CUR_CLR1 + CRTC_BLOCK_SIZE);
++}
++
++/* Bit 31 of any of these three locks the cursor, or lets it go */
++static void rv360_lock_cursor(RV360State *s, hwaddr addr, uint32_t val)
++{
++    hwaddr offset = CUR_OFFSET + (addr & CRTC_BLOCK_SIZE);
++
++    if (addr <= offset + CUR_HORZ_VERT_OFF - CUR_OFFSET) {
++        *rv360_reg(s, offset) = deposit32(*rv360_reg(s, offset), 31, 1,
++                                          !!(val & CUR_LOCK));
++    }
++    s->cursor_changed = true;
++}
++
++static void rv360_reg_write32(RV360State *s, hwaddr addr, uint32_t val)
++{
++    if (rv360_write_2d(s, addr, val)) {
++        *rv360_reg(s, addr) = val;
++        return;
++    }
++
++    switch (addr) {
++    case CLOCK_CNTL_DATA:
++        rv360_write_pll(s, val);
++        return;
++    case GEN_INT_STATUS:
++        *rv360_reg(s, addr) &= ~val;
++        rv360_update_irq(s);
++        return;
++    case GEN_INT_CNTL:
++        *rv360_reg(s, addr) = val;
++        rv360_update_irq(s);
++        return;
++    case CRTC_STATUS:
++    case CRTC2_STATUS:
++        if (val & CRTC_VBLANK_SAVE) {
++            s->frame_ack[addr == CRTC2_STATUS] = rv360_frame();
++        }
++        return;
++    case CRTC_GEN_CNTL:
++    case CRTC2_GEN_CNTL:
++        s->cursor_changed = true;
++        break;
++    case GPIO_VGA_DDC:
++    case GPIO_DVI_DDC:
++    case GPIO_MONID:
++    case GPIO_CRT2_DDC:
++        val = rv360_write_gpio(s, addr, val);
++        break;
++    case PALETTE_DATA:
++    case PALETTE_30_DATA:
++        rv360_write_palette(s, addr, val);
++        return;
++    case RBBM_SOFT_RESET:
++        s->host_left = 0;
++        break;
++    case PCI_CONFIG_MIRROR ... PCI_CONFIG_MIRROR + PCI_CONFIG_SPACE_SIZE - 1:
++        return;
++    }
++
++    *rv360_reg(s, addr) = val;
++    if (rv360_is_surface_reg(addr)) {
++        rv360_update_apertures(s);
++    } else if (rv360_is_cursor_reg(addr)) {
++        rv360_lock_cursor(s, addr, val);
++    }
++}
++
++/* A register or, with MM_APER, the video memory behind MM_DATA */
++static uint32_t rv360_read_indexed(RV360State *s)
++{
++    uint32_t index = *rv360_reg(s, MM_INDEX);
++
++    if (index & MM_APER) {
++        index &= ~(MM_APER | 3);
++        return rv360_in_vram(index, 4) ? ldl_le_p(s->vram_ptr + index) : 0;
++    }
++    index &= ~3;
++    if (index <= MM_DATA || index >= RV360_REGS_SIZE) {
++        return 0;
++    }
++    return rv360_reg_read32(s, index);
++}
++
++static void rv360_write_indexed(RV360State *s, uint32_t val)
++{
++    uint32_t index = *rv360_reg(s, MM_INDEX);
++
++    if (index & MM_APER) {
++        index &= ~(MM_APER | 3);
++        if (rv360_in_vram(index, 4)) {
++            stl_le_p(s->vram_ptr + index, val);
++            memory_region_set_dirty(&s->vram, index, 4);
++        }
++        return;
++    }
++    index &= ~3;
++    if (index > MM_DATA && index < RV360_REGS_SIZE) {
++        rv360_reg_write32(s, index, val);
++    }
++}
++
++static uint64_t rv360_mmio_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    RV360State *s = opaque;
++    hwaddr reg = addr & ~3ULL;
++    uint32_t val;
++
++    val = reg == MM_DATA ? rv360_read_indexed(s) : rv360_reg_read32(s, reg);
++    val = extract32(val, (addr & 3) * 8, size * 8);
++    trace_rv360_mmio_read(addr, size, val);
++    return val;
++}
++
++static void rv360_mmio_write(void *opaque, hwaddr addr, uint64_t data,
++                             unsigned int size)
++{
++    RV360State *s = opaque;
++    hwaddr reg = addr & ~3ULL;
++    uint32_t val = 0;
++
++    trace_rv360_mmio_write(addr, size, data);
++    if (size < 4) {
++        /* The rest of the register stays, unless a 1 clears something */
++        if (reg == MM_DATA) {
++            val = rv360_read_indexed(s);
++        } else if (reg != GEN_INT_STATUS) {
++            val = *rv360_reg(s, reg);
++        }
++    }
++    val = deposit32(val, (addr & 3) * 8, size * 8, data);
++    if (reg == MM_DATA) {
++        rv360_write_indexed(s, val);
++    } else {
++        rv360_reg_write32(s, reg, val);
++    }
++}
++
++static const MemoryRegionOps rv360_mmio_ops = {
++    .read = rv360_mmio_read,
++    .write = rv360_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++/* The screen */
++
++static bool rv360_crtc_on(RV360State *s, unsigned int crtc)
++{
++    uint32_t gen = rv360_gen_cntl(s, crtc);
++
++    if (!(gen & CRTC_EN) || (gen & CRTC_DISP_REQ_EN_B)) {
++        return false;
++    }
++    if (crtc) {
++        return !(gen & CRTC2_DISP_DIS);
++    }
++    return (gen & CRTC_EXT_DISP_EN) &&
++           !(*rv360_reg(s, CRTC_EXT_CNTL) & CRTC_DISPLAY_DIS);
++}
++
++static RV360Mode rv360_get_mode(RV360State *s)
++{
++    RV360Mode mode = { .width = 640, .height = 480 };
++    uint32_t format, bytes;
++
++    if (!rv360_crtc_on(s, 0) && rv360_crtc_on(s, 1)) {
++        mode.crtc = 1;
++    }
++    if (!rv360_crtc_on(s, mode.crtc)) {
++        return mode;
++    }
++
++    mode.width = (extract32(rv360_crtc_reg(s, mode.crtc, CRTC_H_TOTAL_DISP),
++                            16, 9) + 1) * 8;
++    mode.height = extract32(rv360_crtc_reg(s, mode.crtc, CRTC_V_TOTAL_DISP),
++                            16, 11) + 1;
++    format = extract32(rv360_gen_cntl(s, mode.crtc), CRTC_PIX_WIDTH_SHIFT,
++                       CRTC_PIX_WIDTH_LENGTH);
++    bytes = rv360_format_bytes(format);
++    if (!bytes) {
++        return mode;
++    }
++    mode.format = format;
++    mode.stride = (rv360_crtc_reg(s, mode.crtc, CRTC_PITCH) &
++                   CRTC_PITCH_MASK) * 8 * bytes;
++    mode.offset = rv360_mc_to_vram(s,
++        (uint64_t)rv360_crtc_reg(s, mode.crtc, DISPLAY_BASE_ADDR) +
++        (rv360_crtc_reg(s, mode.crtc, CRTC_OFFSET) & CRTC_OFFSET_MASK));
++    return mode;
++}
++
++/* Every colour goes through the palette, a direct one as three indexes */
++static uint32_t rv360_color(const uint32_t *palette, uint32_t r, uint32_t g,
++                            uint32_t b)
++{
++    return extract32(palette[r], 22, 8) << 16 |
++           extract32(palette[g], 12, 8) << 8 |
++           extract32(palette[b], 2, 8);
++}
++
++static uint32_t rv360_pixel_color(const uint32_t *palette, uint32_t format,
++                                  uint32_t pixel)
++{
++    switch (format) {
++    case GMC_DST_8BPP_CI:
++        return rv360_color(palette, pixel, pixel, pixel);
++    case GMC_DST_15BPP:
++        return rv360_color(palette, extract32(pixel, 10, 5) << 3,
++                           extract32(pixel, 5, 5) << 3,
++                           extract32(pixel, 0, 5) << 3);
++    case GMC_DST_16BPP:
++        return rv360_color(palette, extract32(pixel, 11, 5) << 3,
++                           extract32(pixel, 5, 6) << 2,
++                           extract32(pixel, 0, 5) << 3);
++    default:
++        return rv360_color(palette, extract32(pixel, 16, 8),
++                           extract32(pixel, 8, 8), extract32(pixel, 0, 8));
++    }
++}
++
++static int64_t rv360_line_offset(const RV360Mode *mode, uint32_t y)
++{
++    return (int64_t)mode->offset + (int64_t)y * mode->stride;
++}
++
++static void rv360_draw_line(RV360State *s, DisplaySurface *surface, uint32_t y)
++{
++    const RV360Mode *mode = &s->mode;
++    uint32_t *d = surface_data(surface) + y * surface_stride(surface);
++    unsigned int bytes = rv360_format_bytes(mode->format);
++    int64_t offset = rv360_line_offset(mode, y);
++    const uint8_t *p;
++
++    if (!bytes || !rv360_in_vram(offset, (uint64_t)mode->width * bytes)) {
++        memset(d, 0, mode->width * 4);
++        return;
++    }
++    p = s->vram_ptr + offset;
++    for (uint32_t x = 0; x < mode->width; x++, p += bytes) {
++        d[x] = rv360_pixel_color(s->palette[mode->crtc], mode->format,
++                                 rv360_get_pixel(p, bytes));
++    }
++}
++
++/* Draws the lines that changed, or all of them if there is no snapshot */
++static void rv360_draw(RV360State *s, DirtyBitmapSnapshot *snap)
++{
++    DisplaySurface *surface = qemu_console_surface(s->con);
++    uint32_t len = s->mode.width * rv360_format_bytes(s->mode.format);
++    uint32_t first = 0, y;
++
++    for (y = 0; y < s->mode.height; y++) {
++        if (snap && (!rv360_in_vram(rv360_line_offset(&s->mode, y), len) ||
++                     !memory_region_snapshot_get_dirty(&s->vram, snap,
++                         rv360_line_offset(&s->mode, y), len))) {
++            if (y > first) {
++                qemu_console_update(s->con, 0, first, s->mode.width,
++                                    y - first);
++            }
++            first = y + 1;
++            continue;
++        }
++        rv360_draw_line(s, surface, y);
++    }
++    if (y > first) {
++        qemu_console_update(s->con, 0, first, s->mode.width, y - first);
++    }
++}
++
++/*
++ * 64 lines of 8 bytes of AND mask and 8 of XOR mask. A cursor that sticks out
++ * at the top starts further down in its image, by CUR_HORZ_VERT_OFF.
++ */
++static void rv360_define_cursor(RV360State *s, unsigned int crtc,
++                                uint32_t yoff)
++{
++    uint8_t and_mask[RV360_CURSOR_SIZE * RV360_CURSOR_SIZE / 8];
++    uint8_t xor_mask[RV360_CURSOR_SIZE * RV360_CURSOR_SIZE / 8];
++    QEMUCursor *cursor;
++    int64_t offset;
++
++    offset = rv360_mc_to_vram(s,
++        (uint64_t)rv360_crtc_reg(s, crtc, DISPLAY_BASE_ADDR) +
++        (rv360_crtc_reg(s, crtc, CUR_OFFSET) & CUR_OFFSET_MASK));
++    offset -= yoff * RV360_CURSOR_STRIDE;
++    if (!rv360_in_vram(offset, RV360_CURSOR_SIZE * RV360_CURSOR_STRIDE)) {
++        return;
++    }
++    for (int i = 0; i < RV360_CURSOR_SIZE; i++) {
++        const uint8_t *p = s->vram_ptr + offset + i * RV360_CURSOR_STRIDE;
++
++        memcpy(&and_mask[i * 8], p, 8);
++        memcpy(&xor_mask[i * 8], p + 8, 8);
++    }
++    cursor = cursor_alloc(RV360_CURSOR_SIZE, RV360_CURSOR_SIZE);
++    cursor_set_mono(cursor, rv360_crtc_reg(s, crtc, CUR_CLR1) & 0xffffff,
++                    rv360_crtc_reg(s, crtc, CUR_CLR0) & 0xffffff,
++                    xor_mask, 1, and_mask);
++    qemu_console_set_cursor(s->con, cursor);
++    cursor_unref(cursor);
++}
++
++static void rv360_update_cursor(RV360State *s)
++{
++    unsigned int crtc = s->mode.crtc;
++    uint32_t pos = rv360_crtc_reg(s, crtc, CUR_HORZ_VERT_POSN);
++    uint32_t off = rv360_crtc_reg(s, crtc, CUR_HORZ_VERT_OFF);
++    bool on = s->mode.format && (rv360_gen_cntl(s, crtc) & CRTC_CUR_EN);
++
++    if (rv360_crtc_reg(s, crtc, CUR_OFFSET) & CUR_LOCK) {
++        return;
++    }
++    s->cursor_changed = false;
++    if (on) {
++        rv360_define_cursor(s, crtc, extract32(off, 0, 6));
++    }
++    qemu_console_set_mouse(s->con,
++                           (int)extract32(pos, 16, 14) -
++                           (int)extract32(off, 16, 6),
++                           (int)extract32(pos, 0, 12) -
++                           (int)extract32(off, 0, 6), on);
++}
++
++static bool rv360_mode_equal(const RV360Mode *a, const RV360Mode *b)
++{
++    return a->offset == b->offset && a->stride == b->stride &&
++           a->width == b->width && a->height == b->height &&
++           a->format == b->format && a->crtc == b->crtc;
++}
++
++static bool rv360_gfx_update(void *opaque)
++{
++    RV360State *s = opaque;
++    RV360Mode mode = rv360_get_mode(s);
++    DisplaySurface *surface = qemu_console_surface(s->con);
++    g_autofree DirtyBitmapSnapshot *snap = NULL;
++
++    if (!rv360_mode_equal(&mode, &s->mode)) {
++        trace_rv360_mode(mode.crtc, mode.width, mode.height, mode.format,
++                         mode.stride, mode.offset);
++        s->mode = mode;
++        s->redraw = true;
++        s->cursor_changed = true;
++    }
++    if (surface_width(surface) != mode.width ||
++        surface_height(surface) != mode.height ||
++        surface_format(surface) != PIXMAN_x8r8g8b8) {
++        qemu_console_set_surface(s->con,
++            qemu_create_displaysurface(mode.width, mode.height));
++        s->redraw = true;
++    }
++
++    snap = memory_region_snapshot_and_clear_dirty(&s->vram, 0,
++                                                  RV360_VRAM_SIZE,
++                                                  DIRTY_MEMORY_VGA);
++    rv360_draw(s, s->redraw ? NULL : snap);
++    s->redraw = false;
++    if (s->cursor_changed) {
++        rv360_update_cursor(s);
++    }
++    return true;
++}
++
++static void rv360_gfx_invalidate(void *opaque)
++{
++    RV360State *s = opaque;
++
++    s->redraw = true;
++}
++
++static const GraphicHwOps rv360_gfx_ops = {
++    .invalidate = rv360_gfx_invalidate,
++    .gfx_update = rv360_gfx_update,
++};
++
++/* The device */
++
++static void rv360_reset(DeviceState *dev)
++{
++    RV360State *s = RV360(dev);
++
++    timer_del(s->vblank);
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->pll, 0, sizeof(s->pll));
++    s->host_left = 0;
++    s->host_done = 0;
++    for (int i = 0; i < RV360_NUM_CRTCS; i++) {
++        s->frame_ack[i] = 0;
++        /* The palettes of a real card have no defined contents */
++        for (uint32_t j = 0; j < RV360_NUM_COLORS; j++) {
++            s->palette[i][j] = j << 22 | j << 12 | j << 2;
++        }
++    }
++
++    *rv360_reg(s, MC_FB_LOCATION) = (RV360_VRAM_SIZE - 1) & 0xffff0000;
++    *rv360_reg(s, MC_STATUS) = MC_IDLE | R300_MC_IDLE;
++    for (hwaddr addr = GPIO_VGA_DDC; addr <= GPIO_CRT2_DDC; addr += 4) {
++        *rv360_reg(s, addr) = rv360_write_gpio(s, addr, 0);
++    }
++    s->redraw = true;
++    s->cursor_changed = true;
++    rv360_update_apertures(s);
++}
++
++static int rv360_post_load(void *opaque, int version_id)
++{
++    RV360State *s = opaque;
++
++    s->redraw = true;
++    s->cursor_changed = true;
++    rv360_update_apertures(s);
++    return 0;
++}
++
++static const VMStateDescription vmstate_rv360 = {
++    .name = TYPE_RV360,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = rv360_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, RV360State),
++        VMSTATE_TIMER_PTR(vblank, RV360State),
++        VMSTATE_UINT32_ARRAY(regs, RV360State, RV360_REGS_SIZE / 4),
++        VMSTATE_UINT32_ARRAY(pll, RV360State, RV360_NUM_PLLS),
++        VMSTATE_UINT32_2DARRAY(palette, RV360State, RV360_NUM_CRTCS,
++                               RV360_NUM_COLORS),
++        VMSTATE_INT64_ARRAY(frame_ack, RV360State, RV360_NUM_CRTCS),
++        VMSTATE_UINT32(host_left, RV360State),
++        VMSTATE_UINT32(host_done, RV360State),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++/* Both apertures show all of the memory, but each swaps on its own */
++static bool rv360_init_memory(RV360State *s, Error **errp)
++{
++    Object *obj = OBJECT(s);
++
++    if (!memory_region_init_ram(&s->vram, obj, "rv360.vram", RV360_VRAM_SIZE,
++                                errp)) {
++        return false;
++    }
++    s->vram_ptr = memory_region_get_ram_ptr(&s->vram);
++    memory_region_set_log(&s->vram, true, DIRTY_MEMORY_VGA);
++
++    memory_region_init(&s->bar0, obj, "rv360.apertures",
++                       RV360_NUM_APERTURES * RV360_VRAM_SIZE);
++    for (int i = 0; i < RV360_NUM_APERTURES; i++) {
++        RV360Aperture *aper = &s->aper[i];
++
++        aper->s = s;
++        aper->index = i;
++        memory_region_init_alias(&aper->direct, obj, "rv360.aperture",
++                                 &s->vram, 0, RV360_VRAM_SIZE);
++        memory_region_add_subregion(&s->bar0, i * RV360_VRAM_SIZE,
++                                    &aper->direct);
++        memory_region_init_io(&aper->swapped, obj, &rv360_swapped_ops, aper,
++                              "rv360.aperture-swapped", RV360_VRAM_SIZE);
++        memory_region_set_enabled(&aper->swapped, false);
++        memory_region_add_subregion_overlap(&s->bar0, i * RV360_VRAM_SIZE,
++                                            &aper->swapped, 1);
++    }
++    memory_region_init_io(&s->mmio, obj, &rv360_mmio_ops, s, "rv360.mmio",
++                          RV360_REGS_SIZE);
++    return true;
++}
++
++/* A ROM that is there, but empty: OpenBIOS has a driver of its own */
++static bool rv360_init_rom(RV360State *s, Error **errp)
++{
++    PCIDevice *dev = PCI_DEVICE(s);
++
++    /* The PCI core has the BAR for the one of the user, if there is any */
++    if (dev->romfile && *dev->romfile) {
++        return true;
++    }
++    if (!memory_region_init_rom(&s->rom, OBJECT(s), "rv360.rom",
++                                RV360_ROM_SIZE, errp)) {
++        return false;
++    }
++    memset(memory_region_get_ram_ptr(&s->rom), 0xff, RV360_ROM_SIZE);
++    pci_register_bar(dev, PCI_ROM_SLOT, 0, &s->rom);
++    return true;
++}
++
++static void rv360_init_ddc(RV360State *s)
++{
++    I2CBus *bus = i2c_init_bus(DEVICE(s), "ddc");
++    I2CDDCState *monitor = I2CDDC(qdev_new(TYPE_I2CDDC));
++
++    bitbang_i2c_init(&s->ddc, bus);
++    i2c_slave_set_address(I2C_SLAVE(monitor), 0x50);
++    /* That one has made its EDID before anyone could tell it the size */
++    qemu_edid_generate(monitor->edid_blob, sizeof(monitor->edid_blob),
++                       &s->edid_info);
++    qdev_realize_and_unref(DEVICE(monitor), BUS(bus), &error_abort);
++}
++
++static void rv360_realize(PCIDevice *dev, Error **errp)
++{
++    RV360State *s = RV360(dev);
++
++    if (!rv360_init_memory(s, errp) || !rv360_init_rom(s, errp)) {
++        return;
++    }
++    pci_set_word(dev->config + PCI_STATUS,
++                 PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
++    dev->config[PCI_INTERRUPT_PIN] = 1;
++    dev->config[PCI_MIN_GNT] = 8;
++
++    /* The device tree of the real card has no I/O BAR */
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar0);
++    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++
++    s->vblank = timer_new_ns(QEMU_CLOCK_VIRTUAL, rv360_vblank, s);
++    rv360_init_ddc(s);
++    s->con = qemu_graphic_console_create(DEVICE(s), 0, &rv360_gfx_ops, s);
++}
++
++static void rv360_exit(PCIDevice *dev)
++{
++    RV360State *s = RV360(dev);
++
++    timer_free(s->vblank);
++    qemu_graphic_console_close(s->con);
++}
++
++/* The size of the monitor that is on the real machine */
++static const Property rv360_properties[] = {
++    DEFINE_PROP_UINT32("xres", RV360State, edid_info.prefx, 1680),
++    DEFINE_PROP_UINT32("yres", RV360State, edid_info.prefy, 1050),
++    DEFINE_PROP_UINT32("xmax", RV360State, edid_info.maxx, 1680),
++    DEFINE_PROP_UINT32("ymax", RV360State, edid_info.maxy, 1050),
++    DEFINE_PROP_UINT32("refresh_rate", RV360State, edid_info.refresh_rate,
++                       60000),
++};
++
++static void rv360_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(oc);
++
++    k->realize = rv360_realize;
++    k->exit = rv360_exit;
++    k->vendor_id = RV360_VENDOR_ID;
++    k->device_id = RV360_DEVICE_ID;
++    k->subsystem_vendor_id = RV360_VENDOR_ID;
++    k->subsystem_id = RV360_DEVICE_ID;
++    k->class_id = PCI_CLASS_DISPLAY_VGA;
++
++    dc->desc = "ATI RV360 of the Power Mac G5";
++    dc->vmsd = &vmstate_rv360;
++    dc->hotpluggable = false;
++    device_class_set_legacy_reset(dc, rv360_reset);
++    device_class_set_props(dc, rv360_properties);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo rv360_types[] = {
++    {
++        .name = TYPE_RV360,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(RV360State),
++        .class_init = rv360_class_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    },
++};
++
++DEFINE_TYPES(rv360_types)
+diff --git a/hw/display/rv360_regs.h b/hw/display/rv360_regs.h
+new file mode 100644
+index 00000000..ad3bc90c
+--- /dev/null
++++ b/hw/display/rv360_regs.h
+@@ -0,0 +1,172 @@
++/*
++ * Registers of the ATI RV360 (Radeon 9600)
++ *
++ * The offsets and bits are the ones in NetBSD's sys/dev/pci/radeonfbreg.h
++ * and in Linux's include/video/radeon.h.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_DISPLAY_RV360_REGS_H
++#define HW_DISPLAY_RV360_REGS_H
++
++#define RV360_VENDOR_ID                 0x1002
++#define RV360_DEVICE_ID                 0x4152
++
++#define MM_INDEX                        0x0000
++#define   MM_APER                       BIT(31)
++#define MM_DATA                         0x0004
++#define CLOCK_CNTL_INDEX                0x0008
++#define   PLL_INDEX_MASK                0x3f
++#define   PLL_WR_EN                     BIT(7)
++#define CLOCK_CNTL_DATA                 0x000c
++#define GEN_INT_CNTL                    0x0040
++#define GEN_INT_STATUS                  0x0044
++#define   VSYNC_INT                     BIT(2)
++#define   VSYNC2_INT                    BIT(6)
++#define CRTC_GEN_CNTL                   0x0050
++#define   CRTC_PIX_WIDTH_SHIFT          8
++#define   CRTC_PIX_WIDTH_LENGTH         4
++#define   CRTC_CUR_EN                   BIT(16)
++#define   CRTC2_DISP_DIS                BIT(23)
++#define   CRTC_EXT_DISP_EN              BIT(24)
++#define   CRTC_EN                       BIT(25)
++#define   CRTC_DISP_REQ_EN_B            BIT(26)
++#define CRTC_EXT_CNTL                   0x0054
++#define   CRTC_DISPLAY_DIS              BIT(10)
++#define CRTC_STATUS                     0x005c
++#define   CRTC_VBLANK_CUR               BIT(0)
++#define   CRTC_VBLANK_SAVE              BIT(1)
++#define GPIO_VGA_DDC                    0x0060
++#define GPIO_DVI_DDC                    0x0064
++#define GPIO_MONID                      0x0068
++#define GPIO_CRT2_DDC                   0x006c
++#define   GPIO_A_0                      BIT(0)
++#define   GPIO_A_1                      BIT(1)
++#define   GPIO_Y_0                      BIT(8)
++#define   GPIO_Y_1                      BIT(9)
++#define   GPIO_EN_0                     BIT(16)
++#define   GPIO_EN_1                     BIT(17)
++#define DAC_CNTL2                       0x007c
++#define   DAC2_PALETTE_ACC_CTL          BIT(5)
++#define PALETTE_INDEX                   0x00b0
++#define PALETTE_DATA                    0x00b4
++#define PALETTE_30_DATA                 0x00b8
++#define RBBM_SOFT_RESET                 0x00f0
++#define CONFIG_MEMSIZE                  0x00f8
++#define CONFIG_APER_0_BASE              0x0100
++#define CONFIG_APER_1_BASE              0x0104
++#define CONFIG_APER_SIZE                0x0108
++#define CONFIG_REG_1_BASE               0x010c
++#define CONFIG_REG_APER_SIZE            0x0110
++#define MC_FB_LOCATION                  0x0148
++#define MC_STATUS                       0x0150
++#define   MC_IDLE                       BIT(2)
++#define   R300_MC_IDLE                  BIT(4)
++
++/* The second CRTC has the same registers, 0x100 further on */
++#define CRTC_BLOCK_SIZE                 0x0100
++#define CRTC_H_TOTAL_DISP               0x0200
++#define CRTC_V_TOTAL_DISP               0x0208
++#define CRTC_VLINE_CRNT_VLINE           0x0210
++#define CRTC_CRNT_FRAME                 0x0214
++#define CRTC_OFFSET                     0x0224
++#define   CRTC_OFFSET_MASK              0x07fffff8
++#define CRTC_PITCH                      0x022c
++#define   CRTC_PITCH_MASK               0x07ff
++#define DISPLAY_BASE_ADDR               0x023c
++#define CUR_OFFSET                      0x0260
++#define   CUR_LOCK                      BIT(31)
++#define   CUR_OFFSET_MASK               0x07fffff0
++#define CUR_HORZ_VERT_POSN              0x0264
++#define CUR_HORZ_VERT_OFF               0x0268
++#define CUR_CLR0                        0x026c
++#define CUR_CLR1                        0x0270
++
++#define CRTC2_GEN_CNTL                  0x03f8
++#define CRTC2_STATUS                    0x03fc
++
++#define SURFACE_CNTL                    0x0b00
++#define   SURF_TRANSLATION_DIS          BIT(8)
++#define SURFACE0_LOWER_BOUND            0x0b04
++#define SURFACE0_UPPER_BOUND            0x0b08
++#define SURFACE0_INFO                   0x0b0c
++/* The same bits in SURFACE_CNTL, for what is in no surface, and in _INFO */
++#define   SURF_AP0_SWP_SHIFT            20
++#define   SURF_AP1_SWP_SHIFT            22
++#define   SURF_SWP_16BPP                1
++#define   SURF_SWP_32BPP                2
++#define SURFACE_STRIDE                  0x10
++#define NUM_SURFACES                    8
++
++#define RBBM_STATUS                     0x0e40
++#define   RBBM_FIFO_FREE                64
++#define PCI_CONFIG_MIRROR               0x0f00
++
++#define DST_WIDTH                       0x140c
++#define DST_HEIGHT                      0x1410
++#define SRC_X                           0x1414
++#define SRC_Y                           0x1418
++#define DST_X                           0x141c
++#define DST_Y                           0x1420
++#define SRC_PITCH_OFFSET                0x1428
++#define DST_PITCH_OFFSET                0x142c
++#define   PITCH_OFFSET_TILE_MASK        0xc0000000
++#define SRC_Y_X                         0x1434
++#define DST_Y_X                         0x1438
++#define DST_HEIGHT_WIDTH                0x143c
++#define DP_GUI_MASTER_CNTL              0x146c
++#define   GMC_SRC_PITCH_OFFSET_CNTL     BIT(0)
++#define   GMC_DST_PITCH_OFFSET_CNTL     BIT(1)
++#define   GMC_SRC_CLIPPING              BIT(2)
++#define   GMC_DST_CLIPPING              BIT(3)
++#define   GMC_BRUSH_SOLID_COLOR         13
++#define   GMC_DST_8BPP_CI               2
++#define   GMC_DST_15BPP                 3
++#define   GMC_DST_16BPP                 4
++#define   GMC_DST_32BPP                 6
++#define   GMC_SRC_MONO_FG_BG            0
++#define   GMC_SRC_MONO_FG_LA            1
++#define   GMC_SRC_COLOR                 3
++#define   GMC_BYTE_LSB_TO_MSB           BIT(14)
++#define   GMC_SRC_SOURCE_MEMORY         2
++#define   GMC_SRC_SOURCE_HOST_DATA      3
++#define   GMC_CLR_CMP_CNTL_DIS          BIT(28)
++#define   GMC_WR_MSK_DIS                BIT(30)
++#define DP_BRUSH_FRGD_CLR               0x147c
++#define DST_WIDTH_X                     0x1588
++#define SRC_X_Y                         0x1590
++#define DST_X_Y                         0x1594
++#define DST_WIDTH_HEIGHT                0x1598
++#define CLR_CMP_CNTL                    0x15c0
++#define DP_SRC_FRGD_CLR                 0x15d8
++#define DP_SRC_BKGD_CLR                 0x15dc
++#define SC_LEFT                         0x1640
++#define SC_RIGHT                        0x1644
++#define SC_TOP                          0x1648
++#define SC_BOTTOM                       0x164c
++#define DP_CNTL                         0x16c0
++#define   DST_X_LEFT_TO_RIGHT           BIT(0)
++#define   DST_Y_TOP_TO_BOTTOM           BIT(1)
++#define DP_WRITE_MASK                   0x16cc
++#define DEFAULT_PITCH_OFFSET            0x16e0
++#define DEFAULT_SC_BOTTOM_RIGHT         0x16e8
++#define SC_TOP_LEFT                     0x16ec
++#define SC_BOTTOM_RIGHT                 0x16f0
++#define DSTCACHE_CTLSTAT                0x1714
++#define RBBM_GUICNTL                    0x172c
++#define   HOST_DATA_SWAP_MASK           3
++#define   HOST_DATA_SWAP_16BIT          1
++#define   HOST_DATA_SWAP_32BIT          2
++#define   HOST_DATA_SWAP_HDW            3
++#define HOST_DATA0                      0x17c0
++#define HOST_DATA_LAST                  0x17e0
++#define RB2D_DSTCACHE_CTLSTAT           0x342c
++#define   DC_BUSY                       BIT(31)
++
++/* Behind CLOCK_CNTL_INDEX */
++#define PPLL_REF_DIV                    0x03
++#define P2PLL_REF_DIV                   0x2b
++#define   PPLL_ATOMIC_UPDATE            BIT(15)
++
++#endif
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 223a0859..3f905e17 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -198,6 +198,12 @@ dm163_leds(int led, uint32_t value) "led %d: 0x%x"
+ dm163_channels(int channel, uint8_t value) "channel %d: 0x%x"
+ dm163_refresh_rate(uint32_t rr) "refresh rate %d"
+ 
++# rv360.c
++rv360_mmio_read(uint64_t addr, unsigned int size, uint32_t val) "0x%"PRIx64" size %u -> 0x%x"
++rv360_mmio_write(uint64_t addr, unsigned int size, uint64_t val) "0x%"PRIx64" size %u <- 0x%"PRIx64
++rv360_mode(uint32_t crtc, uint32_t width, uint32_t height, uint32_t format, uint32_t stride, uint64_t offset) "crtc %u: %ux%u format %u stride %u at 0x%"PRIx64
++rv360_blit(uint32_t gmc, int64_t dst, int32_t x, int32_t y, int32_t width, int32_t height) "gmc 0x%08x dst 0x%"PRIx64" %d,%d %dx%d"
++
+ # apple-gfx.m
+ apple_gfx_read(uint64_t offset, uint64_t res) "offset=0x%"PRIx64" res=0x%"PRIx64
+ apple_gfx_write(uint64_t offset, uint64_t val) "offset=0x%"PRIx64" val=0x%"PRIx64
+-- 
+2.54.0 (Apple Git-157)
+

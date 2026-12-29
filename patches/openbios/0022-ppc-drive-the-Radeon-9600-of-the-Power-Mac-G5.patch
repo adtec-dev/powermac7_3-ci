@@ -1,0 +1,823 @@
+From a2986b7f6a01e778c2c4a007cc5b34013b0573d6 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 06:03:05 +0900
+Subject: [PATCH] ppc: drive the Radeon 9600 of the Power Mac G5
+
+The display card of a PowerMac7,3 is not a VGA to its firmware: the node is
+a parent with one display below it for each head. Give the card these nodes,
+and a driver of our own, as the FCode in ATI's ROM is not ours to ship.
+
+The console scrolls with the 2D engine. The CPU would have to read back
+every byte of the screen through the aperture to do the same.
+
+Only this card has the ID, so that the other machines keep what they had.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/build.xml        |   1 +
+ arch/ppc/qemu/qemu.fs     |   9 +
+ drivers/build.xml         |   2 +
+ drivers/pci.c             |  16 ++
+ drivers/pci_database.c    |   9 +
+ drivers/pci_database.h    |   1 +
+ drivers/rv360.c           | 530 ++++++++++++++++++++++++++++++++++++++
+ drivers/rv360.fs          | 113 ++++++++
+ include/drivers/drivers.h |   2 +
+ include/drivers/pci.h     |   1 +
+ 10 files changed, 684 insertions(+)
+ create mode 100644 drivers/rv360.c
+ create mode 100644 drivers/rv360.fs
+
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+index 9415376..1d0fc61 100644
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -20,6 +20,7 @@
+   <object source="qemu/tree.fs"/>
+   <object source="qemu/qemu.fs"/>
+   <object source="QEMU,VGA.bin" target="fcode" condition="DRIVER_VGA"/>
++  <object source="ATY,RV360.bin" target="fcode" condition="DRIVER_MACIO"/>
+  </dictionary>
+ 
+  <dictionary name="openbios-mol" init="openbios" target="forth" condition="MOL">
+diff --git a/arch/ppc/qemu/qemu.fs b/arch/ppc/qemu/qemu.fs
+index 7211d2d..0992837 100644
+--- a/arch/ppc/qemu/qemu.fs
++++ b/arch/ppc/qemu/qemu.fs
+@@ -8,6 +8,15 @@
+ \
+ 
+ 
++\ -------------------------------------------------------------------------
++\ Load the FCode driver for the display of the Power Mac G5
++\ -------------------------------------------------------------------------
++
++[IFDEF] CONFIG_DRIVER_MACIO
++  -1 value rv360-driver-fcode
++  " ATY,RV360.bin" $encode-file to rv360-driver-fcode
++[THEN]
++
+ \ -------------------------------------------------------------------------
+ \ initialization
+ \ -------------------------------------------------------------------------
+diff --git a/drivers/build.xml b/drivers/build.xml
+index dd280bb..067d56f 100644
+--- a/drivers/build.xml
++++ b/drivers/build.xml
+@@ -22,6 +22,7 @@
+   <object source="k2.c" condition="DRIVER_MACIO"/>
+   <object source="g5_pci.c" condition="DRIVER_MACIO"/>
+   <object source="u3.c" condition="DRIVER_MACIO"/>
++  <object source="rv360.c" condition="DRIVER_MACIO"/>
+   <object source="pc_kbd.c" condition="DRIVER_PC_KBD"/>
+   <object source="pc_serial.c" condition="DRIVER_PC_SERIAL"/>
+   <object source="escc.c" condition="DRIVER_ESCC"/>
+@@ -43,5 +44,6 @@
+  <fcode source="tcx.fs" name="QEMU,tcx.bin" condition="DRIVER_SBUS" />
+  <fcode source="cgthree.fs" name="QEMU,cgthree.bin" condition="DRIVER_SBUS" />
+  <fcode source="vga.fs" name="QEMU,VGA.bin" condition="DRIVER_VGA" />
++ <fcode source="rv360.fs" name="ATY,RV360.bin" condition="DRIVER_MACIO" />
+ 
+ </build>
+diff --git a/drivers/pci.c b/drivers/pci.c
+index efae404..7a65271 100644
+--- a/drivers/pci.c
++++ b/drivers/pci.c
+@@ -1133,6 +1133,22 @@ int vga_config_cb (const pci_config_t *config)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_DRIVER_MACIO
++int rv360_config_cb(const pci_config_t *config)
++{
++	ucell regs, fb;
++
++	if (!config->assigned[0] || !config->assigned[2])
++		return 0;
++
++	setup_video();
++	regs = ob_pci_map(config->assigned[2], config->sizes[2]);
++	fb = ob_pci_map(config->assigned[0], ob_rv360_fb_size());
++	ob_rv360_init(regs, fb);
++	return 0;
++}
++#endif
++
+ int ebus_config_cb(const pci_config_t *config)
+ {
+ #ifdef CONFIG_DRIVER_EBUS
+diff --git a/drivers/pci_database.c b/drivers/pci_database.c
+index 53858c5..304402e 100644
+--- a/drivers/pci_database.c
++++ b/drivers/pci_database.c
+@@ -259,6 +259,15 @@ static const pci_dev_t vga_devices[] = {
+         0, 0, 0,
+         NULL, NULL,
+     },
++#ifdef CONFIG_DRIVER_MACIO
++    {
++        PCI_VENDOR_ID_ATI, PCI_DEVICE_ID_ATI_RV360,
++        "ATY,DDParent", "ATY,WhelkParent", "ATY,RV360",
++        "pci1002,4152\0pciclass,030000\0",
++        1, 0, 0,
++        rv360_config_cb, NULL,
++    },
++#endif
+     {
+         PCI_VENDOR_ID_QEMU, PCI_DEVICE_ID_QEMU_VGA,
+         NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
+diff --git a/drivers/pci_database.h b/drivers/pci_database.h
+index 8c44ee8..eacd733 100644
+--- a/drivers/pci_database.h
++++ b/drivers/pci_database.h
+@@ -37,6 +37,7 @@ extern int macio_k2_config_cb(const pci_config_t *config);
+ extern int k2_sata_config_cb(const pci_config_t *config);
+ extern int k2_uata_config_cb(const pci_config_t *config);
+ extern int vga_config_cb(const pci_config_t *config);
++extern int rv360_config_cb(const pci_config_t *config);
+ extern int host_config_cb(const pci_config_t *config);
+ extern int u3_ht_config_cb(const pci_config_t *config);
+ extern int sabre_config_cb(const pci_config_t *config);
+diff --git a/drivers/rv360.c b/drivers/rv360.c
+new file mode 100644
+index 0000000..33470b4
+--- /dev/null
++++ b/drivers/rv360.c
+@@ -0,0 +1,530 @@
++/*
++ *   The Radeon 9600 (RV360) in the AGP slot of the Power Mac G5
++ *
++ *   The nodes and their properties are those that Open Firmware 5.1.8f7 has
++ *   on a PowerMac7,3.  Left out are the ones that the drivers of Mac OS X add,
++ *   and those that belong to ATI's FCode.  "linebytes" has no padding, which
++ *   the fb8 words of OpenBIOS could not cope with.
++ *
++ *   The registers are named as in NetBSD's sys/dev/pci/radeonfbreg.h.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libopenbios/video.h"
++#include "asm/io.h"
++
++#include "drivers/drivers.h"
++#include "timer.h"
++
++#define CLOCK_CNTL_INDEX        0x0008
++#define   PLL_WR_EN             (1 << 7)
++#define   PLL_DIV_SEL_3         (3 << 8)
++#define CLOCK_CNTL_DATA         0x000c
++#define CRTC_GEN_CNTL           0x0050
++#define   CRTC_EXT_DISP_EN      (1 << 24)
++#define   CRTC_EN               (1 << 25)
++#define CRTC_EXT_CNTL           0x0054
++#define   VGA_ATI_LINEAR        (1 << 3)
++#define   XCRT_CNT_EN           (1 << 6)
++#define   CRTC_DISPLAY_DIS      (1 << 10)
++#define   CRTC_CRT_ON           (1 << 15)
++#define GPIO_DVI_DDC            0x0064
++#define   GPIO_Y_0              (1 << 8)
++#define   GPIO_EN_0             (1 << 16)
++#define   GPIO_EN_1             (1 << 17)
++#define DAC_CNTL2               0x007c
++#define   DAC2_PALETTE_ACC_CTL  (1 << 5)
++#define PALETTE_INDEX           0x00b0
++#define PALETTE_30_DATA         0x00b8
++#define MC_FB_LOCATION          0x0148
++#define CRTC_H_TOTAL_DISP       0x0200
++#define CRTC_H_SYNC_STRT_WID    0x0204
++#define CRTC_V_TOTAL_DISP       0x0208
++#define CRTC_V_SYNC_STRT_WID    0x020c
++#define CRTC_OFFSET             0x0224
++#define CRTC_OFFSET_CNTL        0x0228
++#define CRTC_PITCH              0x022c
++#define DISPLAY_BASE_ADDR       0x023c
++#define FP_GEN_CNTL             0x0284
++#define   FP_FPON               (1 << 0)
++#define   FP_TMDS_EN            (1 << 2)
++#define SURFACE_CNTL            0x0b00
++#define   SURF_TRANSLATION_DIS  (1 << 8)
++#define   NONSURF_AP0_SWP_16BPP (1 << 20)
++#define   NONSURF_AP0_SWP_32BPP (1 << 21)
++#define RBBM_STATUS             0x0e40
++#define   RBBM_FIFOCNT_MASK     0x007f
++#define   RBBM_ACTIVE           (1U << 31)
++#define SRC_Y_X                 0x1434
++#define DST_Y_X                 0x1438
++#define DP_GUI_MASTER_CNTL      0x146c
++#define   GMC_BRUSH_NONE        (15 << 4)
++#define   GMC_DST_DATATYPE(n)   ((n) << 8)
++#define   GMC_SRC_COLOR         (3 << 12)
++#define   GMC_ROP3_S            0x00cc0000
++#define   GMC_SRC_MEMORY        (2 << 24)
++#define   GMC_CLR_CMP_CNTL_DIS  (1 << 28)
++#define   GMC_WR_MSK_DIS        (1 << 30)
++#define DST_WIDTH_HEIGHT        0x1598
++#define DP_CNTL                 0x16c0
++#define   DST_X_LEFT_TO_RIGHT   (1 << 0)
++#define   DST_Y_TOP_TO_BOTTOM   (1 << 1)
++#define DEFAULT_PITCH_OFFSET    0x16e0
++#define DEFAULT_SC_BOTTOM_RIGHT 0x16e8
++
++#define PPLL_REF_DIV            3
++#define   PPLL_ATOMIC_UPDATE    (1 << 15)
++#define PPLL_DIV_3              7
++
++#define RV360_VRAM_SIZE         0x08000000
++#define RV360_FB_OFFSET         0x8000      /* as on the real machine */
++#define RV360_REF_CLOCK         27000       /* kHz */
++#define RV360_REF_DIV           12
++#define RV360_MIN_PLL           200000      /* kHz */
++#define RV360_POLL_MAX          100000
++#define RV360_MAX_WIDTH         4096
++#define RV360_MAX_HEIGHT        2048
++
++#define DDC_ADDR                0xa0
++#define DDC_USECS               5
++#define EDID_SIZE               128
++
++static ucell rv360_regs;
++static ucell rv360_fb;
++
++static uint32_t
++rv360_read(int reg)
++{
++    return in_le32((volatile uint32_t *)(rv360_regs + reg));
++}
++
++static void
++rv360_write(int reg, uint32_t val)
++{
++    out_le32((volatile uint32_t *)(rv360_regs + reg), val);
++}
++
++/* DDC */
++
++/* A line is pulled down or let go; returns what is on SDA then */
++static int
++ddc_set(int sda, int scl)
++{
++    rv360_write(GPIO_DVI_DDC, (sda ? 0 : GPIO_EN_0) | (scl ? 0 : GPIO_EN_1));
++    udelay(DDC_USECS);
++    return !!(rv360_read(GPIO_DVI_DDC) & GPIO_Y_0);
++}
++
++static int
++ddc_bit(int sda)
++{
++    int val;
++
++    ddc_set(sda, 0);
++    val = ddc_set(sda, 1);
++    ddc_set(sda, 0);
++    return val;
++}
++
++static void
++ddc_start(void)
++{
++    ddc_set(1, 0);
++    ddc_set(1, 1);
++    ddc_set(0, 1);
++    ddc_set(0, 0);
++}
++
++static void
++ddc_stop(void)
++{
++    ddc_set(0, 0);
++    ddc_set(0, 1);
++    ddc_set(1, 1);
++}
++
++/* Returns whether there was an answer */
++static int
++ddc_send(uint8_t val)
++{
++    int i;
++
++    for (i = 7; i >= 0; i--)
++        ddc_bit(val >> i & 1);
++    return !ddc_bit(1);
++}
++
++static uint8_t
++ddc_receive(int last)
++{
++    uint8_t val = 0;
++    int i;
++
++    for (i = 0; i < 8; i++)
++        val = val << 1 | ddc_bit(1);
++    ddc_bit(last);
++    return val;
++}
++
++static int
++rv360_read_edid(uint8_t *edid)
++{
++    uint8_t sum = 0;
++    int i, ok;
++
++    ddc_start();
++    ok = ddc_send(DDC_ADDR) && ddc_send(0);
++    ddc_start();
++    ok = ok && ddc_send(DDC_ADDR | 1);
++    for (i = 0; ok && i < EDID_SIZE; i++) {
++        edid[i] = ddc_receive(i == EDID_SIZE - 1);
++        sum += edid[i];
++    }
++    ddc_stop();
++    return ok && sum == 0;
++}
++
++/* The mode */
++
++static void
++rv360_write_pll(int index, uint32_t val)
++{
++    rv360_write(CLOCK_CNTL_INDEX, PLL_DIV_SEL_3 | PLL_WR_EN | index);
++    rv360_write(CLOCK_CNTL_DATA, val);
++    rv360_write(CLOCK_CNTL_INDEX, PLL_DIV_SEL_3);
++}
++
++/* clock is in kHz */
++static void
++rv360_set_clock(uint32_t clock)
++{
++    uint32_t feedback;
++    int post;
++
++    /* The post dividers 1, 2, 4 and 8 have the codes 0 to 3 */
++    for (post = 0; post < 3 && clock << post < RV360_MIN_PLL; post++)
++        ;
++    feedback = ((clock << post) * RV360_REF_DIV + RV360_REF_CLOCK / 2) /
++               RV360_REF_CLOCK;
++    rv360_write_pll(PPLL_DIV_3, post << 16 | feedback);
++    rv360_write_pll(PPLL_REF_DIV, PPLL_ATOMIC_UPDATE | RV360_REF_DIV);
++}
++
++/* CRTC_PIX_WIDTH and GMC_DST_DATATYPE have the same values */
++static int
++rv360_format(void)
++{
++    switch (VIDEO_DICT_VALUE(video.depth)) {
++    case 8:
++        return 2;
++    case 15:
++        return 3;
++    default:
++        return 6;
++    }
++}
++
++static void
++rv360_set_timing(int width, int height)
++{
++    /* The blanking of CVT with reduced blanking; close enough for 60Hz */
++    int htotal = width + 160, vtotal = height + 30;
++
++    rv360_write(CRTC_H_TOTAL_DISP, (width / 8 - 1) << 16 | (htotal / 8 - 1));
++    rv360_write(CRTC_H_SYNC_STRT_WID, (32 / 8) << 16 | (width + 48 - 8));
++    rv360_write(CRTC_V_TOTAL_DISP, (height - 1) << 16 | (vtotal - 1));
++    rv360_write(CRTC_V_SYNC_STRT_WID, 6 << 16 | (height + 3 - 1));
++    rv360_set_clock(htotal * vtotal / 100 * 60 / 10);
++}
++
++static void
++rv360_set_color(int index, int r, int g, int b)
++{
++    rv360_write(DAC_CNTL2, rv360_read(DAC_CNTL2) & ~DAC2_PALETTE_ACC_CTL);
++    rv360_write(PALETTE_INDEX, index);
++    rv360_write(PALETTE_30_DATA, r << 22 | g << 12 | b << 2);
++}
++
++static void
++rv360_init_engine(void)
++{
++    uint32_t pitch = VIDEO_DICT_VALUE(video.rb) / 64;
++
++    rv360_write(DEFAULT_PITCH_OFFSET, pitch << 22 | RV360_FB_OFFSET >> 10);
++    rv360_write(DEFAULT_SC_BOTTOM_RIGHT, 0x1fff1fff);
++}
++
++/* ( -- fb-addr ) */
++
++static void
++ob_rv360_set_mode(void *private)
++{
++    static const uint32_t swap[] = {
++        [2] = 0,
++        [3] = NONSURF_AP0_SWP_16BPP,
++        [6] = NONSURF_AP0_SWP_32BPP,
++    };
++    int width = VIDEO_DICT_VALUE(video.w);
++    int height = VIDEO_DICT_VALUE(video.h);
++    int format = rv360_format();
++    int i;
++
++    rv360_write(CRTC_EXT_CNTL, CRTC_DISPLAY_DIS);
++    rv360_write(MC_FB_LOCATION, (RV360_VRAM_SIZE - 1) & 0xffff0000);
++    rv360_write(DISPLAY_BASE_ADDR, 0);
++    rv360_write(CRTC_OFFSET, RV360_FB_OFFSET);
++    rv360_write(CRTC_OFFSET_CNTL, 0);
++    rv360_write(CRTC_PITCH, width / 8);
++    rv360_set_timing(width, height);
++
++    /* The CPU has its bytes the other way round */
++    rv360_write(SURFACE_CNTL, SURF_TRANSLATION_DIS | swap[format]);
++    for (i = 0; i < 256; i++)
++        rv360_set_color(i, i, i, i);
++    rv360_init_engine();
++
++    rv360_write(FP_GEN_CNTL, FP_FPON | FP_TMDS_EN);
++    rv360_write(CRTC_GEN_CNTL, CRTC_EN | CRTC_EXT_DISP_EN | format << 8);
++    rv360_write(CRTC_EXT_CNTL, VGA_ATI_LINEAR | XCRT_CNT_EN | CRTC_CRT_ON);
++
++    PUSH(rv360_fb);
++}
++
++/* ( r g b index -- ) */
++
++static void
++ob_rv360_color(void *private)
++{
++    int index = POP();
++    int b = POP();
++    int g = POP();
++    int r = POP();
++
++    /* A direct colour goes through the palette too, which has to stay as is */
++    if (VIDEO_DICT_VALUE(video.depth) == 8)
++        rv360_set_color(index & 0xff, r & 0xff, g & 0xff, b & 0xff);
++}
++
++/* Waits for room for n writes, or with n == 64 for the engine to be done */
++static void
++rv360_wait(int n)
++{
++    uint32_t status;
++    int i;
++
++    for (i = 0; i < RV360_POLL_MAX; i++) {
++        status = rv360_read(RBBM_STATUS);
++        if ((status & RBBM_FIFOCNT_MASK) >= n &&
++            (n < 64 || !(status & RBBM_ACTIVE)))
++            return;
++        udelay(1);
++    }
++}
++
++/* ( from-x from-y to-x to-y width height -- ) */
++
++static void
++ob_rv360_copy(void *private)
++{
++    int height = POP();
++    int width = POP();
++    int dst_y = POP();
++    int dst_x = POP();
++    int src_y = POP();
++    int src_x = POP();
++    uint32_t dir = DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM;
++
++    if (width <= 0 || height <= 0)
++        return;
++
++    /* The two may overlap: start from the end that is written over last */
++    if (src_y < dst_y || (src_y == dst_y && src_x < dst_x)) {
++        src_x += width - 1;
++        dst_x += width - 1;
++        src_y += height - 1;
++        dst_y += height - 1;
++        dir = 0;
++    }
++    rv360_wait(5);
++    rv360_write(DP_GUI_MASTER_CNTL, GMC_BRUSH_NONE |
++                GMC_DST_DATATYPE(rv360_format()) | GMC_SRC_COLOR |
++                GMC_ROP3_S | GMC_SRC_MEMORY | GMC_CLR_CMP_CNTL_DIS |
++                GMC_WR_MSK_DIS);
++    rv360_write(DP_CNTL, dir);
++    rv360_write(SRC_Y_X, src_y << 16 | src_x);
++    rv360_write(DST_Y_X, dst_y << 16 | dst_x);
++    rv360_write(DST_WIDTH_HEIGHT, width << 16 | height);
++    rv360_wait(64);
++}
++
++/* The nodes */
++
++DECLARE_UNNAMED_NODE(ob_rv360, 0, sizeof(int));
++
++/* ( str len -- phys ) */
++
++static void
++ob_rv360_decode_unit(void *private)
++{
++    char *arg = pop_fstr_copy();
++    ucell unit = arg && *arg == '1';
++
++    free(arg);
++    PUSH(unit);
++}
++
++/* ( phys -- str len ) */
++
++static void
++ob_rv360_encode_unit(void *private)
++{
++    push_str(POP() ? "1" : "0");
++}
++
++static void
++ob_rv360_open(void *private)
++{
++    PUSH(-1);
++}
++
++static void
++ob_rv360_close(void *private)
++{
++}
++
++NODE_METHODS(ob_rv360) = {
++    { "open",           ob_rv360_open },
++    { "close",          ob_rv360_close },
++    { "decode-unit",    ob_rv360_decode_unit },
++    { "encode-unit",    ob_rv360_encode_unit },
++};
++
++/* "open" comes from rv360.fs */
++DECLARE_UNNAMED_NODE(ob_rv360_head, 0, sizeof(int));
++
++NODE_METHODS(ob_rv360_head) = {
++    { "set-mode",       ob_rv360_set_mode },
++    { "color!",         ob_rv360_color },
++    { "copy-rectangle", ob_rv360_copy },
++};
++
++static void
++set_str_property(phandle_t ph, const char *name, const char *str)
++{
++    set_property(ph, name, str, strlen(str) + 1);
++}
++
++static void
++rv360_set_parent_properties(phandle_t ph)
++{
++    set_int_property(ph, "#size-cells", 0);
++    set_str_property(ph, "AAPL,slot-name", "SLOT-1");
++    set_int_property(ph, "AAPL,gray-page", 1);
++    set_int_property(ph, "ATY,memsize", RV360_VRAM_SIZE);
++    set_int_property(ph, "ATY,RefCLK", 27000);
++    set_int_property(ph, "ATY,SCLK", 400000);
++    set_int_property(ph, "ATY,MCLK", 310000);
++    set_int_property(ph, "ATY,Flags", 0x1a4);
++    set_str_property(ph, "ATY,Card#", "109-A13601-00");
++    set_str_property(ph, "ATY,Rom#", "113-A13602-121");
++}
++
++/* All of the memory belongs to head A, and nothing is on head B */
++static phandle_t
++rv360_begin_head(int head, int width, int height, int linebytes)
++{
++    u32 memsize[2] = { head ? 0 : RV360_VRAM_SIZE, RV360_VRAM_SIZE };
++    phandle_t ph;
++
++    fword("new-device");
++    push_str(head ? "ATY,Whelk_B" : "ATY,Whelk_A");
++    fword("device-name");
++    ph = get_cur_dev();
++
++    set_int_property(ph, "reg", head);
++    set_str_property(ph, "device_type", "display");
++    set_str_property(ph, "compatible", "ATY,Whelk");
++    set_str_property(ph, "character-set", "ISO8859-1");
++    set_str_property(ph, "my_display", head ? "secd" : "prim");
++    set_str_property(ph, "display-type", head ? "NONE" : "LCD");
++    set_int_property(ph, "connector-type", head ? 8 : 4);
++    set_int_property(ph, "width", width);
++    set_int_property(ph, "height", height);
++    set_int_property(ph, "linebytes", linebytes);
++    set_property(ph, "ATY,memsize", (char *)memsize, sizeof(memsize));
++    set_property(ph, "VRAM,memsize", (char *)memsize, sizeof(memsize));
++    return ph;
++}
++
++static int
++clamp(int val, int min, int max)
++{
++    return val < min ? min : val > max ? max : val;
++}
++
++/*
++ * What was asked for, as far as the card can do it. The pitch of the 2D
++ * engine is in units of 64 bytes.
++ */
++static void
++rv360_adjust_mode(void)
++{
++    int depth = VIDEO_DICT_VALUE(video.depth);
++    int bytes;
++
++    if (depth != 8 && depth != 15)
++        depth = 32;
++    bytes = (depth + 7) / 8;
++    VIDEO_DICT_VALUE(video.depth) = depth;
++    VIDEO_DICT_VALUE(video.w) =
++        clamp(VIDEO_DICT_VALUE(video.w), 640, RV360_MAX_WIDTH - 64) &
++        ~(64 / bytes - 1);
++    VIDEO_DICT_VALUE(video.h) =
++        clamp(VIDEO_DICT_VALUE(video.h), 480, RV360_MAX_HEIGHT);
++    VIDEO_DICT_VALUE(video.rb) = VIDEO_DICT_VALUE(video.w) * bytes;
++}
++
++/* The part of the memory that the screen can need */
++ucell
++ob_rv360_fb_size(void)
++{
++    rv360_adjust_mode();
++    return (RV360_FB_OFFSET + VIDEO_DICT_VALUE(video.rb) *
++            VIDEO_DICT_VALUE(video.h) + 0xfffff) & ~0xfffff;
++}
++
++/* Called for the new node of the card, with its registers and memory mapped */
++void
++ob_rv360_init(ucell regs, ucell fb)
++{
++    uint8_t edid[EDID_SIZE];
++    phandle_t ph = get_cur_dev();
++
++    rv360_regs = regs;
++    rv360_fb = fb + RV360_FB_OFFSET;
++    rv360_set_parent_properties(ph);
++    BIND_NODE_METHODS(ph, ob_rv360);
++
++    ph = rv360_begin_head(0, VIDEO_DICT_VALUE(video.w),
++                          VIDEO_DICT_VALUE(video.h),
++                          VIDEO_DICT_VALUE(video.rb));
++    set_int_property(ph, "depth", VIDEO_DICT_VALUE(video.depth));
++    set_int_property(ph, "address", rv360_fb);
++    if (rv360_read_edid(edid))
++        set_property(ph, "EDID", (char *)edid, sizeof(edid));
++    else
++        printk("Warning: no EDID from the monitor\n");
++    BIND_NODE_METHODS(ph, ob_rv360_head);
++    feval("['] rv360-driver-fcode 2 cells + 1 byte-load");
++    fword("finish-device");
++
++    ph = rv360_begin_head(1, 640, 480, 640 * 4);
++    set_int_property(ph, "depth", 32);
++    fword("finish-device");
++}
+diff --git a/drivers/rv360.fs b/drivers/rv360.fs
+new file mode 100644
+index 0000000..bfa149f
+--- /dev/null
++++ b/drivers/rv360.fs
+@@ -0,0 +1,113 @@
++\
++\ Fcode payload for the Radeon 9600 of the Power Mac G5
++\
++\ This makes a display device out of the node of the first head. What has to
++\ do with the registers is in rv360.c.
++\
++
++fcode-version3
++
++\
++\ Dictionary lookups for words that don't have an FCode
++\
++
++: (find-xt)   \ ( str len -- xt | -1 )
++  $find if
++    exit
++  else
++    -1
++  then
++;
++
++" openbios-video-width" (find-xt) value openbios-video-width-xt
++" openbios-video-height" (find-xt) value openbios-video-height-xt
++" background-color" (find-xt) value background-color-xt
++" fb8-fillrect" (find-xt) value fb8-fillrect-xt
++
++: openbios-video-width openbios-video-width-xt execute ;
++: openbios-video-height openbios-video-height-xt execute ;
++: background-color background-color-xt execute ;
++: fb8-fillrect fb8-fillrect-xt execute ;
++
++0 value installed?
++
++\
++\ Publically visible words
++\
++
++external
++
++: fill-rectangle  ( color_ind x y width height -- )
++  fb8-fillrect
++;
++
++: dimensions  ( -- width height )
++  openbios-video-width
++  openbios-video-height
++;
++
++headerless
++
++\
++\ Scrolling with the 2D engine. The words of fb8 read and write each byte
++\ through the aperture.
++\
++
++: line>y  ( line -- y )
++  char-height * window-top +
++;
++
++: copy-text  ( from to #lines -- )
++  >r
++  window-left rot line>y
++  rot line>y window-left swap
++  #columns char-width *
++  r> char-height *
++  " copy-rectangle" my-self $call-method
++;
++
++: clear-text  ( line #lines -- )
++  char-height * swap line>y         \ ( height y )
++  background-color window-left rot  \ ( height color x y )
++  #columns char-width *
++  4 roll
++  fb8-fillrect
++;
++
++: rv360-delete-lines  ( n -- )
++  #lines line# - min
++  dup line# + line#                 \ ( n from to )
++  #lines line# - 3 pick -
++  ?dup if copy-text else 2drop then
++  #lines over - swap clear-text
++;
++
++: rv360-insert-lines  ( n -- )
++  #lines line# - min
++  line# over line# +                \ ( n from to )
++  #lines line# - 3 pick -
++  ?dup if copy-text else 2drop then
++  line# swap clear-text
++;
++
++\
++\ Installation
++\
++
++: rv360-install  ( -- )
++  installed? if exit then
++  -1 to installed?
++
++  " set-mode" my-self $call-method to frame-buffer-adr
++  default-font set-font
++  openbios-video-width openbios-video-height
++  over char-width / over char-height /
++  fb8-install
++
++  ['] rv360-delete-lines to delete-lines
++  ['] rv360-insert-lines to insert-lines
++;
++
++['] rv360-install is-install
++
++end0
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index c5f0ba5..2b0fade 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -156,6 +156,8 @@ void macio_nvram_init(const char *path, phys_addr_t addr);
+ void ob_unin_init(void);
+ void ob_u3_init(void);
+ void ob_k2_init(void);
++void ob_rv360_init(ucell regs, ucell fb);
++ucell ob_rv360_fb_size(void);
+ 
+ /* drivers/timer.c */
+ void setup_timers(void);
+diff --git a/include/drivers/pci.h b/include/drivers/pci.h
+index 1e4776e..6c7e4de 100644
+--- a/include/drivers/pci.h
++++ b/include/drivers/pci.h
+@@ -209,6 +209,7 @@ int ob_pci_init_u3(const pci_arch_t *agp, const pci_arch_t *ht);
+ 
+ #define PCI_VENDOR_ID_ATI                0x1002
+ #define PCI_DEVICE_ID_ATI_RAGE128_PF     0x5046
++#define PCI_DEVICE_ID_ATI_RV360          0x4152
+ 
+ #define PCI_VENDOR_ID_DEC                0x1011
+ #define PCI_DEVICE_ID_DEC_21154          0x0026
+-- 
+2.54.0 (Apple Git-157)
+
