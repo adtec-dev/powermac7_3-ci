@@ -81,7 +81,7 @@ lan() {
 }
 ifconfig gem0 inet 10.0.2.15 netmask 255.255.255.0 up
 lan
-for i in 11 12 13 14 11 12 13 14; do
+for i in 11 12 13 14 15 11 12 13 14 15; do
 	sysctl -w machdep.sleep=$i && echo "STAGE ok $i" || echo "STAGE bad $i"
 done
 # every device stops and starts again
