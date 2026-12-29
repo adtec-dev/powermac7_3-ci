@@ -1,0 +1,85 @@
+From df53bf66de44880fae99a51f20991b29158a40cc Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 10:42:33 +0900
+Subject: [PATCH] ppc: fault pages in while the Power Mac G5 works for a client
+
+The firmware of the real machine takes page faults during a call of the
+client interface.  A client that has put its own exception vectors in
+place, but not its own page table, has to give the firmware its vectors
+back; one that does not stops there.  OpenBIOS had every page it needs in
+the hash table already and hid that.
+
+Empty the hash table at the start of a call, as long as it is ours.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/kernel.h |  1 +
+ arch/ppc/qemu/ofmem.c  | 17 +++++++++++++++++
+ arch/ppc/qemu/start.S  |  6 +++++-
+ 3 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/arch/ppc/qemu/kernel.h b/arch/ppc/qemu/kernel.h
+index 7926cf0..dd76986 100644
+--- a/arch/ppc/qemu/kernel.h
++++ b/arch/ppc/qemu/kernel.h
+@@ -40,6 +40,7 @@ extern void		devtree_init( void );
+ 
+ /* ofmem.c */
+ extern void ofmem_set_strict_client(int strict);
++extern void ofmem_client_call(void);
+ 
+ 
+ #endif   /* __KERNEL_H__ */
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index 93dfe3b..916c48c 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -470,11 +470,28 @@ static void hash_page(unsigned long ea, phys_addr_t phys, ucell mode)
+  */
+ static int strict_client;
+ static unsigned long bad_nip, bad_ea;
++static unsigned long our_sdr1;
+ 
+ void
+ ofmem_set_strict_client(int strict)
+ {
+     strict_client = strict;
++    our_sdr1 = mfsdr1();
++}
++
++/* The firmware of the Power Mac G5 takes page faults while it works for a
++ * client, which then needs the vectors and the SPRGs of the firmware. When
++ * it does is not known; here it is on every call, until the client has an
++ * MMU of its own.
++ */
++void
++ofmem_client_call(void)
++{
++    if (!strict_client || mfsdr1() != our_sdr1)
++        return;
++
++    memset((void *)get_hash_base(), 0, HASH_SIZE);
++    asm volatile("sync; tlbie %0; eieio; tlbsync; sync" : : "r" (0));
+ }
+ 
+ static void
+diff --git a/arch/ppc/qemu/start.S b/arch/ppc/qemu/start.S
+index f5e55b2..ce5f63d 100644
+--- a/arch/ppc/qemu/start.S
++++ b/arch/ppc/qemu/start.S
+@@ -585,7 +585,11 @@ GLOBL(of_client_callback):
+ 	LOAD_REG_IMMEDIATE(r2, of_client_interface)
+ 	ld  r2, 8(r2)
+ #endif
+-	
++
++	mr	r30,r3
++	bl	BRANCH_LABEL(ofmem_client_call)
++	mr	r3,r30
++
+ 	bl	BRANCH_LABEL(of_client_interface)
+ 	
+ 	/* restore r5 - r31 */
+-- 
+2.54.0 (Apple Git-157)
+
