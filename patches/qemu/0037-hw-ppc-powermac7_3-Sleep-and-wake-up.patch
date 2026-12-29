@@ -1,4 +1,4 @@
-From 53003d7c8874b0e36959d654535f081cebb617b1 Mon Sep 17 00:00:00 2001
+From abdf638f57e4fa948a2ada7c70bf818b01ebdd30 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:30:40 +0900
 Subject: [PATCH] hw/ppc/powermac7_3: Sleep and wake up
@@ -11,12 +11,12 @@ firmware knows that it has to go on with the OS that is in the memory.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  hw/misc/macio/k2_macio.c         |   6 +-
- hw/misc/macio/k2_pmu.c           | 126 +++++++++++++++++++++++++++++++
+ hw/misc/macio/k2_pmu.c           | 123 +++++++++++++++++++++++++++++++
  hw/misc/macio/meson.build        |   2 +-
  hw/ppc/powermac7_3.c             |  12 +++
  include/hw/misc/macio/k2_macio.h |   4 +-
  include/hw/misc/macio/k2_pmu.h   |  30 ++++++++
- 6 files changed, 175 insertions(+), 5 deletions(-)
+ 6 files changed, 172 insertions(+), 5 deletions(-)
  create mode 100644 hw/misc/macio/k2_pmu.c
  create mode 100644 include/hw/misc/macio/k2_pmu.h
 
@@ -55,10 +55,10 @@ index f0024882..9bcada5d 100644
  };
 diff --git a/hw/misc/macio/k2_pmu.c b/hw/misc/macio/k2_pmu.c
 new file mode 100644
-index 00000000..b4d92f48
+index 00000000..cbc4f570
 --- /dev/null
 +++ b/hw/misc/macio/k2_pmu.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,123 @@
 +/*
 + * The PMU of the Power Mac G5
 + *
@@ -101,14 +101,12 @@ index 00000000..b4d92f48
 +              K2_PMU_POWER_OFF_MS);
 +}
 +
++/* The registers of the 6522 are 0x200 apart, as for the parent */
 +static uint64_t k2_pmu_read(void *opaque, hwaddr addr, unsigned size)
 +{
 +    PMUState *pmu = VIA_PMU(opaque);
-+    uint64_t val = 0;
 +
-+    memory_region_dispatch_read(&pmu->mem, addr, &val, MO_8,
-+                                MEMTXATTRS_UNSPECIFIED);
-+    return val;
++    return mos6522_read(MOS6522(&pmu->mos6522_pmu), (addr >> 9) & 0xf, size);
 +}
 +
 +/* The last byte of a command is what ends pmu_state_cmd */
@@ -118,8 +116,7 @@ index 00000000..b4d92f48
 +    PMUState *pmu = VIA_PMU(opaque);
 +    bool receiving = pmu->cmd_state == pmu_state_cmd;
 +
-+    memory_region_dispatch_write(&pmu->mem, addr, val, MO_8,
-+                                 MEMTXATTRS_UNSPECIFIED);
++    mos6522_write(MOS6522(&pmu->mos6522_pmu), (addr >> 9) & 0xf, val, size);
 +    if (receiving && pmu->cmd_state != pmu_state_cmd &&
 +        pmu->cmd == PMU_SLEEP) {
 +        k2_pmu_sleep(K2_PMU(opaque));
@@ -154,7 +151,7 @@ index 00000000..b4d92f48
 +    K2PMUState *s = K2_PMU(obj);
 +    PMUState *pmu = VIA_PMU(obj);
 +
-+    /* In front of the registers of the parent */
++    /* Used in place of the region of the parent */
 +    memory_region_init_io(&s->regs, obj, &k2_pmu_ops, s, "k2-pmu",
 +                          memory_region_size(&pmu->mem));
 +    timer_init_ms(&s->power_off, QEMU_CLOCK_VIRTUAL, k2_pmu_power_off, s);
