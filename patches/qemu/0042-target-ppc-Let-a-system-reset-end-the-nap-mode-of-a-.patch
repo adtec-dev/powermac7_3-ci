@@ -1,0 +1,37 @@
+From 70080bec0b6a0eed6bdf3c3c0026690479f6cee1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:31:08 +0900
+Subject: [PATCH] target/ppc: Let a system reset end the nap mode of a 970
+
+A system reset with MSR[POW] set aborted QEMU unless the CPU had a
+hypervisor mode, which is about the power saving of POWER7 and later. On a
+970 the interrupt ends nap mode and is otherwise as usual, and that is how
+the firmware and the kernel of a Power Mac G5 wake up the second CPU.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ target/ppc/excp_helper.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 76ac41e9..2409badb 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -1586,6 +1586,14 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
+     case POWERPC_EXCP_DECR:      /* Decrementer exception                    */
+         break;
+     case POWERPC_EXCP_RESET:     /* System reset exception                   */
++        /*
++         * On a 970 there is nothing special about one that ends nap mode:
++         * only machine checks change ME, and it needs no hypervisor (970FX
++         * User's Manual v1.7, 4.5 and 9.2).
++         */
++        if (env->excp_model == POWERPC_EXCP_970) {
++            break;
++        }
+         /* A power-saving exception sets ME, otherwise it is unchanged */
+         if (FIELD_EX64(env->msr, MSR, POW)) {
+             /* indicate that we resumed from power save mode */
+-- 
+2.54.0 (Apple Git-157)
+

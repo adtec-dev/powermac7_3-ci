@@ -1,4 +1,4 @@
-From 629ea43a3e2f5ef91db2be6a12113cc9d9b75c6d Mon Sep 17 00:00:00 2001
+From f6bb1731d6e017be2d3f496bfb18fef360a74679 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 30 Dec 2026 08:27:49 +0900
 Subject: [PATCH 39/40] macppc: get the PMU ready before it is to turn the
@@ -13,8 +13,8 @@ when the device is suspended. Then have it wake up for the power button and
 at no particular time, and repeat the command until it is acknowledged.
 ---
  sys/arch/macppc/dev/pmu.c    | 41 ++++++++++++++++++++++++++++++++----
- sys/arch/macppc/dev/pmuvar.h |  3 +++
- 2 files changed, 40 insertions(+), 4 deletions(-)
+ sys/arch/macppc/dev/pmuvar.h |  2 ++
+ 2 files changed, 39 insertions(+), 4 deletions(-)
 
 diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
 index 077d118e..383b9945 100644
@@ -97,7 +97,7 @@ index 077d118e..383b9945 100644
  
  void
 diff --git a/sys/arch/macppc/dev/pmuvar.h b/sys/arch/macppc/dev/pmuvar.h
-index ab1c7bd4..b3ea02c4 100644
+index ab1c7bd4..ff73d04c 100644
 --- a/sys/arch/macppc/dev/pmuvar.h
 +++ b/sys/arch/macppc/dev/pmuvar.h
 @@ -65,6 +65,8 @@ __KERNEL_RCSID(0, "$NetBSD: pmuvar.h,v 1.11 2020/04/16 23:29:52 rin Exp $");
@@ -109,14 +109,6 @@ index ab1c7bd4..b3ea02c4 100644
  #define PMU_SET_POLL_MASK	0x86	/*
  					 * 16bit mask enables autopolling per
  					 * device
-@@ -110,6 +112,7 @@ enum {
- 	PMU_PWR_SET_WAKEUP_EVENTS       = 0x04,
- 	PMU_PWR_CLR_WAKEUP_EVENTS       = 0x05,
- };
-+#define PMU_PWR_WAKEUP_KEY	0x01	/* Wake up on a key or the button */
- 
- /* PMU Power Information */
- 
 -- 
 2.54.0 (Apple Git-157)
 
