@@ -1,0 +1,110 @@
+From 4e4706833fe86ceb09b7b0926353997857752165 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 18:31:58 +0900
+Subject: [PATCH] powerpc/oea: do not mistake a slow console for a CPU that did
+ not start
+
+cpu_spinup() gave the other CPU 0.3 seconds to get through cpu_setup(),
+which prints a few lines.  When the console is a frame buffer and these
+lines make it scroll that can take longer, and the CPU was given up
+while it was still printing.
+
+Have the CPU tell when it runs, and again when it is through.  Only the
+first of these is bound to happen soon, or not at all.
+---
+ sys/arch/powerpc/oea/cpu_subr.c | 50 ++++++++++++++++++++-------------
+ 1 file changed, 31 insertions(+), 19 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/cpu_subr.c b/sys/arch/powerpc/oea/cpu_subr.c
+index 9d033d62..a5bbfab8 100644
+--- a/sys/arch/powerpc/oea/cpu_subr.c
++++ b/sys/arch/powerpc/oea/cpu_subr.c
+@@ -1666,6 +1666,23 @@ cpu_hatch_set_hids(const volatile struct cpu_hatch_data *h)
+ }
+ #endif
+ 
++/* How far the CPU that cpu_spinup() starts has come, in hatch_running */
++#define	HATCH_STARTED	1	/* it runs, with translation on */
++#define	HATCH_DONE	2	/* cpu_setup() is through */
++
++static int
++cpu_hatch_state(volatile struct cpu_hatch_data *h)
++{
++
++#ifdef CACHE_PROTO_MEI
++	__asm volatile ("dcbi 0,%0"::"r"(&h->hatch_running):"memory");
++	__asm volatile ("sync; isync");
++	__asm volatile ("dcbst 0,%0"::"r"(&h->hatch_running):"memory");
++	__asm volatile ("sync; isync");
++#endif
++	return h->hatch_running;
++}
++
+ int
+ cpu_spinup(device_t self, struct cpu_info *ci)
+ {
+@@ -1794,28 +1811,13 @@ cpu_spinup(device_t self, struct cpu_info *ci)
+ 	md_presync_timebase(h);
+ 	md_start_timebase(h);
+ 
+-	/* wait for secondary printf */
+-
+-	delay(200000);
+-
+-#ifdef CACHE_PROTO_MEI
+-	__asm volatile ("dcbi 0,%0"::"r"(&h->hatch_running):"memory");
+-	__asm volatile ("sync; isync");
+-	__asm volatile ("dcbst 0,%0"::"r"(&h->hatch_running):"memory");
+-	__asm volatile ("sync; isync");
+-#endif
++	/* Give it 0.3 s to start. */
+ 	int hatch_bail = 0;
+-	while ((h->hatch_running < 1) && (hatch_bail < 100000)) {
++	while (cpu_hatch_state(h) < HATCH_STARTED && hatch_bail < 300000) {
+ 		delay(1);
+ 		hatch_bail++;
+-#ifdef CACHE_PROTO_MEI
+-		__asm volatile ("dcbi 0,%0"::"r"(&h->hatch_running):"memory");
+-		__asm volatile ("sync; isync");
+-		__asm volatile ("dcbst 0,%0"::"r"(&h->hatch_running):"memory");
+-		__asm volatile ("sync; isync");
+-#endif
+ 	}
+-	if (h->hatch_running < 1) {
++	if (h->hatch_running < HATCH_STARTED) {
+ #ifdef CACHE_PROTO_MEI
+ 		__asm volatile ("dcbi 0,%0"::"r"(&cpu_spinstart_ack):"memory");
+ 		__asm volatile ("sync; isync");
+@@ -1828,6 +1830,13 @@ cpu_spinup(device_t self, struct cpu_info *ci)
+ 		return -1;
+ 	}
+ 
++	/*
++	 * It prints what it is, which takes as long as the console does: to
++	 * scroll a frame buffer can take longer than to start.
++	 */
++	while (cpu_hatch_state(h) < HATCH_DONE)
++		continue;
++
+ 	return 0;
+ }
+ 
+@@ -1955,11 +1964,14 @@ cpu_hatch(void)
+ 
+ 	md_sync_timebase(h);
+ 
++	h->hatch_running = HATCH_STARTED;
++	__asm volatile ("sync; isync");
++
+ 	cpu_setup(h->hatch_self, ci);
+ 
+ 	kcpuset_atomic_set(csi->cpus_hatched, cpu_number());
+ 
+-	h->hatch_running = 1;
++	h->hatch_running = HATCH_DONE;
+ 	__asm volatile ("sync; isync");
+ 
+ 	while (start_secondary_cpu == 0)
+-- 
+2.54.0 (Apple Git-157)
+

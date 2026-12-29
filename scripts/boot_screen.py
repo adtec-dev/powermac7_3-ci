@@ -27,6 +27,7 @@ class Monitor:
     def __init__(self, sock, tmp):
         self.f = sock.makefile("rw")
         self.tmp = tmp
+        self.asleep = False
         self.f.readline()
         self.cmd("qmp_capabilities")
 
@@ -40,6 +41,8 @@ class Monitor:
             reply = json.loads(line)
             if "event" not in reply:
                 return reply
+            if reply["event"] == "SUSPEND":
+                self.asleep = True
 
     def type(self, text):
         for c in text:
@@ -80,6 +83,11 @@ def main():
         last, n = None, 0
         while time.time() - start < limit and p.poll() is None:
             time.sleep(2)
+            if mon.asleep:
+                mon.asleep = False
+                mon.cmd("system_wakeup")
+                print("%4d s: woken up" % (time.time() - start))
+                continue
             now, shot = time.time(), mon.screen()
             if shot != last:
                 if last is None or shot[:2] != last[:2] or now - saved > 20:
@@ -102,6 +110,8 @@ def main():
         print("stopped after %d s, QEMU: %s" % (time.time() - start, p.poll()))
         print("size of the screen:", last and last[:2])
         p.kill()
+        if answers:
+            sys.exit("the login prompt did not take what was typed")
 
 
 if __name__ == "__main__":
