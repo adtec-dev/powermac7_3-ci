@@ -1,0 +1,40 @@
+From fc3cb4e3a885709520436ff5900c03493f2a42be Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:47:57 +0900
+Subject: [PATCH] TEST ONLY: debug
+
+---
+ arch/ppc/qemu/ofmem.c    | 4 ++++
+ libopenbios/xcoff_load.c | 1 +
+ 2 files changed, 5 insertions(+)
+
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index a659df8..583f450 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -475,6 +475,10 @@ check_client_access(unsigned long ea, unsigned long nip)
+     ofmem_t *ofmem = ofmem_arch_get_private();
+     ucell mode;
+ 
++    if (ea >= 0x840000 && ea < 0x860000)
++        printk("DBG ea %lx nip %lx ram %lx mac %d tr %lx\n", ea, nip,
++               (unsigned long)ofmem->ramsize, is_powermac7_3(),
++               (unsigned long)ofmem_translate(ea, &mode));
+     if (!is_powermac7_3() || nip >= OF_CODE_START || ea >= ofmem->ramsize ||
+         ofmem_translate(ea, &mode) != -1)
+         return;
+diff --git a/libopenbios/xcoff_load.c b/libopenbios/xcoff_load.c
+index c66a048..c8b2209 100644
+--- a/libopenbios/xcoff_load.c
++++ b/libopenbios/xcoff_load.c
+@@ -64,6 +64,7 @@ claim_section(COFF_scnhdr_t *shdr)
+ static void
+ claim_program(ucell base, COFF_scnhdr_t *shdr, int n)
+ {
++	printk("DBG claim_program %x n %d mac %d\n", (int)base, n, is_powermac7_3());
+ 	if (!is_powermac7_3())
+ 		return;
+ 
+-- 
+2.54.0 (Apple Git-157)
+
