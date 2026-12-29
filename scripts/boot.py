@@ -88,6 +88,8 @@ def main():
         ('setjmp', 'JMP-END good' in buf),
         ("NetBSD's own setjmp tests", buf.count('ATF end good') == 3),
         ('disk DMA', buf.count('DMA ok') == 3),
+        ('devices stop and start',
+         buf.count('SLEEP ok') == 3 and buf.count('WAKE ok') == 4),
         ('all of the memory', total and int(total.group(1)) == int(mem)),
         ('elliptic curves', buf.count('CURVE ok') == 5),
         ('the CPUs agree on the time',

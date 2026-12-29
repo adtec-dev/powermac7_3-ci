@@ -67,6 +67,14 @@ for i in 1 2 3; do
 	    openssl sha1)
 	[ "$got" = "$want" ] && echo "DMA ok" || echo "DMA bad $got $want"
 done
+# every device stops and starts again
+for i in 1 2 3; do
+	sysctl -w machdep.sleep=1 && echo "SLEEP ok" || echo "SLEEP bad"
+	got=$(dd if=/dev/rwd0c bs=64k skip=1000 count=512 2>/dev/null |
+	    openssl sha1)
+	[ "$got" = "$want" ] && echo "WAKE ok" || echo "WAKE bad $got $want"
+done
+envstat | grep -q 'degC' && echo "WAKE ok" || echo "WAKE bad sensors"
 rm $f
 EOF
 [ -z "$REAL" ] || {

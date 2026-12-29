@@ -1,0 +1,38 @@
+From dbe0815b29c2daf657733e495b25874717884117 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 15:47:51 +0900
+Subject: [PATCH 24/24] obiofan: keep counting after a short interval
+
+obiofan_update() returned without scheduling itself again when less than
+5 seconds had passed.  time_second goes up in whole seconds, so that can
+be the case after a callout of 5 seconds, and the speed of the fan then
+stayed what it was for good.
+---
+ sys/arch/macppc/dev/obiofan.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/obiofan.c b/sys/arch/macppc/dev/obiofan.c
+index 5c7e755a..25a747d6 100644
+--- a/sys/arch/macppc/dev/obiofan.c
++++ b/sys/arch/macppc/dev/obiofan.c
+@@ -198,9 +198,15 @@ obiofan_update(void *cookie)
+ 	struct obiofan_softc *sc = cookie;
+ 	time_t now = time_second, diff;
+ 	int spin, spins, i;
++
++	/* 5 seconds can pass with time_second going up by only 4 */
++	diff = now - sc->sc_stamp;
++	if (diff < 5) {
++		callout_schedule(&sc->sc_callout, hz);
++		return;
++	}
++
+ 	for (i = 0; i < sc->sc_fans; i++) {
+-		diff = now - sc->sc_stamp;
+-		if (diff < 5) return;
+ 		spin = obio_read_4(sc->sc_reg[i]) >> sc->sc_shift[i];
+ 		spins = (spin - sc->sc_count[i]) & 0xffff;
+ 		sc->sc_rpm[i] = spins * 60 / diff;
+-- 
+2.54.0 (Apple Git-157)
+

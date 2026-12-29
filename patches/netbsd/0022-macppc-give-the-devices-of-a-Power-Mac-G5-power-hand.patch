@@ -1,0 +1,630 @@
+From 1b37ab0318df4aa7b313f58761bae514aca0650b Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 15:30:31 +0900
+Subject: [PATCH 22/24] macppc: give the devices of a Power Mac G5 power
+ handlers
+
+pmf(9) does not suspend a machine that has a device without one.  Most
+of these have nothing to do: their registers are saved by their parent,
+or are written again each time they are used.  The fan control unit and
+the K2 fan counter stop what they do on their own, and the I2C
+controllers, the PMU, the serial ports, the ATA controller, the sound
+and the display set up their registers again.
+---
+ sys/arch/macppc/dev/deq.c        |  3 +++
+ sys/arch/macppc/dev/fcu.c        | 35 +++++++++++++++++++++++++++++---
+ sys/arch/macppc/dev/kauai.c      | 13 ++++++++++++
+ sys/arch/macppc/dev/ki2c.c       | 33 ++++++++++++++++++++++--------
+ sys/arch/macppc/dev/obio.c       |  3 +++
+ sys/arch/macppc/dev/obiofan.c    | 33 ++++++++++++++++++++++++++++++
+ sys/arch/macppc/dev/pmu.c        | 15 ++++++++++++++
+ sys/arch/macppc/dev/snapper.c    | 31 +++++++++++++++++++++++++++-
+ sys/arch/macppc/dev/uni-n.c      |  3 +++
+ sys/arch/macppc/dev/zs.c         | 27 ++++++++++++++++++++++++
+ sys/arch/macppc/macppc/cpu.c     |  3 +++
+ sys/arch/macppc/macppc/mainbus.c |  2 ++
+ sys/arch/macppc/macppc/memory.c  |  3 +++
+ sys/arch/macppc/pci/u3.c         |  3 +++
+ sys/arch/macppc/pci/uninorth.c   |  3 +++
+ sys/arch/powerpc/pci/pchb.c      |  3 +++
+ sys/dev/i2c/adadc.c              |  3 +++
+ sys/dev/i2c/adm1021.c            |  3 +++
+ sys/dev/i2c/dstemp.c             |  3 +++
+ sys/dev/i2c/lm75.c               |  3 +++
+ sys/dev/ic/z8530tty.c            |  3 +++
+ sys/dev/pci/radeonfb.c           | 33 ++++++++++++++++++++++++++++++
+ sys/dev/pci/svwsata.c            |  3 +++
+ 23 files changed, 252 insertions(+), 12 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/deq.c b/sys/arch/macppc/dev/deq.c
+index 9cff9252..16611f88 100644
+--- a/sys/arch/macppc/dev/deq.c
++++ b/sys/arch/macppc/dev/deq.c
+@@ -100,4 +100,7 @@ deq_attach(device_t parent, device_t self, void *aux)
+ 		}
+ 	}
+ 	aprint_normal(" Audio Codec (%s)\n", name);
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+diff --git a/sys/arch/macppc/dev/fcu.c b/sys/arch/macppc/dev/fcu.c
+index 45ecfc48..3473e392 100644
+--- a/sys/arch/macppc/dev/fcu.c
++++ b/sys/arch/macppc/dev/fcu.c
+@@ -130,6 +130,33 @@ fcu_match(device_t parent, cfdata_t match, void *aux)
+ 	return 0;
+ }
+ 
++static bool
++fcu_start(struct fcu_softc *sc)
++{
++
++	sc->sc_dying = FALSE;
++	return kthread_create(PRI_NONE, KTHREAD_MUSTJOIN, curcpu(), fcu_adjust,
++	    sc, &sc->sc_thread, "fan control") == 0;
++}
++
++/* The I2C bus goes away after this, so do not leave the thread using it. */
++static bool
++fcu_suspend(device_t self, const pmf_qual_t *qual)
++{
++	struct fcu_softc *sc = device_private(self);
++
++	sc->sc_dying = TRUE;
++	kthread_join(sc->sc_thread);
++	return true;
++}
++
++static bool
++fcu_resume(device_t self, const pmf_qual_t *qual)
++{
++
++	return fcu_start(device_private(self));
++}
++
+ static void
+ fcu_attach(device_t parent, device_t self, void *aux)
+ {
+@@ -292,9 +319,11 @@ next:
+ 		fancontrol_init_zone(&sc->sc_zones[i], sc->sc_sysctl_me);
+ 	}
+ 
+-	sc->sc_dying = FALSE;
+-	kthread_create(PRI_NONE, 0, curcpu(), fcu_adjust, sc, &sc->sc_thread,
+-	    "fan control");
++	if (!fcu_start(sc))
++		aprint_error_dev(self, "unable to create the fan thread\n");
++
++	if (!pmf_device_register(self, fcu_suspend, fcu_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static void
+diff --git a/sys/arch/macppc/dev/kauai.c b/sys/arch/macppc/dev/kauai.c
+index 17f810be..deb370ce 100644
+--- a/sys/arch/macppc/dev/kauai.c
++++ b/sys/arch/macppc/dev/kauai.c
+@@ -107,6 +107,16 @@ kauai_match(device_t parent, cfdata_t match, void *aux)
+ 	return 0;
+ }
+ 
++/* The drives are reset by atabus(4), which does not set the modes again. */
++static bool
++kauai_resume(device_t self, const pmf_qual_t *qual)
++{
++	struct kauai_softc *sc = device_private(self);
++
++	kauai_set_modes(&sc->sc_channel);
++	return true;
++}
++
+ void
+ kauai_attach(device_t parent, device_t self, void *aux)
+ {
+@@ -231,6 +241,9 @@ kauai_attach(device_t parent, device_t self, void *aux)
+ 	wdc_init_shadow_regs(wdr);
+ 
+ 	wdcattach(chp);
++
++	if (!pmf_device_register(self, NULL, kauai_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ void
+diff --git a/sys/arch/macppc/dev/ki2c.c b/sys/arch/macppc/dev/ki2c.c
+index fda333b8..f5a029a3 100644
+--- a/sys/arch/macppc/dev/ki2c.c
++++ b/sys/arch/macppc/dev/ki2c.c
+@@ -147,6 +147,28 @@ ki2c_match(device_t parent, cfdata_t match, void *aux)
+ 	return 0;
+ }
+ 
++static void
++ki2c_init(struct ki2c_softc *sc)
++{
++
++	ki2c_writereg(sc, STATUS, 0);
++	ki2c_writereg(sc, ISR, 0);
++	ki2c_writereg(sc, IER, 0);
++
++	ki2c_setmode(sc, I2C_STDSUBMODE);
++	ki2c_setspeed(sc, I2C_100kHz);		/* XXX rate */
++
++	ki2c_writereg(sc, IER,I2C_INT_DATA|I2C_INT_ADDR|I2C_INT_STOP);
++}
++
++static bool
++ki2c_resume(device_t self, const pmf_qual_t *qual)
++{
++
++	ki2c_init(device_private(self));
++	return true;
++}
++
+ void
+ ki2c_attach(device_t parent, device_t self, void *aux)
+ {
+@@ -188,14 +210,9 @@ ki2c_attach(device_t parent, device_t self, void *aux)
+ 
+ 	printf("\n");
+ 
+-	ki2c_writereg(sc, STATUS, 0);
+-	ki2c_writereg(sc, ISR, 0);
+-	ki2c_writereg(sc, IER, 0);
+-
+-	ki2c_setmode(sc, I2C_STDSUBMODE);
+-	ki2c_setspeed(sc, I2C_100kHz);		/* XXX rate */
+-
+-	ki2c_writereg(sc, IER,I2C_INT_DATA|I2C_INT_ADDR|I2C_INT_STOP);
++	ki2c_init(sc);
++	if (!pmf_device_register(self, NULL, ki2c_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ 
+ 	/*
+ 	 * Newer OpenFirmware will have "i2c-bus" nodes below the controller
+diff --git a/sys/arch/macppc/dev/obio.c b/sys/arch/macppc/dev/obio.c
+index 5cf0b03c..730dcd8c 100644
+--- a/sys/arch/macppc/dev/obio.c
++++ b/sys/arch/macppc/dev/obio.c
+@@ -361,6 +361,9 @@ obio_attach(device_t parent, device_t self, void *aux)
+ 		sc->sc_ih = intr_establish_xname(OBIO_IRQ_BUTTON, IST_EDGE, IPL_TTY, obio_intr, sc,
+ 		    device_xname(self));
+ 	}
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static const char * const skiplist[] = {
+diff --git a/sys/arch/macppc/dev/obiofan.c b/sys/arch/macppc/dev/obiofan.c
+index d049ba82..5c7e755a 100644
+--- a/sys/arch/macppc/dev/obiofan.c
++++ b/sys/arch/macppc/dev/obiofan.c
+@@ -77,6 +77,32 @@ obiofan_match(device_t parent, cfdata_t match, void *aux)
+ 	return 0;
+ }
+ 
++static bool
++obiofan_suspend(device_t self, const pmf_qual_t *qual)
++{
++	struct obiofan_softc *sc = device_private(self);
++
++	callout_halt(&sc->sc_callout, NULL);
++	return true;
++}
++
++static bool
++obiofan_resume(device_t self, const pmf_qual_t *qual)
++{
++	struct obiofan_softc *sc = device_private(self);
++	int i;
++
++	/* What was counted before says nothing about the time since then. */
++	for (i = 0; i < sc->sc_fans; i++) {
++		sc->sc_count[i] =
++		    obio_read_4(sc->sc_reg[i]) >> sc->sc_shift[i];
++		sc->sc_rpm[i] = -1;
++	}
++	sc->sc_stamp = time_second;
++	callout_schedule(&sc->sc_callout, mstohz(5000));
++	return true;
++}
++
+ void
+ obiofan_attach(device_t parent, device_t self, void *aux)
+ {
+@@ -103,6 +129,10 @@ obiofan_attach(device_t parent, device_t self, void *aux)
+ 
+ 	if (OF_getprop(tc_node, "platform-do-getTACHCount", tc_regs, 128) <= 0) {
+ 		aprint_error("no platform-do-getTACHCount\n");
++		/* nothing has been started that would have to be stopped */
++		if (!pmf_device_register(self, NULL, NULL))
++			aprint_error_dev(self,
++			    "couldn't establish power handler\n");
+ 		return;
+ 	}
+ 
+@@ -157,6 +187,9 @@ skip:
+ 	callout_init(&sc->sc_callout, 0);
+ 	callout_setfunc(&sc->sc_callout, obiofan_update, sc);
+ 	callout_schedule(&sc->sc_callout, mstohz(5000));
++
++	if (!pmf_device_register(self, obiofan_suspend, obiofan_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static void
+diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
+index 30d9fec8..c105ab74 100644
+--- a/sys/arch/macppc/dev/pmu.c
++++ b/sys/arch/macppc/dev/pmu.c
+@@ -128,6 +128,7 @@ static void pmu_ack_on(struct pmu_softc *);
+ static int pmu_intr_state(struct pmu_softc *);
+ 
+ static void pmu_init(struct pmu_softc *);
++static bool pmu_resume(device_t, const pmf_qual_t *);
+ static void pmu_thread(void *);
+ static void pmu_eject_card(struct pmu_softc *, int);
+ static void pmu_update_brightness(struct pmu_softc *);
+@@ -421,6 +422,9 @@ bat_done:
+ 		aprint_error_dev(self, "unable to create event kthread\n");
+ 	}
+ 
++	if (!pmf_device_register(self, NULL, pmu_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
++
+ 	sc->sc_lidswitch.smpsw_name = "Lid switch";
+ 	sc->sc_lidswitch.smpsw_type = PSWITCH_TYPE_LID;
+ 	if (sysmon_pswitch_register(&sc->sc_lidswitch) != 0)
+@@ -443,6 +447,17 @@ pmu_register_callback(void *pmu_cookie, void (*cb)(void *), void *cookie)
+ 	sc->sc_cb_cookie = cookie;
+ }
+ 
++static bool
++pmu_resume(device_t self, const pmf_qual_t *qual)
++{
++	struct pmu_softc *sc = device_private(self);
++	uint8_t cmd[1] = { 2 }, resp[16];
++
++	pmu_send(sc, PMU_SYSTEM_READY, 1, cmd, 16, resp);
++	pmu_init(sc);
++	return true;
++}
++
+ static void
+ pmu_init(struct pmu_softc *sc)
+ {
+diff --git a/sys/arch/macppc/dev/snapper.c b/sys/arch/macppc/dev/snapper.c
+index 69cf17b7..b3e7fb88 100644
+--- a/sys/arch/macppc/dev/snapper.c
++++ b/sys/arch/macppc/dev/snapper.c
+@@ -165,6 +165,7 @@ static void snapper_mute_speaker(struct snapper_softc *, int);
+ static void snapper_mute_headphone(struct snapper_softc *, int);
+ static void snapper_mute_lineout(struct snapper_softc *, int);
+ static int snapper_cint(void *);
++static bool snapper_resume(device_t, const pmf_qual_t *);
+ static int tas3004_init(struct snapper_softc *);
+ static void snapper_init(struct snapper_softc *, int);
+ 
+@@ -772,11 +773,39 @@ snapper_attach(device_t parent, device_t self, void *aux)
+ 	mutex_init(&sc->sc_intr_lock, MUTEX_DEFAULT, IPL_AUDIO);
+ 
+ 	/* PMF event handler */
+-	pmf_device_register(sc->sc_dev, NULL, NULL);
++	if (!pmf_device_register(self, NULL, snapper_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ 
+ 	config_defer(self, snapper_defer);
+ }
+ 
++/* audio(4) sets the format again when it starts what was playing. */
++static bool
++snapper_resume(device_t self, const pmf_qual_t *qual)
++{
++	struct snapper_softc *sc = device_private(self);
++	u_int treble = sc->sc_treble, bass = sc->sc_bass;
++
++	if (headphone_detect != 0)
++		obio_write_1(headphone_detect,
++		    obio_read_1(headphone_detect) | 0x80);
++	if (lineout_detect != 0)
++		obio_write_1(lineout_detect,
++		    obio_read_1(lineout_detect) | 0x80);
++
++	if (tas3004_init(sc))
++		return false;
++	sc->sc_output_mask = 0;
++	snapper_cint(sc);
++	snapper_set_volume(sc, sc->sc_vol_l, sc->sc_vol_r);
++	/* these two only write what is new */
++	sc->sc_treble = sc->sc_bass = (u_int)-1;
++	snapper_set_treble(sc, treble);
++	snapper_set_bass(sc, bass);
++	snapper_write_mixers(sc);
++	return true;
++}
++
+ static void
+ snapper_defer(device_t dev)
+ {
+diff --git a/sys/arch/macppc/dev/uni-n.c b/sys/arch/macppc/dev/uni-n.c
+index e4a4cc0f..89790399 100644
+--- a/sys/arch/macppc/dev/uni-n.c
++++ b/sys/arch/macppc/dev/uni-n.c
+@@ -166,6 +166,9 @@ uni_n_attach(device_t parent, device_t self, void *aux)
+ 		config_found(self, &ca, uni_n_print,
+ 		    CFARGS(.devhandle = devhandle_from_of(selfh, child)));
+ 	}
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ int
+diff --git a/sys/arch/macppc/dev/zs.c b/sys/arch/macppc/dev/zs.c
+index 35114571..5f2a3e03 100644
+--- a/sys/arch/macppc/dev/zs.c
++++ b/sys/arch/macppc/dev/zs.c
+@@ -173,6 +173,7 @@ static uint8_t zs_init_reg[16] = {
+ static int	zsc_match(device_t, cfdata_t, void *);
+ static void	zsc_attach(device_t, device_t, void *);
+ static int	zsc_print(void *, const char *);
++static bool	zsc_resume(device_t, const pmf_qual_t *);
+ 
+ CFATTACH_DECL_NEW(zsc, sizeof(struct zsc_softc),
+     zsc_match, zsc_attach, NULL, NULL);
+@@ -430,6 +431,32 @@ zsc_attach(device_t parent, device_t self, void *aux)
+ 	/* master interrupt control (enable) */
+ 	zs_write_reg(cs, 9, zs_init_reg[9]);
+ 	splx(s);
++
++	if (!pmf_device_register(self, NULL, zsc_resume))
++		aprint_error_dev(self, "couldn't establish power handler\n");
++}
++
++static bool
++zsc_resume(device_t self, const pmf_qual_t *qual)
++{
++	struct zsc_softc *zsc = device_private(self);
++	struct zs_chanstate *cs;
++	int channel, s;
++
++	s = splzs();
++	for (channel = 0; channel < 2; channel++) {
++		cs = zsc->zsc_cs[channel];
++		mutex_spin_enter(&cs->cs_lock);
++		/* it does nothing when the chip seems to have these already */
++		cs->cs_creg[4] = ~cs->cs_preg[4];
++		zs_loadchannelregs(cs);
++		mutex_spin_exit(&cs->cs_lock);
++	}
++	cs = zsc->zsc_cs[0];
++	zs_write_reg(cs, 2, zs_init_reg[2]);
++	zs_write_reg(cs, 9, zs_init_reg[9]);
++	splx(s);
++	return true;
+ }
+ 
+ static int
+diff --git a/sys/arch/macppc/macppc/cpu.c b/sys/arch/macppc/macppc/cpu.c
+index 9b3a71b6..d99570b0 100644
+--- a/sys/arch/macppc/macppc/cpu.c
++++ b/sys/arch/macppc/macppc/cpu.c
+@@ -167,6 +167,9 @@ cpuattach(device_t parent, device_t self, void *aux)
+ 	if (ci == NULL)
+ 		return;
+ 
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
++
+ 	package = id;
+ 	core = 0;
+ 
+diff --git a/sys/arch/macppc/macppc/mainbus.c b/sys/arch/macppc/macppc/mainbus.c
+index 09d7d4e3..1dcdff5b 100644
+--- a/sys/arch/macppc/macppc/mainbus.c
++++ b/sys/arch/macppc/macppc/mainbus.c
+@@ -141,4 +141,6 @@ mainbus_attach(device_t parent, device_t self, void *aux)
+ 	config_found(self, &ca, NULL, CFARGS_NONE);
+ #endif
+ 
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+diff --git a/sys/arch/macppc/macppc/memory.c b/sys/arch/macppc/macppc/memory.c
+index fe833170..34f392ad 100644
+--- a/sys/arch/macppc/macppc/memory.c
++++ b/sys/arch/macppc/macppc/memory.c
+@@ -134,6 +134,9 @@ memory_attach(device_t parent, device_t self, void *aux)
+ 		sc->sc_len = -1;
+ 		iic_tag_fini(&ic);
+ 	}
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ int
+diff --git a/sys/arch/macppc/pci/u3.c b/sys/arch/macppc/pci/u3.c
+index b59f76cb..a52c13a3 100644
+--- a/sys/arch/macppc/pci/u3.c
++++ b/sys/arch/macppc/pci/u3.c
+@@ -171,6 +171,9 @@ ibmcpc_attach(device_t parent, device_t self, void *aux)
+ 
+ 		pc++;
+ 	}
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static pcireg_t
+diff --git a/sys/arch/macppc/pci/uninorth.c b/sys/arch/macppc/pci/uninorth.c
+index fccaf40c..e1483f70 100644
+--- a/sys/arch/macppc/pci/uninorth.c
++++ b/sys/arch/macppc/pci/uninorth.c
+@@ -207,6 +207,9 @@ uninorth_attach(device_t parent, device_t self, void *aux)
+ 
+ 	config_found(self, &pba, pcibusprint,
+ 	    CFARGS(.devhandle = device_handle(self)));
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static pcireg_t
+diff --git a/sys/arch/powerpc/pci/pchb.c b/sys/arch/powerpc/pci/pchb.c
+index d03e8d4b..8b1bb388 100644
+--- a/sys/arch/powerpc/pci/pchb.c
++++ b/sys/arch/powerpc/pci/pchb.c
+@@ -289,4 +289,7 @@ pchbattach(device_t parent, device_t self, void *aux)
+ 		    CFARGS(.iattr = "agpbus"));
+ 	}
+ #endif /* NAGP */
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+diff --git a/sys/dev/i2c/adadc.c b/sys/dev/i2c/adadc.c
+index 79992da6..8732af61 100644
+--- a/sys/dev/i2c/adadc.c
++++ b/sys/dev/i2c/adadc.c
+@@ -238,6 +238,9 @@ adadc_attach(device_t parent, device_t self, void *aux)
+ 		sc->sc_diode_offset = (int16_t)(eeprom[0x11] & 0xffff) << 12;
+ 	}
+ 	sysmon_envsys_register(sc->sc_sme);
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static void
+diff --git a/sys/dev/i2c/adm1021.c b/sys/dev/i2c/adm1021.c
+index ced37a1f..6a5b6d44 100644
+--- a/sys/dev/i2c/adm1021.c
++++ b/sys/dev/i2c/adm1021.c
+@@ -452,6 +452,9 @@ admtemp_attach(device_t parent, device_t self, void *aux)
+ 		sc->sc_sme = NULL;
+ 		return;
+ 	}
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ 
+diff --git a/sys/dev/i2c/dstemp.c b/sys/dev/i2c/dstemp.c
+index c7187d9e..d96e7dc0 100644
+--- a/sys/dev/i2c/dstemp.c
++++ b/sys/dev/i2c/dstemp.c
+@@ -131,6 +131,9 @@ dstemp_attach(device_t parent, device_t self, void *aux)
+ 	sysmon_envsys_sensor_attach(sc->sc_sme, &sc->sc_sensor_temp);
+ 
+ 	sysmon_envsys_register(sc->sc_sme);
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static void
+diff --git a/sys/dev/i2c/lm75.c b/sys/dev/i2c/lm75.c
+index 36639621..86b8fea0 100644
+--- a/sys/dev/i2c/lm75.c
++++ b/sys/dev/i2c/lm75.c
+@@ -310,6 +310,9 @@ lmtemp_attach(device_t parent, device_t self, void *aux)
+ 		aprint_error_dev(self, "unable to register with sysmon\n");
+ 		sysmon_envsys_destroy(sc->sc_sme);
+ 	}
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static int
+diff --git a/sys/dev/ic/z8530tty.c b/sys/dev/ic/z8530tty.c
+index 5e3726cd..7dcea427 100644
+--- a/sys/dev/ic/z8530tty.c
++++ b/sys/dev/ic/z8530tty.c
+@@ -463,6 +463,9 @@ zstty_attach(device_t parent, device_t self, void *aux)
+ 		zs_write_reg(cs, 9, resetbit);
+ 	zs_modem(zst, dtr_on);
+ 	mutex_spin_exit(&cs->cs_lock);
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ 
+diff --git a/sys/dev/pci/radeonfb.c b/sys/dev/pci/radeonfb.c
+index 2c1e47e0..7f20c5e1 100644
+--- a/sys/dev/pci/radeonfb.c
++++ b/sys/dev/pci/radeonfb.c
+@@ -131,6 +131,7 @@ static void radeonfb_init_screen(void *, struct vcons_screen *, int, long *);
+ static void radeonfb_pllwriteupdate(struct radeonfb_softc *, int);
+ static void radeonfb_pllwaitatomicread(struct radeonfb_softc *, int);
+ static void radeonfb_program_vclk(struct radeonfb_softc *, int, int, int);
++static bool radeonfb_resume(device_t, const pmf_qual_t *);
+ static void radeonfb_modeswitch(struct radeonfb_display *);
+ static void radeonfb_setcrtc(struct radeonfb_display *, int);
+ static void radeonfb_init_misc(struct radeonfb_softc *);
+@@ -1072,6 +1073,9 @@ radeonfb_attach(device_t parent, device_t dev, void *aux)
+ 		SET32(sc, RADEON_FP_GEN_CNTL, RADEON_FP_FPON);
+ 	}
+ 
++	if (!pmf_device_register(dev, NULL, radeonfb_resume))
++		aprint_error_dev(dev, "couldn't establish power handler\n");
++
+ 	pmf_event_register(dev, PMFE_DISPLAY_BRIGHTNESS_UP,
+ 	    radeonfb_brightness_up, TRUE);
+ 	pmf_event_register(dev, PMFE_DISPLAY_BRIGHTNESS_DOWN,
+@@ -4836,3 +4840,32 @@ radeonfb_brightness_down(device_t dev)
+ 	level = uimax(0, level - 5);
+ 	radeonfb_set_backlight(dp, level);
+ }
++
++/*
++ * XXX This does not set up the memory controller of the chip, which the
++ * firmware did at boot, so it is not enough if the chip has lost its power.
++ */
++static bool
++radeonfb_resume(device_t dev, const pmf_qual_t *qual)
++{
++	struct radeonfb_softc *sc = device_private(dev);
++	struct radeonfb_display *dp;
++	int i;
++
++	for (i = 0; i < sc->sc_ndisplays; i++) {
++		dp = &sc->sc_displays[i];
++
++		radeonfb_modeswitch(dp);
++		radeonfb_engine_init(dp);
++		radeonfb_init_palette(dp);
++		if (dp->rd_wsmode == WSDISPLAYIO_MODE_EMUL &&
++		    dp->rd_vd.active != NULL) {
++			glyphcache_wipe(&dp->rd_gc);
++			radeonfb_rectfill(dp, 0, 0, dp->rd_virtx,
++			    dp->rd_virty, dp->rd_bg);
++			vcons_redraw_screen(dp->rd_vd.active);
++		}
++		radeonfb_blank(dp, 0);
++	}
++	return true;
++}
+diff --git a/sys/dev/pci/svwsata.c b/sys/dev/pci/svwsata.c
+index 1ce597a5..560aac72 100644
+--- a/sys/dev/pci/svwsata.c
++++ b/sys/dev/pci/svwsata.c
+@@ -100,6 +100,9 @@ svwsata_attach(device_t parent, device_t self, void *aux)
+ 
+ 	pciide_common_attach(sc, pa,
+ 	    pciide_lookup_product(pa->pa_id, pciide_svwsata_products));
++
++	if (!pmf_device_register(self, NULL, NULL))
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ }
+ 
+ static void
+-- 
+2.54.0 (Apple Git-157)
+
