@@ -1,0 +1,27 @@
+From 726c2d5d65e3d9a09a1a1458c75bbebc8479da0e Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 13:02:39 +0900
+Subject: [PATCH] macppc: let POWERMAC_G5 attach both CPUs
+
+GENERIC has cpu*, too.  With cpu0 the second one is not even looked at when
+the kernel has MULTIPROCESSOR.
+---
+ sys/arch/macppc/conf/POWERMAC_G5 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sys/arch/macppc/conf/POWERMAC_G5 b/sys/arch/macppc/conf/POWERMAC_G5
+index a02d864..e26087c 100644
+--- a/sys/arch/macppc/conf/POWERMAC_G5
++++ b/sys/arch/macppc/conf/POWERMAC_G5
+@@ -125,7 +125,7 @@ options         NFS_BOOT_DHCP
+ 
+ mainbus* at root
+ 
+-cpu0 	at mainbus?
++cpu* 	at mainbus?
+ uni_n*	at mainbus?
+ memory* at mainbus?
+ spdmem* at memory? addr ?
+-- 
+2.54.0 (Apple Git-157)
+
