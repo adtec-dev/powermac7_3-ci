@@ -11,6 +11,12 @@ on:
       branch:
         description: the branch whose build of QEMU and OpenBIOS to boot
         default: main
+      openbios:
+        description: the run to take OpenBIOS from, if not the last good one
+        default: ''
+      netbsd:
+        description: the run to take the kernel from, if not the last good one
+        default: ''
   workflow_run:
     workflows: [build, netbsd]
     types: [completed]
@@ -42,6 +48,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       BUILD_BRANCH: ${{ inputs.branch || 'main' }}
+      OPENBIOS_RUN: ${{ inputs.openbios }}
+      NETBSD_RUN: ${{ inputs.netbsd }}
     steps:
       - uses: actions/checkout@v4
       - name: fetch the builds
@@ -59,6 +67,14 @@ jobs:
               echo "$w: run $id"
               gh run download $id -D in
           done
+          if [ -n "$OPENBIOS_RUN" ]; then
+              rm -r in/openbios
+              gh run download "$OPENBIOS_RUN" -n openbios -D in/openbios
+          fi
+          if [ -n "$NETBSD_RUN" ]; then
+              rm -r in/kernel
+              gh run download "$NETBSD_RUN" -n kernel -D in/kernel
+          fi
           echo ready=yes >> $GITHUB_OUTPUT
       - uses: actions/cache/restore@v4
         if: steps.fetch.outputs.ready == 'yes'

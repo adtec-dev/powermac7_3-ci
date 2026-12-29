@@ -1,0 +1,230 @@
+From a47ebc36e6aab991b58095fb13ed5b1de5d8f32a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:25:38 +0900
+Subject: [PATCH] ppc: stop a client of the Power Mac G5 that uses unclaimed
+ memory
+
+Memory without a translation was mapped 1:1 when a client touched it.
+The firmware of a real machine reports an invalid memory access, which is
+what happened to a boot loader that worked here.
+
+Claim the sections of an XCOFF program, so that it can run at all.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c      |  6 +++++
+ arch/ppc/qemu/kernel.h    |  3 +++
+ arch/ppc/qemu/ofmem.c     | 49 +++++++++++++++++++++++++++++++++++++-
+ include/drivers/drivers.h |  1 +
+ libopenbios/xcoff_load.c  | 50 +++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 108 insertions(+), 1 deletion(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index 65b4fa4..bfc0914 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -87,6 +87,11 @@ int is_oldworld(void)
+     return machine_id == ARCH_HEATHROW;
+ }
+ 
++int is_powermac7_3(void)
++{
++    return machine_id == ARCH_POWERMAC7_3;
++}
++
+ int is_newworld(void)
+ {
+     return (machine_id == ARCH_MAC99) ||
+@@ -1110,6 +1115,7 @@ arch_of_init(void)
+         ob_unin_init();
+         break;
+     case ARCH_POWERMAC7_3:
++        ofmem_set_strict_client(1);
+         set_two_address_cells();
+         macio_nvram_init("/", 0);
+         ob_pci_init_u3(&powermac7_3_agp, &known_arch[ARCH_POWERMAC7_3]);
+diff --git a/arch/ppc/qemu/kernel.h b/arch/ppc/qemu/kernel.h
+index 0ded835..7926cf0 100644
+--- a/arch/ppc/qemu/kernel.h
++++ b/arch/ppc/qemu/kernel.h
+@@ -38,5 +38,8 @@ extern int		get_bool_res( const char *str );
+ /* tree.c */
+ extern void		devtree_init( void );
+ 
++/* ofmem.c */
++extern void ofmem_set_strict_client(int strict);
++
+ 
+ #endif   /* __KERNEL_H__ */
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index aa3a542..93dfe3b 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -464,16 +464,61 @@ static void hash_page(unsigned long ea, phys_addr_t phys, ucell mode)
+         hash_page_32(ea, phys, mode);
+ }
+ 
++/* A client that uses memory nobody claimed runs on every other machine
++ * here, as what has no translation is mapped 1:1. The firmware of the
++ * Power Mac G5 maps claimed memory only, and stops the client.
++ */
++static int strict_client;
++static unsigned long bad_nip, bad_ea;
++
++void
++ofmem_set_strict_client(int strict)
++{
++    strict_client = strict;
++}
++
++static void
++client_access_error(void)
++{
++    printk("Invalid memory access at   %%SRR0: %08lx   %%DAR: %08lx\n",
++           bad_nip, bad_ea);
++    for (;;) {
++    }
++}
++
++/* The exceptions run in real mode, where the globals are not at their
++ * address and the console does not work: return to the report instead.
++ */
++static int
++check_client_access(unsigned long ea, unsigned long nip)
++{
++    ofmem_t *ofmem = ofmem_arch_get_private();
++    ucell mode;
++
++    if (!*(int *)global_ptr_real(&strict_client) ||
++        nip >= OF_CODE_START || ea >= ofmem->ramsize ||
++        ofmem_translate(ea, &mode) != -1)
++        return 0;
++
++    *(unsigned long *)global_ptr_real(&bad_nip) = nip;
++    *(unsigned long *)global_ptr_real(&bad_ea) = ea;
++    asm volatile("mtsrr0 %0" : : "r" (client_access_error));
++    return 1;
++}
++
+ void
+ dsi_exception(void)
+ {
+-    unsigned long dar, dsisr;
++    unsigned long dar, dsisr, nip;
+     ucell mode;
+     phys_addr_t phys;
+ 
+     asm volatile("mfdar %0" : "=r" (dar) : );
+     asm volatile("mfdsisr %0" : "=r" (dsisr) : );
++    asm volatile("mfsrr0 %0" : "=r" (nip) : );
+ 
++    if (check_client_access(dar, nip))
++        return;
+     phys = ea_to_phys(dar, &mode);
+     hash_page(dar, phys, mode);
+ }
+@@ -488,6 +533,8 @@ isi_exception(void)
+     asm volatile("mfsrr0 %0" : "=r" (nip) : );
+     asm volatile("mfsrr1 %0" : "=r" (srr1) : );
+ 
++    if (check_client_access(nip, nip))
++        return;
+     phys = ea_to_phys(nip, &mode);
+     hash_page(nip, phys, mode);
+ }
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index 8f59177..c5f0ba5 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -23,6 +23,7 @@ int ob_pci_init(void);
+ extern int is_apple(void);
+ extern int is_oldworld(void);
+ extern int is_newworld(void);
++extern int is_powermac7_3(void);
+ extern int has_pmu(void);
+ extern int has_adb(void);
+ #else
+diff --git a/libopenbios/xcoff_load.c b/libopenbios/xcoff_load.c
+index 108da5c..c66a048 100644
+--- a/libopenbios/xcoff_load.c
++++ b/libopenbios/xcoff_load.c
+@@ -17,12 +17,17 @@
+ #include "config.h"
+ #include "libopenbios/bindings.h"
+ #include "libopenbios/initprogram.h"
++#include "libopenbios/ofmem.h"
+ #include "libopenbios/xcoff_load.h"
+ #include "libc/diskio.h"
+ 
+ #include "arch/common/xcoff.h"
+ 
+ #ifdef CONFIG_PPC
++#include "drivers/drivers.h"
++
++#define LOAD_SIZE	0x800000	/* claimed at load-base by init.c */
++
+ extern void             flush_icache_range( char *start, char *stop );
+ #endif
+ 
+@@ -36,6 +41,45 @@ extern void             flush_icache_range( char *start, char *stop );
+     do { } while (0)
+ #endif
+ 
++#ifdef CONFIG_PPC
++/* The sections may share a page; what is claimed already stays so */
++static void
++claim_section(COFF_scnhdr_t *shdr)
++{
++	ucell start = shdr->s_vaddr & ~(PAGE_SIZE - 1);
++	ucell size = ((shdr->s_vaddr + shdr->s_size + PAGE_SIZE - 1) &
++	    ~(PAGE_SIZE - 1)) - start;
++
++	if (shdr->s_size == 0)
++		return;
++
++	ofmem_claim_phys(start, size, 0);
++	ofmem_claim_virt(start, size, 0);
++	ofmem_map(start, start, size, -1);
++}
++
++/* On a real Power Mac G5 the program has its sections, and what is left of
++ * the memory at load-base is not claimed any more.
++ */
++static void
++claim_program(ucell base, COFF_scnhdr_t *shdr, int n)
++{
++	if (!is_powermac7_3())
++		return;
++
++	ofmem_unmap(base, LOAD_SIZE);
++	ofmem_release_virt(base, LOAD_SIZE);
++	ofmem_release_phys(base, LOAD_SIZE);
++
++	for (; n > 0; n--, shdr++) {
++		if (strcmp(shdr->s_name, ".text") == 0 ||
++		    strcmp(shdr->s_name, ".data") == 0 ||
++		    strcmp(shdr->s_name, ".bss") == 0)
++			claim_section(shdr);
++	}
++}
++#endif
++
+ int 
+ is_xcoff(COFF_filehdr_t *fhdr)
+ {
+@@ -233,6 +277,12 @@ xcoff_init_program(void)
+ 	feval("load-state >ls.entry !");
+ 	feval("xcoff load-state >ls.file-type !");
+ 
++#ifdef CONFIG_PPC
++	/* Last, as the program can overlap the file it came from */
++	claim_program(pointer2cell(base), (COFF_scnhdr_t *)(base +
++	    sizeof(COFF_filehdr_t) + sizeof(COFF_aouthdr_t)), fhdr->f_nscns);
++#endif
++
+ 	arch_init_program();
+ 	
+ 	feval("-1 state-valid !");
+-- 
+2.54.0 (Apple Git-157)
+

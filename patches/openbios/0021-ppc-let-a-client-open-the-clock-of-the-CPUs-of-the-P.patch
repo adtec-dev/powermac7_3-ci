@@ -1,0 +1,49 @@
+From 8fc2b1179736d23ccaee20370a369b25ba16e0e1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 10:00:08 +0900
+Subject: [PATCH] ppc: let a client open the clock of the CPUs of the Power Mac
+ G5
+
+NetBSD opens the device whose "hwctrl-location" is "CPU CLOCK" and calls
+its "slew-high" before anything else it does with the machine.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/u3.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/u3.c b/drivers/u3.c
+index 1ccce7a..c67631e 100644
+--- a/drivers/u3.c
++++ b/drivers/u3.c
+@@ -365,6 +365,18 @@ u3_has_prop(const u3_node_t *node, const char *name)
+     return 0;
+ }
+ 
++/* The current node is the clock of the CPUs. They always run at the full
++ * speed in QEMU, so there is nothing to do for the client that asks for it.
++ */
++static void
++u3_add_clock_methods(void)
++{
++    feval(": open true ;");
++    feval(": close ;");
++    feval(": slew-high ;");
++    feval(": slew-low ;");
++}
++
+ /* "intc" is for the nodes that have interrupts */
+ void
+ u3_add_devices(const u3_node_t *node, phandle_t intc)
+@@ -374,6 +386,8 @@ u3_add_devices(const u3_node_t *node, phandle_t intc)
+ 
+         if (u3_has_prop(node, "interrupts"))
+             set_int_property(ph, "interrupt-parent", intc);
++        if (strcmp(node->name, "i2c-hwclock") == 0)
++            u3_add_clock_methods();
+         if (node->children) {
+             BIND_NODE_METHODS(ph, ob_u3);
+             u3_add_devices(node->children, intc);
+-- 
+2.54.0 (Apple Git-157)
+

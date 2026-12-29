@@ -1,0 +1,30 @@
+From 1bddd72fd78fad7a3c0cbc80c5d8c9f703ca2031 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:25:38 +0900
+Subject: [PATCH] ppc: leave r0 in SPRG0 on an exception, as Apple's firmware
+ does
+
+Open Firmware 5.1.8f7 has r0 in SPRG0 and r1 in SPRG1 after it stopped a
+client.  A kernel that counts on SPRG0 across a call of the client
+interface fails there, and did not here.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/start.S | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/ppc/qemu/start.S b/arch/ppc/qemu/start.S
+index 281a7a4..f5e55b2 100644
+--- a/arch/ppc/qemu/start.S
++++ b/arch/ppc/qemu/start.S
+@@ -43,6 +43,7 @@
+  */
+ 
+ #define EXCEPTION_PREAMBLE_TEMPLATE \
++	mtsprg0	r0 ;				/* as Apple's do; not used */ \
+ 	mtsprg1	r1 ;				/* scratch */ \
+ 	mfcr	r1 ; \
+ 	mtsprg2	r1 ;				/* scratch */ \
+-- 
+2.54.0 (Apple Git-157)
+
