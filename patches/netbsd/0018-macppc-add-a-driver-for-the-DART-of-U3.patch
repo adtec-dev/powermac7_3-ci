@@ -1,4 +1,4 @@
-From deacd19496971c7898189c915bc5b22566c81c3a Mon Sep 17 00:00:00 2001
+From 62f44cd22d85ebe82d5ac2bd17a408283f36365c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 13:09:15 +0900
 Subject: [PATCH 18/19] macppc: add a driver for the DART of U3
@@ -10,10 +10,10 @@ the devices a DMA tag that enters what they load into the table.
 ---
  sys/arch/macppc/conf/files.macppc     |   1 +
  sys/arch/macppc/include/pci_machdep.h |   1 +
- sys/arch/macppc/pci/dart.c            | 380 ++++++++++++++++++++++++++
+ sys/arch/macppc/pci/dart.c            | 387 ++++++++++++++++++++++++++
  sys/arch/macppc/pci/u3.c              |   3 +-
  sys/arch/macppc/pci/uninorth.c        |   4 +-
- 5 files changed, 387 insertions(+), 2 deletions(-)
+ 5 files changed, 394 insertions(+), 2 deletions(-)
  create mode 100644 sys/arch/macppc/pci/dart.c
 
 diff --git a/sys/arch/macppc/conf/files.macppc b/sys/arch/macppc/conf/files.macppc
@@ -42,10 +42,10 @@ index aa8a0d0..9e88a7f 100644
  
 diff --git a/sys/arch/macppc/pci/dart.c b/sys/arch/macppc/pci/dart.c
 new file mode 100644
-index 0000000..7d3545d
+index 0000000..c80e7f0
 --- /dev/null
 +++ b/sys/arch/macppc/pci/dart.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,387 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -97,6 +97,7 @@ index 0000000..7d3545d
 +#define _POWERPC_BUS_DMA_PRIVATE
 +
 +#include <sys/param.h>
++#include <sys/bitops.h>
 +#include <sys/bus.h>
 +#include <sys/cpu.h>
 +#include <sys/mutex.h>
@@ -128,6 +129,12 @@ index 0000000..7d3545d
 +#define	DART_WINDOW		0x80000000UL
 +#define	DART_NENTRIES		(DART_WINDOW >> DART_PAGE_SHIFT)
 +#define	DART_TABLE_SIZE		(DART_NENTRIES * sizeof(uint32_t))
++
++/*
++ * Only addresses from the lower half are given out.  AirPort Extreme has 30
++ * bits for one, and 1GB is far more than is ever loaded at a time.
++ */
++#define	DART_DVA_END		0x40000000UL
 +
 +struct dart_softc {
 +	volatile uint32_t *sc_cntl;
@@ -404,9 +411,9 @@ index 0000000..7d3545d
 +		panic("%s: unexpected reg property", __func__);
 +
 +	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_VM);
-+	/* neither address 0 nor, for the prefetches, the last page */
++	/* some devices take address 0 for none */
 +	sc->sc_dvamap = vmem_create("dart", DART_PAGE_SIZE,
-+	    DART_WINDOW - 2 * DART_PAGE_SIZE, DART_PAGE_SIZE, NULL, NULL,
++	    DART_DVA_END - DART_PAGE_SIZE, DART_PAGE_SIZE, NULL, NULL,
 +	    NULL, 0, VM_SLEEP, IPL_VM);
 +	table = dart_make_table(sc);
 +

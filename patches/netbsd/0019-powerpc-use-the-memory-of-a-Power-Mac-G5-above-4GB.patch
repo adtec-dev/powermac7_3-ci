@@ -1,4 +1,4 @@
-From 18c6f58fdce3f05fa50a5472f4023ce1362284d3 Mon Sep 17 00:00:00 2001
+From 52963a91d7f5fc33e3bf39ec6404c05d8bb6cb31 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 13:09:15 +0900
 Subject: [PATCH 19/19] powerpc: use the memory of a Power Mac G5 above 4GB
