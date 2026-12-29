@@ -1,0 +1,540 @@
+From f99faf40d5512d558cea668cd1644f659fde86ef Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 13:09:15 +0900
+Subject: [PATCH 17/19] macppc: use bus_dma for DBDMA, kauai and snapper
+
+They gave the device the physical address of a buffer, which only works
+as long as the address on the bus is the same.  With the DART of a G5 in
+between it is not.
+
+dbdma_alloc() now keeps the DMA map of what it hands out, so that
+dbdma_start() and the new dbdma_vtobus() can look up the address.  The
+devices of mac-io are not given a tag, so there is a variable for it.
+---
+ sys/arch/macppc/dev/dbdma.c           | 137 +++++++++++++++++++-------
+ sys/arch/macppc/dev/dbdma.h           |   1 +
+ sys/arch/macppc/dev/kauai.c           |  71 +++++++------
+ sys/arch/macppc/dev/snapper.c         |  60 ++++++++---
+ sys/arch/macppc/include/pci_machdep.h |   1 +
+ sys/arch/macppc/pci/pci_machdep.c     |   2 +
+ 6 files changed, 188 insertions(+), 84 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/dbdma.c b/sys/arch/macppc/dev/dbdma.c
+index c71080f..5e9eb3b 100644
+--- a/sys/arch/macppc/dev/dbdma.c
++++ b/sys/arch/macppc/dev/dbdma.c
+@@ -26,30 +26,47 @@
+ __KERNEL_RCSID(0, "$NetBSD: dbdma.c,v 1.12 2016/07/15 21:08:27 macallan Exp $");
+ 
+ #include <sys/param.h>
++#include <sys/bus.h>
+ #include <sys/kmem.h>
++#include <sys/mutex.h>
++#include <sys/once.h>
++#include <sys/queue.h>
+ #include <sys/systm.h>
+ 
+ #include <prop/proplib.h>
+ 
+-#include <uvm/uvm.h>
++#include <uvm/uvm_extern.h>
++
++#include <dev/pci/pcivar.h>
+ 
+ #include <machine/autoconf.h>
+ #include <machine/pio.h>
+ #include <macppc/dev/dbdma.h>
+ 
++struct dbdma_area {
++	LIST_ENTRY(dbdma_area) da_next;
++	vaddr_t da_va;
++	bus_size_t da_size;
++	bus_dma_segment_t da_seg;
++	bus_dmamap_t da_map;
++};
++
++static LIST_HEAD(, dbdma_area) dbdma_areas = LIST_HEAD_INITIALIZER(dbdma_areas);
++static kmutex_t dbdma_lock;
++
+ dbdma_command_t	*dbdma_alloc_commands = NULL;
+ 
+ void
+ dbdma_start(dbdma_regmap_t *dmap, dbdma_command_t *commands)
+ {
+-	paddr_t addr = vtophys((vaddr_t)commands);
++	bus_addr_t addr = dbdma_vtobus(commands);
+ 
+ 	if (addr & 0xf)
+ 		panic("dbdma_start command structure not 16-byte aligned "
+-		    "%p %#" PRIxPADDR, commands, addr);
++		    "%p %#" PRIxBUSADDR, commands, addr);
+ 	if (addr > 0xffffffff)
+ 		panic("dbdma_start command structure above 4GB "
+-		    "%p %#" PRIxPADDR, commands, addr);
++		    "%p %#" PRIxBUSADDR, commands, addr);
+ 
+ 	dmap->d_intselect = 0xff;  /* Endian magic - clear out interrupts */
+ 	DBDMA_ST4_ENDIAN(&dmap->d_control, 
+@@ -118,49 +135,95 @@ dbdma_pause(dbdma_regmap_t *dmap)
+ 		;
+ }
+ 
++/*
++ * The commands are read by the device, so they need an address on its bus,
++ * which is not the physical one when a DART is in between.
++ */
++bus_addr_t
++dbdma_vtobus(const void *ptr)
++{
++	const vaddr_t va = (vaddr_t)ptr;
++	struct dbdma_area *da;
++	bus_addr_t addr = 0;
++
++	mutex_enter(&dbdma_lock);
++	LIST_FOREACH(da, &dbdma_areas, da_next) {
++		if (va >= da->da_va && va - da->da_va < da->da_size) {
++			addr = da->da_map->dm_segs[0].ds_addr +
++			    (va - da->da_va);
++			break;
++		}
++	}
++	mutex_exit(&dbdma_lock);
++	if (da == NULL)
++		panic("%s: %p is not from dbdma_alloc()", __func__, ptr);
++	return addr;
++}
++
++static int
++dbdma_init(void)
++{
++
++	mutex_init(&dbdma_lock, MUTEX_DEFAULT, IPL_HIGH);
++	return 0;
++}
++
+ dbdma_command_t	*
+ dbdma_alloc(int size, void **fp)
+ {
+-	/*
+-	 * dbdma_start() loads only CommandPtrLo, so the commands must be
+-	 * physically contiguous below 4GB, which kmem_alloc() does not
+-	 * promise on a G5 with more memory than that.
+-	 */
+-	vsize_t len = round_page(size);
+-	struct pglist mlist;
+-	struct vm_page *pg;
+-	vaddr_t va, v;
+-
+-	if (uvm_pglistalloc(len, 0, 0xffffffff, PAGE_SIZE, 0, &mlist, 1, 1))
+-		panic("dbdma_alloc: no memory below 4GB for %d bytes", size);
+-	va = uvm_km_alloc(kernel_map, len, 0, UVM_KMF_VAONLY | UVM_KMF_WAITVA);
+-	v = va;
+-	TAILQ_FOREACH(pg, &mlist, pageq.queue) {
+-		pmap_kenter_pa(v, VM_PAGE_TO_PHYS(pg),
+-		    VM_PROT_READ | VM_PROT_WRITE, 0);
+-		v += PAGE_SIZE;
+-	}
+-	pmap_update(pmap_kernel());
++	static ONCE_DECL(control);
++	const bus_dma_tag_t t = macppc_pci_dmat;
++	struct dbdma_area *da;
++	void *kva;
++	int nsegs;
++
++	RUN_ONCE(&control, dbdma_init);
++
++	da = kmem_zalloc(sizeof(*da), KM_SLEEP);
++	da->da_size = round_page(size);
++	if (bus_dmamem_alloc(t, da->da_size, PAGE_SIZE, 0, &da->da_seg, 1,
++	    &nsegs, BUS_DMA_WAITOK) != 0 ||
++	    bus_dmamem_map(t, &da->da_seg, nsegs, da->da_size, &kva,
++	    BUS_DMA_WAITOK | BUS_DMA_COHERENT) != 0 ||
++	    bus_dmamap_create(t, da->da_size, 1, da->da_size, 0,
++	    BUS_DMA_WAITOK, &da->da_map) != 0 ||
++	    bus_dmamap_load(t, da->da_map, kva, da->da_size, NULL,
++	    BUS_DMA_WAITOK) != 0)
++		panic("%s: no memory for %d bytes", __func__, size);
++	da->da_va = (vaddr_t)kva;
++	memset(kva, 0, da->da_size);
++
++	mutex_enter(&dbdma_lock);
++	LIST_INSERT_HEAD(&dbdma_areas, da, da_next);
++	mutex_exit(&dbdma_lock);
++
+ 	if (fp != NULL) {
+-		*fp = (void *)va;
++		*fp = kva;
+ 	}
+ 
+-	return (dbdma_command_t *)va;
++	return kva;
+ }
+ 
+ void
+ dbdma_free(void *ptr, int size)
+ {
+-	vsize_t len = round_page(size);
+-	vaddr_t va = (vaddr_t)ptr, v;
+-	paddr_t pa;
+-
+-	for (v = va; v < va + len; v += PAGE_SIZE) {
+-		if (!pmap_extract(pmap_kernel(), v, &pa))
+-			panic("dbdma_free: %#" PRIxVADDR " not mapped", v);
+-		pmap_kremove(v, PAGE_SIZE);
+-		uvm_pagefree(PHYS_TO_VM_PAGE(pa));
++	const bus_dma_tag_t t = macppc_pci_dmat;
++	struct dbdma_area *da;
++
++	mutex_enter(&dbdma_lock);
++	LIST_FOREACH(da, &dbdma_areas, da_next) {
++		if (da->da_va == (vaddr_t)ptr) {
++			LIST_REMOVE(da, da_next);
++			break;
++		}
+ 	}
+-	pmap_update(pmap_kernel());
+-	uvm_km_free(kernel_map, va, len, UVM_KMF_VAONLY);
++	mutex_exit(&dbdma_lock);
++	if (da == NULL)
++		panic("%s: %p is not from dbdma_alloc()", __func__, ptr);
++
++	bus_dmamap_unload(t, da->da_map);
++	bus_dmamap_destroy(t, da->da_map);
++	bus_dmamem_unmap(t, ptr, da->da_size);
++	bus_dmamem_free(t, &da->da_seg, 1);
++	kmem_free(da, sizeof(*da));
+ }
+diff --git a/sys/arch/macppc/dev/dbdma.h b/sys/arch/macppc/dev/dbdma.h
+index b4c3dd3..27bc421 100644
+--- a/sys/arch/macppc/dev/dbdma.h
++++ b/sys/arch/macppc/dev/dbdma.h
+@@ -168,5 +168,6 @@ void	dbdma_pause(dbdma_regmap_t *channel);
+ 
+ dbdma_command_t	*dbdma_alloc(int, void **);	/* Allocate command structures */
+ void	dbdma_free(void *, int);
++bus_addr_t dbdma_vtobus(const void *);		/* for branches */
+ 
+ #endif /* !defined(_POWERMAC_DBDMA_H_) */
+diff --git a/sys/arch/macppc/dev/kauai.c b/sys/arch/macppc/dev/kauai.c
+index 9d181d8..9b224f1 100644
+--- a/sys/arch/macppc/dev/kauai.c
++++ b/sys/arch/macppc/dev/kauai.c
+@@ -54,6 +54,9 @@ __KERNEL_RCSID(0, "$NetBSD: kauai.c,v 1.42 2023/12/20 15:29:04 thorpej Exp $");
+ #define WDC_AUXREG_OFFSET	0x16
+ #define WDC_AUXREG_NPORTS	1
+ 
++/* one more for a transfer that does not start on a page */
++#define KAUAI_DMA_SEGS	(MAXPHYS / PAGE_SIZE + 1)
++
+ #define PIO_CONFIG_REG	0x200	/* PIO and DMA access timing */
+ #define DMA_CONFIG_REG	0x210	/* UDMA access timing */
+ 
+@@ -64,6 +67,9 @@ struct kauai_softc {
+ 	struct wdc_regs sc_wdc_regs;
+ 	dbdma_regmap_t *sc_dmareg;
+ 	dbdma_command_t	*sc_dmacmd;
++	bus_dma_tag_t sc_dmat;
++	bus_dmamap_t sc_dmamap;
++	int sc_dmaflags;
+ 	u_int sc_piotiming_r[2];
+ 	u_int sc_piotiming_w[2];
+ 	u_int sc_dmatiming_r[2];
+@@ -116,7 +122,9 @@ kauai_attach(device_t parent, device_t self, void *aux)
+ 
+ 	sc->sc_wdcdev.sc_atac.atac_dev = self;
+ 
+-	sc->sc_dmacmd = dbdma_alloc(sizeof(dbdma_command_t) * 20, NULL);
++	/* and one to stop */
++	sc->sc_dmacmd = dbdma_alloc(sizeof(dbdma_command_t) *
++	    (KAUAI_DMA_SEGS + 1), NULL);
+ 	node = pcidev_to_ofdev(pa->pa_pc, pa->pa_tag);
+ 	if (node == 0) {
+ 		aprint_error(": cannot find kauai node\n");
+@@ -168,6 +176,13 @@ kauai_attach(device_t parent, device_t self, void *aux)
+ 
+ 	wdr->cmd_iot = wdr->ctl_iot = pa->pa_memt;
+ 
++	sc->sc_dmat = pa->pa_dmat;
++	if (bus_dmamap_create(sc->sc_dmat, MAXPHYS, KAUAI_DMA_SEGS, PAGE_SIZE,
++	    0, BUS_DMA_WAITOK, &sc->sc_dmamap) != 0) {
++		aprint_error_dev(self, "couldn't create DMA map\n");
++		return;
++	}
++
+ 	if (bus_space_map(wdr->cmd_iot, regbase, WDC_REG_NPORTS << 4, 0,
+ 	    &wdr->cmd_baseioh) ||
+ 	    bus_space_subregion(wdr->cmd_iot, wdr->cmd_baseioh,
+@@ -306,46 +321,33 @@ kauai_dma_init(void *v, int channel, int drive, void *databuf,
+ 	dbdma_command_t *cmdp = sc->sc_dmacmd;
+ 	struct ata_channel *chp = &sc->sc_channel;
+ 	struct wdc_regs *wdr = CHAN_TO_WDC_REGS(chp);
+-	vaddr_t va = (vaddr_t)databuf;
++	bus_dmamap_t map = sc->sc_dmamap;
+ 	int read = flags & WDC_DMA_READ;
+-	int cmd = read ? DBDMA_CMD_IN_MORE : DBDMA_CMD_OUT_MORE;
+-	u_int offset;
++	int cmd, error, i;
++
++	error = bus_dmamap_load(sc->sc_dmat, map, databuf, datalen, NULL,
++	    BUS_DMA_NOWAIT | (read ? BUS_DMA_READ : BUS_DMA_WRITE));
++	if (error)
++		return error;
++	bus_dmamap_sync(sc->sc_dmat, map, 0, map->dm_mapsize,
++	    read ? BUS_DMASYNC_PREREAD : BUS_DMASYNC_PREWRITE);
++	sc->sc_dmaflags = flags;
+ 
+ 	bus_space_write_4(wdr->cmd_iot, wdr->cmd_baseioh, DMA_CONFIG_REG,
+ 	    read ? sc->sc_dmatiming_r[drive] : sc->sc_dmatiming_w[drive]);
+ 	bus_space_read_4(wdr->cmd_iot, wdr->cmd_baseioh, DMA_CONFIG_REG);
+ 
+-	offset = va & PGOFSET;
+-
+-	/* if va is not page-aligned, setup the first page */
+-	if (offset != 0) {
+-		int rest = PAGE_SIZE - offset;	/* the rest of the page */
+-
+-		if (datalen > rest) {		/* if continues to next page */
+-			DBDMA_BUILD(cmdp, cmd, 0, rest, vtophys(va),
+-				DBDMA_INT_NEVER, DBDMA_WAIT_NEVER,
+-				DBDMA_BRANCH_NEVER);
+-			datalen -= rest;
+-			va += rest;
+-			cmdp++;
+-		}
+-	}
+-
+-	/* now va is page-aligned */
+-	while (datalen > PAGE_SIZE) {
+-		DBDMA_BUILD(cmdp, cmd, 0, PAGE_SIZE, vtophys(va),
++	for (i = 0; i < map->dm_nsegs; i++) {
++		if (i < map->dm_nsegs - 1)
++			cmd = read ? DBDMA_CMD_IN_MORE : DBDMA_CMD_OUT_MORE;
++		else
++			cmd = read ? DBDMA_CMD_IN_LAST : DBDMA_CMD_OUT_LAST;
++		DBDMA_BUILD(cmdp, cmd, 0, map->dm_segs[i].ds_len,
++			map->dm_segs[i].ds_addr,
+ 			DBDMA_INT_NEVER, DBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);
+-		datalen -= PAGE_SIZE;
+-		va += PAGE_SIZE;
+ 		cmdp++;
+ 	}
+ 
+-	/* the last page (datalen <= PAGE_SIZE here) */
+-	cmd = read ? DBDMA_CMD_IN_LAST : DBDMA_CMD_OUT_LAST;
+-	DBDMA_BUILD(cmdp, cmd, 0, datalen, vtophys(va),
+-		DBDMA_INT_NEVER, DBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);
+-	cmdp++;
+-
+ 	DBDMA_BUILD(cmdp, DBDMA_CMD_STOP, 0, 0, 0,
+ 		DBDMA_INT_NEVER, DBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);
+ 
+@@ -364,7 +366,14 @@ int
+ kauai_dma_finish(void *v, int channel, int drive, int read)
+ {
+ 	struct kauai_softc *sc = v;
++	bus_dmamap_t map = sc->sc_dmamap;
+ 
+ 	dbdma_stop(sc->sc_dmareg);
++	if (map->dm_mapsize != 0) {
++		bus_dmamap_sync(sc->sc_dmat, map, 0, map->dm_mapsize,
++		    (sc->sc_dmaflags & WDC_DMA_READ) ?
++		    BUS_DMASYNC_POSTREAD : BUS_DMASYNC_POSTWRITE);
++		bus_dmamap_unload(sc->sc_dmat, map);
++	}
+ 	return 0;
+ }
+diff --git a/sys/arch/macppc/dev/snapper.c b/sys/arch/macppc/dev/snapper.c
+index 2475f2f..69cf17b 100644
+--- a/sys/arch/macppc/dev/snapper.c
++++ b/sys/arch/macppc/dev/snapper.c
+@@ -47,6 +47,7 @@ __KERNEL_RCSID(0, "$NetBSD: snapper.c,v 1.70 2025/09/08 08:06:19 macallan Exp $"
+ #include <macppc/dev/dbdma.h>
+ 
+ #include <uvm/uvm_extern.h>
++#include <dev/pci/pcivar.h>
+ #include <dev/i2c/i2cvar.h>
+ #include <dev/onewire/onewirevar.h>
+ 
+@@ -116,6 +117,9 @@ struct snapper_softc {
+ 	unsigned char	dbdma_cmdspace[sizeof(struct dbdma_command) * 40 + 15];
+ 	struct dbdma_command *sc_odmacmd;
+ 	struct dbdma_command *sc_idmacmd;
++	bus_dma_tag_t sc_dmat;
++	bus_dmamap_t sc_odmamap;
++	bus_dmamap_t sc_idmamap;
+ 
+ 	kmutex_t sc_lock;
+ 	kmutex_t sc_intr_lock;
+@@ -698,6 +702,16 @@ snapper_attach(device_t parent, device_t self, void *aux)
+ 	sc->sc_idmacmd = dbdma_alloc((SNAPPER_MAXPAGES + 4) * 
+ 				     sizeof(struct dbdma_command), NULL);
+ 
++	/* a segment for each command */
++	sc->sc_dmat = macppc_pci_dmat;
++	if (bus_dmamap_create(sc->sc_dmat, SNAPPER_MAXPAGES * NBPG,
++	    SNAPPER_MAXPAGES, NBPG, 0, BUS_DMA_WAITOK, &sc->sc_odmamap) != 0 ||
++	    bus_dmamap_create(sc->sc_dmat, SNAPPER_MAXPAGES * NBPG,
++	    SNAPPER_MAXPAGES, NBPG, 0, BUS_DMA_WAITOK, &sc->sc_idmamap) != 0) {
++		aprint_error(": couldn't create DMA maps\n");
++		return;
++	}
++
+ 	sc->sc_baseaddr = ca->ca_baseaddr;
+ 
+ 	OF_getprop(soundbus, "reg", reg, sizeof reg);
+@@ -996,6 +1010,7 @@ snapper_halt_output(void *h)
+ 	sc = h;
+ 	dbdma_stop(sc->sc_odma);
+ 	dbdma_reset(sc->sc_odma);
++	bus_dmamap_unload(sc->sc_dmat, sc->sc_odmamap);
+ 	sc->sc_ointr = NULL;
+ 	sc->sc_rval = 0;
+ 	return 0;
+@@ -1009,6 +1024,7 @@ snapper_halt_input(void *h)
+ 	sc = h;
+ 	dbdma_stop(sc->sc_idma);
+ 	dbdma_reset(sc->sc_idma);
++	bus_dmamap_unload(sc->sc_dmat, sc->sc_idmamap);
+ 	sc->sc_iintr = NULL;
+ 	sc->sc_rval = 0;
+ 	return 0;
+@@ -1372,13 +1388,14 @@ snapper_trigger_output(void *h, void *start, void *end, int bsize,
+ {
+ 	struct snapper_softc *sc;
+ 	struct dbdma_command *cmd;
+-	vaddr_t va;
+-	int i, len, intmode;
++	bus_dmamap_t map;
++	int i, len, intmode, error;
+ 
+ 	DPRINTF("trigger_output %p %p 0x%x\n", start, end, bsize);
+ 	sc = h;
+ 
+ 	cmd = sc->sc_odmacmd;
++	map = sc->sc_odmamap;
+ 	sc->sc_ointr = intr;
+ 	sc->sc_oarg = arg;
+ 	sc->sc_opages = ((char *)end - (char *)start) / NBPG;
+@@ -1388,9 +1405,14 @@ snapper_trigger_output(void *h, void *start, void *end, int bsize,
+ 		panic("snapper_trigger_output");
+ #endif
+ 
+-	va = (vaddr_t)start;
++	error = bus_dmamap_load(sc->sc_dmat, map, start,
++	    sc->sc_opages * NBPG, NULL, BUS_DMA_NOWAIT | BUS_DMA_WRITE);
++	if (error)
++		return error;
++	KASSERT(map->dm_nsegs == sc->sc_opages);
++
+ 	len = 0;
+-	for (i = sc->sc_opages; i > 0; i--) {
++	for (i = 0; i < sc->sc_opages; i++) {
+ 		len += NBPG;
+ 		if (len < bsize)
+ 			intmode = 0;
+@@ -1399,17 +1421,17 @@ snapper_trigger_output(void *h, void *start, void *end, int bsize,
+ 			intmode = DBDMA_INT_ALWAYS;
+ 		}
+ 
+-		DBDMA_BUILD(cmd, DBDMA_CMD_OUT_MORE, 0, NBPG, vtophys(va),
++		DBDMA_BUILD(cmd, DBDMA_CMD_OUT_MORE, 0, NBPG,
++		    map->dm_segs[i].ds_addr,
+ 		    intmode, DBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);
+ 		cmd++;
+-		va += NBPG;
+ 	}
+ 
+ 	DBDMA_BUILD(cmd, DBDMA_CMD_NOP, 0, 0,
+-	    0/*vtophys((vaddr_t)sc->sc_odmacmd)*/, 0, DBDMA_WAIT_NEVER,
++	    0/*filled in below*/, 0, DBDMA_WAIT_NEVER,
+ 	    DBDMA_BRANCH_ALWAYS);
+ 
+-	out32rb(&cmd->d_cmddep, vtophys((vaddr_t)sc->sc_odmacmd));
++	out32rb(&cmd->d_cmddep, dbdma_vtobus(sc->sc_odmacmd));
+ 
+ 	dbdma_start(sc->sc_odma, sc->sc_odmacmd);
+ 
+@@ -1423,13 +1445,14 @@ snapper_trigger_input(void *h, void *start, void *end, int bsize,
+ {
+ 	struct snapper_softc *sc;
+ 	struct dbdma_command *cmd;
+-	vaddr_t va;
+-	int i, len, intmode;
++	bus_dmamap_t map;
++	int i, len, intmode, error;
+ 
+ 	DPRINTF("trigger_input %p %p 0x%x\n", start, end, bsize);
+ 	sc = h;
+ 
+ 	cmd = sc->sc_idmacmd;
++	map = sc->sc_idmamap;
+ 	sc->sc_iintr = intr;
+ 	sc->sc_iarg = arg;
+ 	sc->sc_ipages = ((char *)end - (char *)start) / NBPG;
+@@ -1439,9 +1462,14 @@ snapper_trigger_input(void *h, void *start, void *end, int bsize,
+ 		panic("snapper_trigger_input");
+ #endif
+ 
+-	va = (vaddr_t)start;
++	error = bus_dmamap_load(sc->sc_dmat, map, start,
++	    sc->sc_ipages * NBPG, NULL, BUS_DMA_NOWAIT | BUS_DMA_READ);
++	if (error)
++		return error;
++	KASSERT(map->dm_nsegs == sc->sc_ipages);
++
+ 	len = 0;
+-	for (i = sc->sc_ipages; i > 0; i--) {
++	for (i = 0; i < sc->sc_ipages; i++) {
+ 		len += NBPG;
+ 		if (len < bsize)
+ 			intmode = 0;
+@@ -1450,17 +1478,17 @@ snapper_trigger_input(void *h, void *start, void *end, int bsize,
+ 			intmode = DBDMA_INT_ALWAYS;
+ 		}
+ 
+-		DBDMA_BUILD(cmd, DBDMA_CMD_IN_MORE, 0, NBPG, vtophys(va),
++		DBDMA_BUILD(cmd, DBDMA_CMD_IN_MORE, 0, NBPG,
++		    map->dm_segs[i].ds_addr,
+ 		    intmode, DBDMA_WAIT_NEVER, DBDMA_BRANCH_NEVER);
+ 		cmd++;
+-		va += NBPG;
+ 	}
+ 
+ 	DBDMA_BUILD(cmd, DBDMA_CMD_NOP, 0, 0,
+-	    0/*vtophys((vaddr_t)sc->sc_odmacmd)*/, 0, DBDMA_WAIT_NEVER,
++	    0/*filled in below*/, 0, DBDMA_WAIT_NEVER,
+ 	    DBDMA_BRANCH_ALWAYS);
+ 
+-	out32rb(&cmd->d_cmddep, vtophys((vaddr_t)sc->sc_idmacmd));
++	out32rb(&cmd->d_cmddep, dbdma_vtobus(sc->sc_idmacmd));
+ 
+ 	dbdma_start(sc->sc_idma, sc->sc_idmacmd);
+ 
+diff --git a/sys/arch/macppc/include/pci_machdep.h b/sys/arch/macppc/include/pci_machdep.h
+index baa0129..aa8a0d0 100644
+--- a/sys/arch/macppc/include/pci_machdep.h
++++ b/sys/arch/macppc/include/pci_machdep.h
+@@ -38,6 +38,7 @@
+ #ifdef _KERNEL
+ 
+ extern struct powerpc_bus_dma_tag pci_bus_dma_tag;
++extern bus_dma_tag_t macppc_pci_dmat;	/* for a device on any bridge */
+ 
+ /*
+  * Functions provided to machine-independent PCI code.
+diff --git a/sys/arch/macppc/pci/pci_machdep.c b/sys/arch/macppc/pci/pci_machdep.c
+index cd1f1b2..754d6a9 100644
+--- a/sys/arch/macppc/pci/pci_machdep.c
++++ b/sys/arch/macppc/pci/pci_machdep.c
+@@ -68,6 +68,8 @@ __KERNEL_RCSID(0, "$NetBSD: pci_machdep.c,v 1.44 2025/08/11 09:31:33 macallan Ex
+ 
+ #include "opt_macppc.h"
+ 
++bus_dma_tag_t macppc_pci_dmat = &pci_bus_dma_tag;
++
+ static void fixpci(int, pci_chipset_tag_t);
+ static int find_node_intr(int, u_int32_t *, u_int32_t *);
+ static void fix_cardbus_bridge(int, pci_chipset_tag_t, pcitag_t);
+-- 
+2.54.0 (Apple Git-157)
+
