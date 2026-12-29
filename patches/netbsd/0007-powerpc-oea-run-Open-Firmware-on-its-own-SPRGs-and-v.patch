@@ -1,0 +1,259 @@
+From 214ed76f4dad8a323fc773b7e18b2cfc90791e29 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:24:31 +0900
+Subject: [PATCH] powerpc/oea: run Open Firmware on its own SPRGs and vectors
+
+The trampoline ran the firmware on the kernel's SPRG0-3 and took SPRG0
+for cpu_info when it came back.  Open Firmware 5.1.8f7 of a PowerMac7,3
+faults in its own pages during a call, and its handlers keep r0 in SPRG0,
+so the kernel went on with a wild cpu_info pointer and stopped after the
+first character it had printed.
+
+Remember the SPRGs we were entered with and give them back for the call,
+and restore SPRG0 after it.
+
+After oea_init() those faults came to the kernel, which cannot serve them
+before restore_ofmap().  On LP64, exchange the vectors as well until then.
+---
+ sys/arch/powerpc/oea/ofw_subr.S       | 126 +++++++++++++++++++++++++-
+ sys/arch/powerpc/oea/ofwoea_machdep.c |  21 ++++-
+ 2 files changed, 145 insertions(+), 2 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/ofw_subr.S b/sys/arch/powerpc/oea/ofw_subr.S
+index 7346824..878a703 100644
+--- a/sys/arch/powerpc/oea/ofw_subr.S
++++ b/sys/arch/powerpc/oea/ofw_subr.S
+@@ -57,6 +57,20 @@
+ 	.globl	ofwmsr
+ 	.comm	ofwmsr,SZREG,SZREG
+ 
++	/* SPRG0-3 used in OpenFirmware */
++	.lcomm	ofwsprg,4*SZREG,SZREG
++
++	/*
++	 * Whose exception vectors OpenFirmware runs on: 1 its own, which
++	 * are in place, 2 its own, which are in ofwvec, 0 the kernel's.
++	 */
++	.globl	ofwvectors
++	.comm	ofwvectors,4,4
++#ifdef _LP64
++#define	OFW_VECSIZE	0x3000		/* EXC_LAST + 0x100 */
++	.lcomm	ofwvec,OFW_VECSIZE,8
++#endif
++
+ #ifdef FIRMWORKSBUGS
+ 	.lcomm	ofwreal_incharge,4,4
+ #endif
+@@ -84,10 +98,11 @@
+ #ifdef _LP64
+ #define	OFW_LR		16
+ #define	OFW_FRAME	112
+-#define	OFW_TFRAME	288
++#define	OFW_TFRAME	304
+ #define	OFW_TMSR	112
+ #define	OFW_TSDR1	120
+ #define	OFW_TGPR	128	/* r2, r13-r31: 20 doublewords */
++#define	OFW_TSPRG0	288
+ #define	OFW_STKTOP	48
+ #else
+ #define	OFW_LR		4
+@@ -95,6 +110,7 @@
+ #define	OFW_TFRAME	48
+ #define	OFW_TMSR	8
+ #define	OFW_TSDR1	12
++#define	OFW_TSPRG0	16
+ #define	OFW_STKTOP	16
+ #endif
+ 
+@@ -132,6 +148,21 @@ ENTRY_NOPROFILE(ofwinit)
+ 	lis	%r9,ofwmsr@ha
+ 	stptr	%r0,ofwmsr@l(%r9)
+ 
++	/* And its SPRGs.  Its vectors are in place until oea_init(). */
++	lis	%r9,ofwsprg@ha
++	addi	%r9,%r9,ofwsprg@l
++	mfsprg0	%r0
++	stptr	%r0,0(%r9)
++	mfsprg1	%r0
++	stptr	%r0,SZREG(%r9)
++	mfsprg2	%r0
++	stptr	%r0,2*SZREG(%r9)
++	mfsprg3	%r0
++	stptr	%r0,3*SZREG(%r9)
++	li	%r0,1
++	lis	%r9,ofwvectors@ha
++	stw	%r0,ofwvectors@l(%r9)
++
+ 	lis	%r8,OF_buffer@ha
+ 	addi	%r8,%r8,OF_buffer@l
+ 	lis	%r9,_C_LABEL(OF_buf)@ha
+@@ -183,6 +214,59 @@ ENTRY_NOPROFILE(ofwinit)
+ 
+ 	blr
+ 
++#ifdef _LP64
++/*
++ * Keep OpenFirmware's vectors before oea_init() puts the kernel's in
++ * their place.  Called with the MMU off.
++ */
++ENTRY_NOPROFILE(ofwvec_save)
++	lis	%r4,ofwvec@ha
++	addi	%r4,%r4,ofwvec@l
++	li	%r5,0
++	li	%r6,OFW_VECSIZE/8
++	mtctr	%r6
++1:	ld	%r7,0(%r5)
++	std	%r7,0(%r4)
++	addi	%r5,%r5,8
++	addi	%r4,%r4,8
++	bdnz	1b
++	blr
++
++/*
++ * Exchange the vectors in place with those in ofwvec, with the MMU off.
++ * Uses r4-r8 and CTR.
++ */
++ofwvec_swap:
++	lis	%r4,ofwvec@ha
++	addi	%r4,%r4,ofwvec@l
++	li	%r5,0
++	li	%r6,OFW_VECSIZE/8
++	mtctr	%r6
++1:	ld	%r7,0(%r5)
++	ld	%r8,0(%r4)
++	std	%r8,0(%r5)
++	std	%r7,0(%r4)
++	addi	%r5,%r5,8
++	addi	%r4,%r4,8
++	bdnz	1b
++
++	li	%r5,0
++	li	%r6,OFW_VECSIZE/32
++	mtctr	%r6
++1:	dcbst	0,%r5
++	addi	%r5,%r5,32
++	bdnz	1b
++	sync
++	li	%r5,0
++	mtctr	%r6
++1:	icbi	0,%r5
++	addi	%r5,%r5,32
++	bdnz	1b
++	sync
++	isync
++	blr
++#endif
++
+ /*
+  * OpenFirmware trampoline.  We are already on the OpenFirmware stack.
+  */
+@@ -355,6 +439,35 @@ ENTRY_NOPROFILE(openfirmware_trampoline)
+ 	addi	%r5,%r5,_C_LABEL(ofw_battable)@l
+ 	stptr	%r5,CI_BATTABLE(%r4)
+ 
++	/*
++	 * The exception handlers of Open Firmware have uses of their own
++	 * for the SPRGs; Apple's keeps r0 in SPRG0, where the kernel has
++	 * its cpu_info.  Keep that for afterwards, and as long as it runs
++	 * on its own vectors give it what it had in all four.  SPRG1-3 are
++	 * scratch to the kernel.
++	 */
++	stptr	%r4,OFW_TSPRG0(%r1)
++	lis	%r4,ofwvectors@ha
++	lwz	%r4,ofwvectors@l(%r4)
++	cmpwi	%r4,0
++	beq	5f
++#ifdef _LP64
++	cmpwi	%r4,2
++	bne	6f
++	bl	ofwvec_swap
++6:
++#endif
++	lis	%r4,ofwsprg@ha
++	addi	%r4,%r4,ofwsprg@l
++	ldptr	%r5,0(%r4)
++	mtsprg0	%r5
++	ldptr	%r5,SZREG(%r4)
++	mtsprg1	%r5
++	ldptr	%r5,2*SZREG(%r4)
++	mtsprg2	%r5
++	ldptr	%r5,3*SZREG(%r4)
++	mtsprg3	%r5
++5:
+ 	lis	%r4,ofentry@ha		/* get firmware entry point */
+ 	ldptr	%r4,ofentry@l(%r4)
+ 	mtlr	%r4
+@@ -382,6 +495,17 @@ ENTRY_NOPROFILE(openfirmware_trampoline)
+ 	mtmsr	%r0
+ 	isync
+ 
++#ifdef _LP64
++	lis	%r4,ofwvectors@ha
++	lwz	%r4,ofwvectors@l(%r4)
++	cmpwi	%r4,2
++	bne	6f
++	bl	ofwvec_swap
++6:
++#endif
++	ldptr	%r4,OFW_TSPRG0(%r1)	/* our cpu_info again */
++	mtsprg0	%r4
++
+ 	/* curcpu()->ci_battable = &battable */
+ 	GET_CPUINFO(%r4)
+ 	lis	%r5,_C_LABEL(battable)@ha
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index 2c2fb7c..24533cf 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -138,6 +138,10 @@ int ofw_quiesce;
+  * PSL_IP below -- which lives in the low half -- would never be cleared.
+  */
+ extern register_t ofwmsr;
++extern int ofwvectors;
++#if defined(PPC_OEA64) || defined(PPC_OEA64_SLB)
++void ofwvec_save(void);
++#endif
+ extern uint32_t ticks_per_sec;
+ extern uint32_t ns_per_tick;
+ extern uint32_t ticks_per_intr;
+@@ -319,14 +323,26 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	if (ofw_quiesce)
+ 		OF_quiesce();
+ 
++#if defined(PPC_OEA64) || defined(PPC_OEA64_SLB)
++	ofwvec_save();
++#endif
+ 	oea_init(pic_ext_intr);
+ 
+ 	/*
+ 	 * Now that we've installed our own exception vectors,
+ 	 * ensure that exceptions that happen while running
+-	 * firmware code fall into ours.
++	 * firmware code fall into ours, and find our SPRGs.
+ 	 */
+ 	ofwmsr &= ~PSL_IP;
++#if defined(PPC_OEA64) || defined(PPC_OEA64_SLB)
++	/*
++	 * Not yet: ours have no translations of the firmware to offer
++	 * before restore_ofmap(), and that of a G5 faults its pages in.
++	 */
++	ofwvectors = 2;
++#else
++	ofwvectors = 0;
++#endif
+ 
+ 	/* Initialize bus_space */
+ 	ofwoea_bus_space_init();
+@@ -576,6 +592,9 @@ restore_ofmap(void)
+ 		}
+ 	}
+ 	pmap_update(&ofw_pmap);
++
++	/* From now on our vectors serve the firmware as well. */
++	ofwvectors = 0;
+ }
+ 
+ /* we define these partially, as we will fill the rest in later */
+-- 
+2.54.0 (Apple Git-157)
+
