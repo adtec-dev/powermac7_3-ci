@@ -85,6 +85,7 @@ def main():
         ('a fan', re.search(r'\d+.*RPM', env)),
         ('setjmp', 'JMP-END good' in buf),
         ("NetBSD's own setjmp tests", buf.count('ATF end good') == 3),
+        ('elliptic curves', buf.count('CURVE ok') == 5),
         ('nothing dumped core', 'core dumped' not in buf),
     ]
     for name, ok in checks:

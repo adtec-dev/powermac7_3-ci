@@ -1,0 +1,352 @@
+From 4625f1e69e677232416d2dc45719d3c7521605f9 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 11:55:24 +0900
+Subject: [PATCH 14/14] libcrypto/powerpc64: do not make a function of the
+ P-256 table
+
+The perl scripts run ppc-xlate.pl themselves, with the flavour they are
+given.  regen gave them 64 and ran it over the output a second time with
+linux64.  The first pass drops the .type lines, as 64 is not linux, so the
+second takes every global for a function and gives it a descriptor.
+ecp_nistz256_precomputed is a table: C got the address of the descriptor,
+and P-256 came out wrong.
+
+Give the scripts linux64 to begin with.  The other files keep the same
+instructions, so only the one with the table is generated again.
+---
+ .../lib/libcrypto/arch/powerpc/Makefile       |  5 +-
+ .../arch/powerpc64/ecp_nistz256-ppc64.S       | 93 +++++++++++--------
+ 2 files changed, 54 insertions(+), 44 deletions(-)
+
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/Makefile b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/Makefile
+index 71a48603..4740e3cf 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/Makefile
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/Makefile
+@@ -11,7 +11,6 @@ EXCLUDE=(*ppc64*) ;;
+ 
+ CRYPTODIST=${NETBSDSRCDIR}/crypto
+ .include "${NETBSDSRCDIR}/crypto/Makefile.openssl"
+-XLATE=${OPENSSLSRC}/crypto/perlasm/ppc-xlate.pl
+ 
+ regen:
+ 	for i in $$(find ${OPENSSLSRC} -name \*ppc\*.pl); do \
+@@ -38,14 +37,14 @@ regen:
+ 	    	if [ ${BITS} = 32 ]; then \
+ 			continue; \
+ 		fi; \
+-	        perl $$i ${BITS} | perl ${XLATE} linux${BITS} | \
++	        perl $$i linux${BITS} | \
+                 sed -e 's/bc	25,0,/bdnz+	/' \
+                     -e 's/bclr	14,2/beqlr/' \
+                     -e 's/bclr	6,2/bnelr/' \
+                     -e 's/bclr	14,0/bltlr/' \
+                     -e 's/bclr	12,0/bltlr/' \
+                     > $$(basename $$i .pl).S ;; \
+-            (*) perl $$i ${BITS} | perl ${XLATE} linux${BITS} | \
++            (*) perl $$i linux${BITS} | \
+                sed -e 's/bc	25,0,/bdnz+	/' \
+                    -e 's/bclr	14,2/beqlr/' \
+                    -e 's/bclr	6,2/bnelr/' \
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ecp_nistz256-ppc64.S b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ecp_nistz256-ppc64.S
+index 3529a6a8..4387b600 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ecp_nistz256-ppc64.S
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ecp_nistz256-ppc64.S
+@@ -1,15 +1,9 @@
+ .machine	"any"
+ .text
+-
++.type	ecp_nistz256_precomputed,@object
+ .globl	ecp_nistz256_precomputed
+-.type	ecp_nistz256_precomputed,@function
+-.section	".opd","aw"
+-.align	3
+-ecp_nistz256_precomputed:
+-.quad	.ecp_nistz256_precomputed,.TOC.@tocbase,0
+-.previous
+ .align	12
+-.ecp_nistz256_precomputed:
++ecp_nistz256_precomputed:
+ .byte	0x3c,0x4d,0x27,0xcc,0xf5,0x4a,0x4f,0x8f,0xe8,0xc8,0x04,0x68,0x09,0x4a,0x5b,0x80,0x9d,0x7a,0xe8,0x31,0x08,0x76,0x68,0x19,0x9f,0x08,0xb4,0x1f,0x32,0x43,0x89,0xd8,0x34,0xd3,0xf5,0xb7,0xb5,0xee,0x42,0x3e,0x91,0x01,0x06,0x7c,0xbf,0xd9,0x97,0x12,0xd3,0x1a,0xc9,0x04,0x8d,0x53,0x83,0x14,0x28,0xf0,0x8e,0x19,0xcc,0x91,0xe5,0x80
+ .byte	0x14,0xd6,0xc1,0x8d,0x61,0x66,0x3b,0xa7,0x20,0x1e,0xe4,0x77,0xd7,0x66,0x05,0xfb,0x5c,0xa9,0x9a,0x7a,0xb2,0x30,0x50,0x28,0x87,0x80,0xfe,0xcd,0xe1,0xb3,0xff,0xa3,0x45,0x3c,0x7e,0x9b,0x08,0xc0,0xc1,0x9f,0x2e,0xad,0x7d,0x89,0x79,0x90,0x60,0xc6,0xac,0x17,0x64,0x59,0x4d,0xcf,0x56,0x7a,0xca,0x82,0xaa,0x6e,0x04,0x2f,0x1f,0x8b
+ .byte	0xa9,0xdd,0xeb,0x91,0x5c,0x77,0x17,0x99,0x4e,0xc2,0x45,0x69,0x2e,0xcf,0x60,0xc6,0x3c,0xad,0x65,0x33,0x35,0x6f,0xe4,0xd0,0x37,0x1f,0xe2,0x2c,0x66,0x98,0x55,0xe3,0x66,0xa2,0xc6,0x21,0xce,0x63,0x59,0x2e,0xd2,0x2b,0x8a,0x5a,0xcd,0xee,0xa7,0xad,0xf6,0x8c,0x3f,0x44,0x6c,0x12,0x30,0x8d,0xca,0xea,0x46,0x8a,0x4c,0x96,0xf9,0x96
+@@ -2378,7 +2372,7 @@ ecp_nistz256_precomputed:
+ .byte	0x44,0xbb,0x9b,0x51,0x5a,0x06,0x1d,0x2e,0xd7,0xef,0xd1,0x81,0xb6,0xec,0xc6,0x89,0xfb,0x13,0xc5,0x21,0xef,0x9a,0x1a,0x48,0xf2,0xf8,0xb3,0xa3,0xec,0x7f,0x85,0xc1,0xc6,0x8c,0x5f,0xa9,0x30,0x38,0x25,0x1e,0x8d,0xcf,0x18,0x24,0xef,0x5a,0x9a,0x14,0x31,0xc0,0x2c,0x88,0xa5,0x3f,0x50,0x8b,0xb1,0xda,0x5d,0x26,0xd9,0xd3,0x81,0xb1
+ .byte	0xec,0xf0,0x42,0x88,0xd0,0x81,0x51,0xf9,0x1b,0xbc,0x43,0xa4,0x37,0xf1,0xd7,0x90,0x21,0x7e,0xa0,0x3e,0x63,0xfb,0x21,0xfa,0x12,0xfb,0xde,0xc7,0xbf,0xb3,0x58,0xe7,0x76,0x42,0x20,0x01,0x3d,0x66,0x80,0xf1,0xb8,0xaf,0xfa,0x7d,0x96,0x89,0x36,0x48,0x95,0xd9,0x6e,0x6d,0xe6,0x4f,0xff,0x2a,0x47,0x61,0xf2,0x04,0xb7,0x83,0x14,0xce
+ .byte	0x0a,0x3c,0x73,0x17,0x50,0x88,0x03,0x25,0x4a,0xe3,0x13,0x55,0x8b,0x7e,0x50,0x38,0xfc,0x14,0x0b,0x04,0x8e,0xa8,0x5b,0xd6,0x72,0x20,0x60,0xe9,0xaa,0x22,0x82,0x11,0xc6,0xc4,0xd7,0xb9,0xc8,0x0c,0x7e,0x05,0xfb,0x90,0xe4,0x9c,0x28,0x89,0x29,0x99,0x63,0x4d,0xec,0x7b,0x50,0xbd,0xd8,0xa3,0x5b,0x50,0x77,0x19,0x81,0x92,0xce,0x82
+-
++.size	ecp_nistz256_precomputed,.-ecp_nistz256_precomputed
+ .byte	69,67,80,95,78,73,83,84,90,50,53,54,32,102,111,114,32,80,80,67,54,52,44,67,82,89,80,84,79,71,65,77,83,32,98,121,32,60,97,112,112,114,111,64,111,112,101,110,115,115,108,46,111,114,103,62,0
+ .align	2
+ 
+@@ -2435,7 +2429,8 @@ ecp_nistz256_mul_mont:
+ .long	0
+ .byte	0,12,4,0,0x80,10,3,0
+ .long	0
+-
++.size	.ecp_nistz256_mul_mont,.-.ecp_nistz256_mul_mont
++.size	ecp_nistz256_mul_mont,.-.ecp_nistz256_mul_mont
+ 
+ 
+ .globl	ecp_nistz256_sqr_mont
+@@ -2488,7 +2483,8 @@ ecp_nistz256_sqr_mont:
+ .long	0
+ .byte	0,12,4,0,0x80,10,2,0
+ .long	0
+-
++.size	.ecp_nistz256_sqr_mont,.-.ecp_nistz256_sqr_mont
++.size	ecp_nistz256_sqr_mont,.-.ecp_nistz256_sqr_mont
+ 
+ 
+ 
+@@ -2534,7 +2530,8 @@ ecp_nistz256_add:
+ .long	0
+ .byte	0,12,4,0,0x80,4,3,0
+ .long	0
+-
++.size	.ecp_nistz256_add,.-.ecp_nistz256_add
++.size	ecp_nistz256_add,.-.ecp_nistz256_add
+ 
+ 
+ .globl	ecp_nistz256_div_by_2
+@@ -2575,7 +2572,8 @@ ecp_nistz256_div_by_2:
+ .long	0
+ .byte	0,12,4,0,0x80,4,2,0
+ .long	0
+-
++.size	.ecp_nistz256_div_by_2,.-.ecp_nistz256_div_by_2
++.size	ecp_nistz256_div_by_2,.-.ecp_nistz256_div_by_2
+ 
+ 
+ .globl	ecp_nistz256_mul_by_2
+@@ -2621,7 +2619,8 @@ ecp_nistz256_mul_by_2:
+ .long	0
+ .byte	0,12,4,0,0x80,4,3,0
+ .long	0
+-
++.size	.ecp_nistz256_mul_by_2,.-.ecp_nistz256_mul_by_2
++.size	ecp_nistz256_mul_by_2,.-.ecp_nistz256_mul_by_2
+ 
+ 
+ .globl	ecp_nistz256_mul_by_3
+@@ -2678,7 +2677,8 @@ ecp_nistz256_mul_by_3:
+ .long	0
+ .byte	0,12,4,0,0x80,4,2,0
+ .long	0
+-
++.size	.ecp_nistz256_mul_by_3,.-.ecp_nistz256_mul_by_3
++.size	ecp_nistz256_mul_by_3,.-.ecp_nistz256_mul_by_3
+ 
+ 
+ 
+@@ -2720,7 +2720,8 @@ ecp_nistz256_sub:
+ .long	0
+ .byte	0,12,4,0,0x80,4,3,0
+ .long	0
+-
++.size	.ecp_nistz256_sub,.-.ecp_nistz256_sub
++.size	ecp_nistz256_sub,.-.ecp_nistz256_sub
+ 
+ 
+ .globl	ecp_nistz256_neg
+@@ -2762,11 +2763,12 @@ ecp_nistz256_neg:
+ .long	0
+ .byte	0,12,4,0,0x80,4,2,0
+ .long	0
++.size	.ecp_nistz256_neg,.-.ecp_nistz256_neg
++.size	ecp_nistz256_neg,.-.ecp_nistz256_neg
+ 
+ 
+ 
+-
+-
++.type	__ecp_nistz256_mul_mont,@function
+ .align	4
+ __ecp_nistz256_mul_mont:
+ 	mulld	7,24,6
+@@ -2910,11 +2912,11 @@ __ecp_nistz256_mul_mont:
+ .long	0
+ .byte	0,12,0x14,0,0,0,1,0
+ .long	0
++.size	__ecp_nistz256_mul_mont,.-__ecp_nistz256_mul_mont
+ 
+ 
+ 
+-
+-
++.type	__ecp_nistz256_sqr_mont,@function
+ .align	4
+ __ecp_nistz256_sqr_mont:
+ 
+@@ -3044,12 +3046,12 @@ __ecp_nistz256_sqr_mont:
+ .long	0
+ .byte	0,12,0x14,0,0,0,1,0
+ .long	0
++.size	__ecp_nistz256_sqr_mont,.-__ecp_nistz256_sqr_mont
+ 
+ 
+ 
+ 
+-
+-
++.type	__ecp_nistz256_add,@function
+ .align	4
+ __ecp_nistz256_add:
+ 	addc	7,7,28
+@@ -3086,9 +3088,9 @@ __ecp_nistz256_add:
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
++.size	__ecp_nistz256_add,.-__ecp_nistz256_add
+ 
+-
+-
++.type	__ecp_nistz256_sub_from,@function
+ .align	4
+ __ecp_nistz256_sub_from:
+ 	ld	28,0(5)
+@@ -3119,9 +3121,9 @@ __ecp_nistz256_sub_from:
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
++.size	__ecp_nistz256_sub_from,.-__ecp_nistz256_sub_from
+ 
+-
+-
++.type	__ecp_nistz256_sub_morf,@function
+ .align	4
+ __ecp_nistz256_sub_morf:
+ 	ld	28,0(5)
+@@ -3152,9 +3154,9 @@ __ecp_nistz256_sub_morf:
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
++.size	__ecp_nistz256_sub_morf,.-__ecp_nistz256_sub_morf
+ 
+-
+-
++.type	__ecp_nistz256_div_by_2,@function
+ .align	4
+ __ecp_nistz256_div_by_2:
+ 	andi.	28,7,1
+@@ -3197,7 +3199,7 @@ __ecp_nistz256_div_by_2:
+ .long	0
+ .byte	0,12,0x14,0,0,0,1,0
+ .long	0
+-
++.size	__ecp_nistz256_div_by_2,.-__ecp_nistz256_div_by_2
+ .globl	ecp_nistz256_point_double
+ .type	ecp_nistz256_point_double,@function
+ .section	".opd","aw"
+@@ -3384,7 +3386,8 @@ ecp_nistz256_point_double:
+ .long	0
+ .byte	0,12,4,0,0x80,12,2,0
+ .long	0
+-
++.size	.ecp_nistz256_point_double,.-.ecp_nistz256_point_double
++.size	ecp_nistz256_point_double,.-.ecp_nistz256_point_double
+ .globl	ecp_nistz256_point_add
+ .type	ecp_nistz256_point_add,@function
+ .section	".opd","aw"
+@@ -3788,7 +3791,8 @@ ecp_nistz256_point_add:
+ .long	0
+ .byte	0,12,4,0,0x80,16,3,0
+ .long	0
+-
++.size	.ecp_nistz256_point_add,.-.ecp_nistz256_point_add
++.size	ecp_nistz256_point_add,.-.ecp_nistz256_point_add
+ .globl	ecp_nistz256_point_add_affine
+ .type	ecp_nistz256_point_add_affine,@function
+ .section	".opd","aw"
+@@ -4117,7 +4121,8 @@ ecp_nistz256_point_add_affine:
+ .long	0
+ .byte	0,12,4,0,0x80,16,3,0
+ .long	0
+-
++.size	.ecp_nistz256_point_add_affine,.-.ecp_nistz256_point_add_affine
++.size	ecp_nistz256_point_add_affine,.-.ecp_nistz256_point_add_affine
+ 
+ 
+ 
+@@ -4375,7 +4380,8 @@ ecp_nistz256_ord_mul_mont:
+ .long	0
+ .byte	0,12,4,0,0x80,14,3,0
+ .long	0
+-
++.size	.ecp_nistz256_ord_mul_mont,.-.ecp_nistz256_ord_mul_mont
++.size	ecp_nistz256_ord_mul_mont,.-.ecp_nistz256_ord_mul_mont
+ 
+ 
+ 
+@@ -4590,7 +4596,7 @@ ecp_nistz256_ord_sqr_mont:
+ 	adde	26,9,22
+ 	adde	27,10,31
+ 
+-	bc	16,0,.Loop_ord_sqr
++	bdnz	.Loop_ord_sqr
+ 
+ 	std	24,0(3)
+ 	std	25,8(3)
+@@ -4616,7 +4622,8 @@ ecp_nistz256_ord_sqr_mont:
+ .long	0
+ .byte	0,12,4,0,0x80,14,3,0
+ .long	0
+-
++.size	.ecp_nistz256_ord_sqr_mont,.-.ecp_nistz256_ord_sqr_mont
++.size	ecp_nistz256_ord_sqr_mont,.-.ecp_nistz256_ord_sqr_mont
+ 
+ 
+ 
+@@ -4692,7 +4699,8 @@ ecp_nistz256_scatter_w5:
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
+-
++.size	.ecp_nistz256_scatter_w5,.-.ecp_nistz256_scatter_w5
++.size	ecp_nistz256_scatter_w5,.-.ecp_nistz256_scatter_w5
+ 
+ 
+ 
+@@ -4794,7 +4802,8 @@ ecp_nistz256_gather_w5:
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
+-
++.size	.ecp_nistz256_gather_w5,.-.ecp_nistz256_gather_w5
++.size	ecp_nistz256_gather_w5,.-.ecp_nistz256_gather_w5
+ 
+ 
+ 
+@@ -4831,13 +4840,14 @@ ecp_nistz256_scatter_w7:
+ 	srdi	0,0,8
+ 	stb	0,64*7(3)
+ 	addi	3,3,64*8
+-	bc	16,0,.Loop_scatter_w7
++	bdnz	.Loop_scatter_w7
+ 
+ 	blr	
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
+-
++.size	.ecp_nistz256_scatter_w7,.-.ecp_nistz256_scatter_w7
++.size	ecp_nistz256_scatter_w7,.-.ecp_nistz256_scatter_w7
+ 
+ 
+ 
+@@ -4888,10 +4898,11 @@ ecp_nistz256_gather_w7:
+ 	or	5,5,9
+ 	and	5,5,0
+ 	stdu	5,8(3)
+-	bc	16,0,.Loop_gather_w7
++	bdnz	.Loop_gather_w7
+ 
+ 	blr	
+ .long	0
+ .byte	0,12,0x14,0,0,0,3,0
+ .long	0
+-
++.size	.ecp_nistz256_gather_w7,.-.ecp_nistz256_gather_w7
++.size	ecp_nistz256_gather_w7,.-.ecp_nistz256_gather_w7
+-- 
+2.54.0 (Apple Git-157)
+

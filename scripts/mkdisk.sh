@@ -40,6 +40,11 @@ for t in t_setjmp t_sigstack t_threadjmp; do
 	/$t
 done
 /jmp
+for c in secp224r1 prime256v1 secp384r1 secp521r1 secp256k1; do
+	openssl ecparam -name $c -genkey -noout -out /var/tmp/k.pem
+	openssl ec -in /var/tmp/k.pem -check -noout 2>&1 |
+	    grep -q 'EC Key valid' && echo "CURVE ok $c" || echo "CURVE bad $c"
+done
 for c in /*.core; do
 	[ -f "$c" ] || continue
 	# there is no debugger in the image: the kernel says where it was

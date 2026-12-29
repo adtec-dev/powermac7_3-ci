@@ -1,0 +1,320 @@
+From f9bc2f430b7b4d2353b46a80172bd0c18cb2a8a9 Mon Sep 17 00:00:00 2001
+From: riastradh <riastradh@NetBSD.org>
+Date: Thu, 10 Dec 2026 17:45:43 +0000
+Subject: [PATCH 13/14] openssl: Fix optimized NIST curve arithmetic build.
+
+1. Rename the opt-in variable for assembly stubs from ECNI to
+   EC_NISTZ.  The files and variables in OpenSSL have `nistz' in
+   their names; `ECNI' is not a thing, unlike, say, `AESNI' which is
+   an x86 thing.  Make it apply _only_ to the nistz assembly stubs,
+   not also to the portable-ish C implementation.
+
+2. Make the portable-ish optimized C implementation opt-out instead
+   of opt-in, and automatically opt out the two classes of platforms
+   that it doesn't work on:
+
+   - big-endian platforms
+   - 32-bit platforms
+
+   If we run into trouble on some little-endian 64-bit platform, we
+   can just add
+
+	EC_NO_NISTP_64_GCC_128=	# defined
+
+   to its ec.inc file.
+
+With this, we should get faster NIST curve arithmetic -- most
+importantly now, NIST P-384 and NIST P-521 -- out of the box on more
+platforms.
+
+PR lib/61138: openssl: possible regression in nistp521 performance
+---
+ .../openssl/include/openssl/configuration.h   |  5 ---
+ .../openssl/lib/libcrypto/arch/aarch64/ec.inc |  7 +---
+ .../openssl/lib/libcrypto/arch/alpha/ec.inc   |  5 +--
+ .../openssl/lib/libcrypto/arch/arm/ec.inc     |  3 +-
+ .../openssl/lib/libcrypto/arch/hppa/ec.inc    |  2 --
+ .../openssl/lib/libcrypto/arch/i386/ec.inc    |  3 +-
+ .../openssl/lib/libcrypto/arch/ia64/ec.inc    |  5 +--
+ .../openssl/lib/libcrypto/arch/m68k/ec.inc    |  2 --
+ .../openssl/lib/libcrypto/arch/mips/ec.inc    |  2 --
+ .../openssl/lib/libcrypto/arch/powerpc/ec.inc |  1 -
+ .../lib/libcrypto/arch/powerpc64/ec.inc       |  3 +-
+ .../openssl/lib/libcrypto/arch/riscv32/ec.inc |  2 --
+ .../openssl/lib/libcrypto/arch/riscv64/ec.inc |  2 --
+ .../openssl/lib/libcrypto/arch/sh3/ec.inc     |  2 --
+ .../openssl/lib/libcrypto/arch/sparc/ec.inc   |  4 +--
+ .../openssl/lib/libcrypto/arch/sparc64/ec.inc |  3 +-
+ .../openssl/lib/libcrypto/arch/vax/ec.inc     |  1 -
+ .../openssl/lib/libcrypto/arch/x86_64/ec.inc  |  4 +--
+ .../apache2/openssl/lib/libcrypto/ec.inc      | 36 ++++++++++++++++---
+ 19 files changed, 41 insertions(+), 51 deletions(-)
+
+diff --git a/crypto/external/apache2/openssl/include/openssl/configuration.h b/crypto/external/apache2/openssl/include/openssl/configuration.h
+index 9e5631b6..43d53b25 100644
+--- a/crypto/external/apache2/openssl/include/openssl/configuration.h
++++ b/crypto/external/apache2/openssl/include/openssl/configuration.h
+@@ -59,11 +59,6 @@ extern "C" {
+ # ifndef OPENSSL_NO_DEMOS
+ #  define OPENSSL_NO_DEMOS
+ # endif
+-#if 0
+-# ifndef OPENSSL_NO_EC_NISTP_64_GCC_128
+-#  define OPENSSL_NO_EC_NISTP_64_GCC_128
+-# endif
+-#endif
+ # ifndef OPENSSL_NO_EGD
+ #  define OPENSSL_NO_EGD
+ # endif
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/aarch64/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/aarch64/ec.inc
+index f25e7504..32dac6fb 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/aarch64/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/aarch64/ec.inc
+@@ -4,10 +4,5 @@ EC_SRCS += ecp_nistz256-armv8.S ecp_sm2p256-armv8.S sm3-armv8.S sm4-armv8.S
+ EC_SRCS += vpsm4-armv8.S vpsm4_ex-armv8.S
+ EC_SRCS += ecp_sm2p256.c ecp_sm2p256_table.c
+ 
+-ECNI = yes
+-.if ${MACHINE_ARCH} == "aarch64eb"
+-ECCPPFLAGS+=-DOPENSSL_NO_EC_NISTP_64_GCC_128
+-.else
+-EC_SRCS += ecp_nistp384.c
+-.endif
++EC_NISTZ = yes
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/alpha/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/alpha/ec.inc
+index cd22a5c5..a614df0f 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/alpha/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/alpha/ec.inc
+@@ -1,6 +1,3 @@
+-# $NetBSD: ec.inc,v 1.2 2025/07/19 11:31:42 christos Exp $
+-ECNI=yes
+-ECNONISTZ=yes
+-EC_SRCS+= ecp_nistp384.c
++# $NetBSD: ec.inc,v 1.3 2026/12/10 17:45:43 riastradh Exp $
+ 
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/arm/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/arm/ec.inc
+index d1caf85b..4eafe24e 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/arm/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/arm/ec.inc
+@@ -3,8 +3,7 @@
+ .if ${ARM_MAX_ARCH} >= 4
+ EC_SRCS += ecp_nistz256-armv4.S
+ ECCPPFLAGS+= -DECP_NISTZ256_ASM
+-ECNI = yes
++EC_NISTZ = yes
+ .endif
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+ 
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/hppa/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/hppa/ec.inc
+index b06797b0..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/hppa/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/hppa/ec.inc
+@@ -1,3 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/i386/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/i386/ec.inc
+index 51082ce7..ecfb53db 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/i386/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/i386/ec.inc
+@@ -2,8 +2,7 @@
+ EC_SRCS += \
+ ecp_nistz256-x86.S
+ 
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+ ECCPPFLAGS+= -DECP_NISTZ256_ASM
+ 
+-ECNI = yes
++EC_NISTZ = yes
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/ia64/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/ia64/ec.inc
+index 7365fc96..056fe7fc 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/ia64/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/ia64/ec.inc
+@@ -1,6 +1,3 @@
+-# $NetBSD: ec.inc,v 1.2 2025/07/20 22:53:34 christos Exp $
+-ECNI=yes
+-ECNONISTZ=yes
+-EC_SRCS+= ecp_nistp384.c
++# $NetBSD: ec.inc,v 1.3 2026/12/10 17:45:44 riastradh Exp $
+ 
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/m68k/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/m68k/ec.inc
+index b06797b0..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/m68k/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/m68k/ec.inc
+@@ -1,3 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/mips/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/mips/ec.inc
+index b06797b0..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/mips/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/mips/ec.inc
+@@ -1,3 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/ec.inc
+index b248695d..498e62bd 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc/ec.inc
+@@ -1,4 +1,3 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+ #ECCPPFLAGS+=-DECP_NISTZ256_ASM
+ 
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ec.inc
+index d22efdfe..c0c14311 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/powerpc64/ec.inc
+@@ -3,12 +3,11 @@ EC_SRCS += \
+ ecp_nistz256-ppc64.S \
+ ecp_nistp384-ppc64.S \
+ ecp_nistp521-ppc64.S \
+-ecp_nistp384.c \
+ ecp_ppc.c \
+ x25519-ppc64.S
+ 
+ ECCPPFLAGS+= -DECP_NISTZ256_ASM
+ ECCPPFLAGS+= -DX25519_ASM
+-ECNI=yes
++EC_NISTZ=yes
+ 
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv32/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv32/ec.inc
+index b06797b0..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv32/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv32/ec.inc
+@@ -1,3 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv64/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv64/ec.inc
+index b06797b0..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv64/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/riscv64/ec.inc
+@@ -1,3 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/sh3/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/sh3/ec.inc
+index b06797b0..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/sh3/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/sh3/ec.inc
+@@ -1,3 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc/ec.inc
+index 0c40ab44..99d9d371 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc/ec.inc
+@@ -4,11 +4,9 @@ EC_SRCS += \
+ 	ecp_nistz256-sparcv9.S
+ 
+ ECCPPFLAGS+= -DECP_NISTZ256_ASM
+-ECNI = yes
++EC_NISTZ = yes
+ AFLAGS.ecp_nistz256-sparcv9.S += -Wa,-Av9
+ .else
+ .endif
+ 
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc64/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc64/ec.inc
+index 44eec067..8f47ef3d 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc64/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/sparc64/ec.inc
+@@ -2,7 +2,6 @@
+ EC_SRCS += \
+ ecp_nistz256-sparcv9.S
+ ECCPPFLAGS+= -DECP_NISTZ256_ASM
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+-ECNI = yes
++EC_NISTZ = yes
+ COPTS.bn_exp.c+=-Wno-error=stack-protector
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/vax/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/vax/ec.inc
+index dbb103b1..483c2771 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/vax/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/vax/ec.inc
+@@ -1,2 +1 @@
+-ECCPPFLAGS+= -DOPENSSL_NO_EC_NISTP_64_GCC_128
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/arch/x86_64/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/arch/x86_64/ec.inc
+index fd633e5a..b79c600e 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/arch/x86_64/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/arch/x86_64/ec.inc
+@@ -4,7 +4,7 @@ ecp_nistz256-x86_64.S \
+ x25519-x86_64.S
+ 
+ ECCPPFLAGS+= -DECP_NISTZ256_ASM
+-ECCPPFLAGS+= -DX25519_ASM -DOPENSSL_NO_EC_NISTP_64_GCC_128
++ECCPPFLAGS+= -DX25519_ASM
+ 
+-ECNI = yes
++EC_NISTZ = yes
+ .include "../../ec.inc"
+diff --git a/crypto/external/apache2/openssl/lib/libcrypto/ec.inc b/crypto/external/apache2/openssl/lib/libcrypto/ec.inc
+index 64bc7cf4..7f547241 100644
+--- a/crypto/external/apache2/openssl/lib/libcrypto/ec.inc
++++ b/crypto/external/apache2/openssl/lib/libcrypto/ec.inc
+@@ -1,4 +1,4 @@
+-#	$NetBSD: ec.inc,v 1.1 2025/07/17 14:25:25 christos Exp $
++#	$NetBSD: ec.inc,v 1.2 2026/12/10 17:45:45 riastradh Exp $
+ 
+ .PATH.c:	${OPENSSLSRC}/crypto/ec
+ 
+@@ -35,14 +35,40 @@ ecx_backend.c \
+ ecx_key.c \
+ ecx_meth.c \
+ 
+-.if defined(ECNI)
+-.if !defined(ECNONISTZ)
++# Certain platforms have optimized assembly routines.  These platforms
++# can opt into using them by defining EC_NISTZ in their ec.inc files.
++#
++.if defined(EC_NISTZ)
+ COPTS.ecp_nistz256.c+=-Wno-error=stack-protector
+ EC_SRCS+= ecp_nistz256.c
+ .endif
+-.if empty(ECCPPFLAGS:M*OPENSSL_NO_EC_NISTP_64_GCC_128*)
+-EC_SRCS+= ecp_nistp224.c ecp_nistp256.c ecp_nistp521.c ecp_nistputil.c
++
++# Optimized portable-ish C implementations ecp_nistpNNN.c are
++# little-endian-only.
++#
++.include <bsd.endian.mk>
++.if ${TARGET_ENDIANNESS} != "1234"      # not little-endian?
++EC_NO_NISTP_64_GCC_128=	# defined
++.endif
++
++# Optimized portable-ish C implementations ecp_nistpNNN.c require
++# __int128_t, which is supported by gcc and clang only on LP64
++# targets.^[citation needed]
++#
++.if !${CRYPTO_MACHINE_CPU:M*64*} && ${CRYPTO_MACHINE_CPU} != "alpha"
++EC_NO_NISTP_64_GCC_128=	# defined
+ .endif
++
++# Optimized portable-ish C implementations ecp_nistpNNN.c of the NIST
++# curves.  These are generally expected to work, except on some
++# platforms (big-endian or 32-bit).  Individual platforms can also opt
++# out by defining EC_NO_NISTP_64_GCC_128 in their ec.inc files.
++#
++.if defined(EC_NO_NISTP_64_GCC_128)
++ECCPPFLAGS+=	-DOPENSSL_NO_EC_NISTP_64_GCC_128
++.else
++EC_SRCS+= ecp_nistp224.c ecp_nistp256.c ecp_nistp384.c ecp_nistp521.c
++EC_SRCS+= ecp_nistputil.c
+ .endif
+ 
+ SRCS += ${EC_SRCS}
+-- 
+2.54.0 (Apple Git-157)
+
