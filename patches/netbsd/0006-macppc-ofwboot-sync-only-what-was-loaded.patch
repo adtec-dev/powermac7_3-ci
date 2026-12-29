@@ -1,0 +1,93 @@
+From 6a5191343b2fec696262aa03cd51a07a9660e46d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 09:24:31 +0900
+Subject: [PATCH] macppc/ofwboot: sync only what was loaded
+
+The instruction cache was synchronized from the entry point to the
+symbol table in one go.  An LP64 kernel has its data on a 64KB boundary
+(p_align), so there are pages between the text and the data that nothing
+claimed, and Open Firmware 5.1.8f7 of a PowerMac7,3 stopped there with
+
+	Invalid memory access at %SRR0: 00e0f0ec
+
+Walk the table of the regions loadfile() filled instead.
+---
+ sys/arch/macppc/include/loadfile_machdep.h    |  1 +
+ sys/arch/macppc/stand/ofwboot/boot.c          |  4 +---
+ .../macppc/stand/ofwboot/loadfile_machdep.c   | 19 +++++++++++++++++++
+ 3 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/sys/arch/macppc/include/loadfile_machdep.h b/sys/arch/macppc/include/loadfile_machdep.h
+index e3b3e4c..628a147 100644
+--- a/sys/arch/macppc/include/loadfile_machdep.h
++++ b/sys/arch/macppc/include/loadfile_machdep.h
+@@ -48,6 +48,7 @@
+ ssize_t	macppc_read(int, void *, size_t);
+ void *	macppc_memcpy(void *, const void *, size_t);
+ void *	macppc_memset(void *, int, size_t);
++void	macppc_syncicache(void);
+ 
+ #define READ(f, b, c)		macppc_read((f), (void *)LOADADDR(b), (c))
+ #define BCOPY(s, d, c)		macppc_memcpy((void *)LOADADDR(d), (void *)(s), (c))
+diff --git a/sys/arch/macppc/stand/ofwboot/boot.c b/sys/arch/macppc/stand/ofwboot/boot.c
+index 81123c1..8f9db62 100644
+--- a/sys/arch/macppc/stand/ofwboot/boot.c
++++ b/sys/arch/macppc/stand/ofwboot/boot.c
+@@ -83,8 +83,6 @@
+ #include "ofdev.h"
+ #include "openfirm.h"
+ 
+-extern void __syncicache(void *, size_t); /* in libkern */
+-
+ 
+ #ifdef DEBUG
+ # define DPRINTF printf
+@@ -359,7 +357,7 @@ loaded:
+ 	esym = (void *)marks[MARK_END];
+ 
+ 	printf(" start=0x%x\n", entry);
+-	__syncicache((void *)(uintptr_t)entry, (size_t)ssym - entry);
++	macppc_syncicache();
+ 	chain((boot_entry_t)(uintptr_t)entry, bootline, ssym, esym);
+ 
+ 	OF_exit();
+diff --git a/sys/arch/macppc/stand/ofwboot/loadfile_machdep.c b/sys/arch/macppc/stand/ofwboot/loadfile_machdep.c
+index 3a55aa7..c7d8ff4 100644
+--- a/sys/arch/macppc/stand/ofwboot/loadfile_machdep.c
++++ b/sys/arch/macppc/stand/ofwboot/loadfile_machdep.c
+@@ -41,6 +41,8 @@
+  
+ #include "openfirm.h" 
+ 
++extern void __syncicache(void *, size_t); /* in libkern */
++
+ #ifdef KMAPPING_DEBUG
+ #define	DPRINTF		printf
+ #else
+@@ -417,6 +419,23 @@ kmapping_enter(vaddr_t va, vsize_t size)
+ 	return 0;
+ }
+ 
++/*
++ * Make the loaded kernel visible to instruction fetch.  Only what was
++ * loaded is mapped: there may be a gap between two segments, and Open
++ * Firmware takes a cache instruction to it as a bad access.
++ */
++void
++macppc_syncicache(void)
++{
++	const struct kmapping *km;
++
++	for (km = kmappings; km < &kmappings[MAX_KMAPPINGS]; km++) {
++		if (km->vstart == km->vend)
++			break;
++		__syncicache((void *)km->vstart, km->vend - km->vstart);
++	}
++}
++
+ /*
+  * loadfile() hooks.
+  */
+-- 
+2.54.0 (Apple Git-157)
+
