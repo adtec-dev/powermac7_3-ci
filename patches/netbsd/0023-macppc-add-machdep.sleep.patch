@@ -1,0 +1,124 @@
+From 6d6d11b25de4b8f1dc1698faa56e809a4eef2605 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 15:30:31 +0900
+Subject: [PATCH 23/24] macppc: add machdep.sleep
+
+For now it knows one state, which stops all devices and starts them
+again.
+---
+ sys/arch/macppc/conf/files.macppc |  1 +
+ sys/arch/macppc/macppc/sleep.c    | 90 +++++++++++++++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+ create mode 100644 sys/arch/macppc/macppc/sleep.c
+
+diff --git a/sys/arch/macppc/conf/files.macppc b/sys/arch/macppc/conf/files.macppc
+index 99563b97..17c0a2c1 100644
+--- a/sys/arch/macppc/conf/files.macppc
++++ b/sys/arch/macppc/conf/files.macppc
+@@ -19,6 +19,7 @@ file arch/macppc/macppc/interrupts.c
+ file arch/powerpc/oea/ofwoea_machdep.c
+ file arch/powerpc/oea/ofw_consinit.c
+ file arch/macppc/macppc/machdep.c
++file arch/macppc/macppc/sleep.c
+ file arch/macppc/macppc/static_edid.c
+ file arch/powerpc/oea/ofw_rascons.c
+ file arch/macppc/dev/dbdma.c
+diff --git a/sys/arch/macppc/macppc/sleep.c b/sys/arch/macppc/macppc/sleep.c
+new file mode 100644
+index 00000000..4f504e43
+--- /dev/null
++++ b/sys/arch/macppc/macppc/sleep.c
+@@ -0,0 +1,90 @@
++/*	$NetBSD$	*/
++
++/*-
++ * Copyright (c) 2026 Showta Ishizaki
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * machdep.sleep: writing a state to it puts the machine into that state, and
++ * the write returns when the machine has left it.  The numbers are those of
++ * hw.acpi.sleep.state.
++ */
++
++#include <sys/cdefs.h>
++__KERNEL_RCSID(0, "$NetBSD$");
++
++#include <sys/param.h>
++#include <sys/device.h>
++#include <sys/pmf.h>
++#include <sys/sysctl.h>
++#include <sys/systm.h>
++
++#define SLEEP_NONE	0
++#define SLEEP_DEVICES	1	/* stop the devices, and start them again */
++
++static int
++sleep_enter(int state)
++{
++
++	if (state == SLEEP_NONE)
++		return 0;
++	if (state != SLEEP_DEVICES)
++		return EINVAL;
++
++	if (!pmf_system_suspend(PMF_Q_NONE))
++		return EBUSY;
++	if (!pmf_system_resume(PMF_Q_NONE))
++		return EIO;
++	return 0;
++}
++
++static int
++sysctl_machdep_sleep(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	int state = SLEEP_NONE, error;
++
++	node.sysctl_data = &state;
++	error = sysctl_lookup(SYSCTLFN_CALL(&node));
++	if (error || newp == NULL)
++		return error;
++
++	return sleep_enter(state);
++}
++
++SYSCTL_SETUP(sysctl_machdep_sleep_setup, "sysctl machdep.sleep setup")
++{
++
++	sysctl_createv(clog, 0, NULL, NULL,
++	    CTLFLAG_PERMANENT,
++	    CTLTYPE_NODE, "machdep", NULL,
++	    NULL, 0, NULL, 0,
++	    CTL_MACHDEP, CTL_EOL);
++	sysctl_createv(clog, 0, NULL, NULL,
++	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
++	    CTLTYPE_INT, "sleep", SYSCTL_DESCR("Put the machine to sleep"),
++	    sysctl_machdep_sleep, 0, NULL, 0,
++	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++}
+-- 
+2.54.0 (Apple Git-157)
+
