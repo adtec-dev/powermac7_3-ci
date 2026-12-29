@@ -1,0 +1,70 @@
+From ad82ec2b0bd5d639bfd267eafc48bc36fd5ab134 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 06:14:55 +0900
+Subject: [PATCH] hw/ppc/powermac7_3: Start the second CPU with its soft reset
+
+Writing 4 and then 0 to the GPIO that "soft-reset" in the node of a CPU
+names is how both Linux and NetBSD do that. An OS can use it now, so there
+are two CPUs by default, as in the real machine.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/powermac7_3.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 0cdd4d8c..342cd90a 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -175,8 +175,9 @@ static void g5_cpu_reset(void *opaque)
+ }
+ 
+ /*
+- * All but the first are kept from running. On a real machine it is the
+- * firmware that has them wait, and "state" in the device tree is "stopped".
++ * All but the first are kept from running until something asserts their soft
++ * reset. On a real machine it is the firmware that has them wait for that, and
++ * "state" in the device tree is "stopped".
+  */
+ static PowerPCCPU *g5_init_cpu(MachineState *machine, int index)
+ {
+@@ -370,6 +371,18 @@ static void g5_set_k2_config(PCIDevice *pci)
+ /* "deq" on the first I2C bus of K2; not here is "cereal", 0xc0 on the other */
+ #define G5_I2C_ADDR_DEQ         (0x6a >> 1)
+ 
++/*
++ * SRESET (970FX User's Manual v1.7, 7.2.4.6 and 4.5.1): the exception is taken
++ * when the pin is asserted. It has to stay pending when that is over before
++ * the CPU gets to run; the pin of the CPU model would forget it.
++ */
++static void g5_soft_reset(void *opaque, int n, int level)
++{
++    if (level) {
++        ppc_set_irq(opaque, PPC_INTERRUPT_RESET, 1);
++    }
++}
++
+ static DeviceState *g5_init_macio(MachineState *machine, PowerPCCPU **cpus,
+                                   PCIBus *bus)
+ {
+@@ -388,6 +401,9 @@ static DeviceState *g5_init_macio(MachineState *machine, PowerPCCPU **cpus,
+         sysbus_connect_irq(SYS_BUS_DEVICE(pic), i,
+                            qdev_get_gpio_in(DEVICE(cpus[i]),
+                                             PPC970_INPUT_INT));
++        qdev_connect_gpio_out_named(DEVICE(&macio->gpio), K2_GPIO_SOFT_RESET,
++                                    i, qemu_allocate_irq(g5_soft_reset,
++                                                         cpus[i], 0));
+     }
+     return pic;
+ }
+@@ -815,6 +831,7 @@ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
+     mc->reset = powermac7_3_reset;
+     mc->block_default_type = IF_IDE;
+     mc->max_cpus = G5_MAX_CPUS;
++    mc->default_cpus = G5_MAX_CPUS;
+     mc->default_boot_order = "cd";
+     mc->default_display = "std";
+     mc->default_nic = "k2-gmac";
+-- 
+2.54.0 (Apple Git-157)
+

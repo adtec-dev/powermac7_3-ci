@@ -1,0 +1,269 @@
+From 8f623ead760ddee0e5e7d569be758f8b0209cf4f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:35:35 +0900
+Subject: [PATCH] hw/misc: Add the clock chip of the Power Mac G5
+
+Linux stops the time bases of the CPUs with it while it sets them to the same
+value, and panics when it does not answer.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/Kconfig              |   4 +
+ hw/misc/mac_pulsar.c         | 179 +++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build          |   1 +
+ hw/misc/trace-events         |   5 +
+ include/hw/misc/mac_pulsar.h |  16 ++++
+ 5 files changed, 205 insertions(+)
+ create mode 100644 hw/misc/mac_pulsar.c
+ create mode 100644 include/hw/misc/mac_pulsar.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index ad448a6e..11bf6d73 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -64,6 +64,10 @@ config MAX78000_ICC
+ config MAX78000_TRNG
+     bool
+ 
++config MAC_PULSAR
++    bool
++    depends on I2C
++
+ config U3_VSP
+     bool
+ 
+diff --git a/hw/misc/mac_pulsar.c b/hw/misc/mac_pulsar.c
+new file mode 100644
+index 00000000..adf8d5a3
+--- /dev/null
++++ b/hw/misc/mac_pulsar.c
+@@ -0,0 +1,179 @@
++/*
++ * Clock chip of the Power Mac G5 ("pulsar")
++ *
++ * There is no public documentation. What is known is from two places:
++ *
++ * - smp_core99_pulsar_tb_freeze() of Linux (arch/powerpc/platforms/powermac/
++ *   smp.c), which writes 1 to both halves of register 0x2e to stop the time
++ *   bases, and 2 to let them go on;
++ * - the "platform-do-..." properties of i2c-hwclock@d4 in the device tree of
++ *   a PowerMac7,3. The CPU clock is made high or low by sending the one byte
++ *   0xc5 or 0xc1, and it is high when register 0x19 reads 0x05.
++ *
++ * The rest is guessed: that a first byte with the top two bits set is always
++ * such a command, that register 0x19 has the other bits of it, that each half
++ * of 0x2e is for one CPU, and that the other registers just keep what they
++ * are told. The CPUs of QEMU do not get slower with the low clock.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/mac_pulsar.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(MacPulsarState, MAC_PULSAR)
++
++#define PULSAR_NUM_REGS     0x40
++#define PULSAR_REG_FREQ     0x19
++#define PULSAR_REG_TBEN     0x2e
++
++#define PULSAR_COMMAND      0xc0
++#define PULSAR_FREQ_HIGH    0x05
++
++/* In each half of PULSAR_REG_TBEN */
++#define PULSAR_TB_STOP      0x1
++#define PULSAR_TB_RUN       0x2
++#define PULSAR_TB_MASK      0x3
++#define PULSAR_TB_SHIFT     4
++
++struct MacPulsarState {
++    I2CSlave parent_obj;
++
++    uint8_t regs[PULSAR_NUM_REGS];
++    uint8_t pointer;
++    bool has_pointer;
++
++    qemu_irq tben[MAC_PULSAR_NUM_CPUS];
++};
++
++static void mac_pulsar_update_tben(MacPulsarState *s)
++{
++    int i;
++
++    for (i = 0; i < MAC_PULSAR_NUM_CPUS; i++) {
++        uint8_t val = s->regs[PULSAR_REG_TBEN] >> (i * PULSAR_TB_SHIFT);
++
++        qemu_set_irq(s->tben[i], (val & PULSAR_TB_MASK) != PULSAR_TB_STOP);
++    }
++}
++
++static void mac_pulsar_start(MacPulsarState *s, uint8_t data)
++{
++    if ((data & PULSAR_COMMAND) == PULSAR_COMMAND) {
++        trace_mac_pulsar_slew(data);
++        s->regs[PULSAR_REG_FREQ] = data & ~PULSAR_COMMAND;
++        return;
++    }
++    s->pointer = data % PULSAR_NUM_REGS;
++    s->has_pointer = true;
++}
++
++static int mac_pulsar_send(I2CSlave *i2c, uint8_t data)
++{
++    MacPulsarState *s = MAC_PULSAR(i2c);
++
++    if (!s->has_pointer) {
++        mac_pulsar_start(s, data);
++        return 0;
++    }
++
++    trace_mac_pulsar_write(s->pointer, data);
++    s->regs[s->pointer] = data;
++    if (s->pointer == PULSAR_REG_TBEN) {
++        mac_pulsar_update_tben(s);
++    }
++    s->pointer = (s->pointer + 1) % PULSAR_NUM_REGS;
++    return 0;
++}
++
++static uint8_t mac_pulsar_recv(I2CSlave *i2c)
++{
++    MacPulsarState *s = MAC_PULSAR(i2c);
++    uint8_t val = s->regs[s->pointer];
++
++    trace_mac_pulsar_read(s->pointer, val);
++    s->pointer = (s->pointer + 1) % PULSAR_NUM_REGS;
++    return val;
++}
++
++static int mac_pulsar_event(I2CSlave *i2c, enum i2c_event event)
++{
++    MacPulsarState *s = MAC_PULSAR(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->has_pointer = false;
++    }
++    return 0;
++}
++
++static void mac_pulsar_reset_hold(Object *obj, ResetType type)
++{
++    MacPulsarState *s = MAC_PULSAR(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[PULSAR_REG_FREQ] = PULSAR_FREQ_HIGH;
++    s->regs[PULSAR_REG_TBEN] = PULSAR_TB_RUN << PULSAR_TB_SHIFT |
++                               PULSAR_TB_RUN;
++    s->pointer = 0;
++    s->has_pointer = false;
++}
++
++/* After the CPUs, which forget the level of their pins in their own reset */
++static void mac_pulsar_reset_exit(Object *obj, ResetType type)
++{
++    mac_pulsar_update_tben(MAC_PULSAR(obj));
++}
++
++static void mac_pulsar_init(Object *obj)
++{
++    MacPulsarState *s = MAC_PULSAR(obj);
++
++    qdev_init_gpio_out_named(DEVICE(obj), s->tben, MAC_PULSAR_TBEN,
++                             MAC_PULSAR_NUM_CPUS);
++}
++
++static const VMStateDescription vmstate_mac_pulsar = {
++    .name = TYPE_MAC_PULSAR,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, MacPulsarState),
++        VMSTATE_UINT8_ARRAY(regs, MacPulsarState, PULSAR_NUM_REGS),
++        VMSTATE_UINT8(pointer, MacPulsarState),
++        VMSTATE_BOOL(has_pointer, MacPulsarState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void mac_pulsar_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++    ResettableClass *rc = RESETTABLE_CLASS(oc);
++
++    dc->desc = "Power Mac G5 clock chip";
++    dc->vmsd = &vmstate_mac_pulsar;
++    rc->phases.hold = mac_pulsar_reset_hold;
++    rc->phases.exit = mac_pulsar_reset_exit;
++    k->event = mac_pulsar_event;
++    k->recv = mac_pulsar_recv;
++    k->send = mac_pulsar_send;
++}
++
++static const TypeInfo mac_pulsar_types[] = {
++    {
++        .name = TYPE_MAC_PULSAR,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(MacPulsarState),
++        .instance_init = mac_pulsar_init,
++        .class_init = mac_pulsar_class_init,
++    },
++};
++
++DEFINE_TYPES(mac_pulsar_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 67ff813f..35ddabce 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m_ras.c'))
+ 
+ # Mac devices
+ system_ss.add(when: 'CONFIG_MAC_FCU', if_true: files('mac_fcu.c'))
++system_ss.add(when: 'CONFIG_MAC_PULSAR', if_true: files('mac_pulsar.c'))
+ system_ss.add(when: 'CONFIG_U3_VSP', if_true: files('u3_vsp.c'))
+ system_ss.add(when: 'CONFIG_MOS6522', if_true: files('mos6522.c'))
+ stub_ss.add(files('mos6522-stub.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 924b375f..d46236c9 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -478,3 +478,8 @@ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain
+ # mac_fcu.c
+ mac_fcu_read(uint8_t reg, uint16_t val) "reg 0x%02x -> 0x%04x"
+ mac_fcu_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
++
++# mac_pulsar.c
++mac_pulsar_read(uint8_t reg, uint8_t val) "reg 0x%02x -> 0x%02x"
++mac_pulsar_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
++mac_pulsar_slew(uint8_t val) "0x%02x"
+diff --git a/include/hw/misc/mac_pulsar.h b/include/hw/misc/mac_pulsar.h
+new file mode 100644
+index 00000000..cae7d339
+--- /dev/null
++++ b/include/hw/misc/mac_pulsar.h
+@@ -0,0 +1,16 @@
++/*
++ * Clock chip of the Power Mac G5 ("pulsar")
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_MAC_PULSAR_H
++#define HW_MISC_MAC_PULSAR_H
++
++#define TYPE_MAC_PULSAR         "mac-pulsar"
++
++/* Outputs for the time base enable pins of the CPUs */
++#define MAC_PULSAR_TBEN         "tben"
++#define MAC_PULSAR_NUM_CPUS     2
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

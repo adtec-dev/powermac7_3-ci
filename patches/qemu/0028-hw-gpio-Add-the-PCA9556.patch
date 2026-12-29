@@ -1,0 +1,199 @@
+From b192f02262dcc2a82929933bc26302bc13317cd5 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:35:35 +0900
+Subject: [PATCH] hw/gpio: Add the PCA9556
+
+The Power Mac G5 has one for the core voltage of each CPU.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/gpio/Kconfig           |   4 ++
+ hw/gpio/meson.build       |   1 +
+ hw/gpio/pca9556.c         | 128 ++++++++++++++++++++++++++++++++++++++
+ include/hw/gpio/pca9556.h |  12 ++++
+ 4 files changed, 145 insertions(+)
+ create mode 100644 hw/gpio/pca9556.c
+ create mode 100644 include/hw/gpio/pca9556.h
+
+diff --git a/hw/gpio/Kconfig b/hw/gpio/Kconfig
+index 34ec27d2..a40494ba 100644
+--- a/hw/gpio/Kconfig
++++ b/hw/gpio/Kconfig
+@@ -27,6 +27,10 @@ config PCA9554
+     bool
+     depends on I2C
+ 
++config PCA9556
++    bool
++    depends on I2C
++
+ config PCF8574
+     bool
+     depends on I2C
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index b465db25..c905ebfd 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -4,6 +4,7 @@ system_ss.add(when: 'CONFIG_GPIO_MPC8XXX', if_true: files('mpc8xxx.c'))
+ system_ss.add(when: 'CONFIG_GPIO_PWR', if_true: files('gpio_pwr.c'))
+ system_ss.add(when: 'CONFIG_PCA9552', if_true: files('pca9552.c'))
+ system_ss.add(when: 'CONFIG_PCA9554', if_true: files('pca9554.c'))
++system_ss.add(when: 'CONFIG_PCA9556', if_true: files('pca9556.c'))
+ system_ss.add(when: 'CONFIG_PL061', if_true: files('pl061.c'))
+ system_ss.add(when: 'CONFIG_ZAURUS_SCOOP', if_true: files('zaurus.c'))
+ 
+diff --git a/hw/gpio/pca9556.c b/hw/gpio/pca9556.c
+new file mode 100644
+index 00000000..9e60ac48
+--- /dev/null
++++ b/hw/gpio/pca9556.c
+@@ -0,0 +1,128 @@
++/*
++ * PCA9556 8-bit I2C I/O port
++ *
++ * Data sheet: Philips Semiconductors, PCA9556, 2002 Mar 28. Nothing can drive
++ * the pins from outside: one that is an input reads high. I/O0 being open
++ * drain is not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/gpio/pca9556.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(PCA9556State, PCA9556)
++
++/* "Registers", page 4, for the numbers and the defaults */
++enum {
++    PCA9556_REG_INPUT,
++    PCA9556_REG_OUTPUT,
++    PCA9556_REG_POLARITY,
++    PCA9556_REG_CONFIG,
++    PCA9556_NUM_REGS,
++};
++
++#define PCA9556_OUTPUT_DEFAULT      0x00
++#define PCA9556_POLARITY_DEFAULT    0xf0
++#define PCA9556_CONFIG_DEFAULT      0xff
++
++struct PCA9556State {
++    I2CSlave parent_obj;
++
++    uint8_t regs[PCA9556_NUM_REGS];     /* the first one is not used */
++    uint8_t pointer;
++    bool has_pointer;
++};
++
++/* Inputs, where a bit of the configuration is set, can be inverted */
++static uint8_t pca9556_read_pins(PCA9556State *s)
++{
++    uint8_t inputs = s->regs[PCA9556_REG_CONFIG];
++
++    return (s->regs[PCA9556_REG_OUTPUT] & ~inputs) |
++           (~s->regs[PCA9556_REG_POLARITY] & inputs);
++}
++
++static uint8_t pca9556_recv(I2CSlave *i2c)
++{
++    PCA9556State *s = PCA9556(i2c);
++
++    if (s->pointer == PCA9556_REG_INPUT) {
++        return pca9556_read_pins(s);
++    }
++    return s->regs[s->pointer];
++}
++
++static int pca9556_send(I2CSlave *i2c, uint8_t data)
++{
++    PCA9556State *s = PCA9556(i2c);
++
++    if (!s->has_pointer) {
++        s->pointer = data % PCA9556_NUM_REGS;
++        s->has_pointer = true;
++    } else if (s->pointer != PCA9556_REG_INPUT) {
++        s->regs[s->pointer] = data;
++    }
++    return 0;
++}
++
++static int pca9556_event(I2CSlave *i2c, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        PCA9556(i2c)->has_pointer = false;
++    }
++    return 0;
++}
++
++static void pca9556_reset_hold(Object *obj, ResetType type)
++{
++    PCA9556State *s = PCA9556(obj);
++
++    s->regs[PCA9556_REG_INPUT] = 0;
++    s->regs[PCA9556_REG_OUTPUT] = PCA9556_OUTPUT_DEFAULT;
++    s->regs[PCA9556_REG_POLARITY] = PCA9556_POLARITY_DEFAULT;
++    s->regs[PCA9556_REG_CONFIG] = PCA9556_CONFIG_DEFAULT;
++    s->pointer = 0;
++    s->has_pointer = false;
++}
++
++static const VMStateDescription vmstate_pca9556 = {
++    .name = TYPE_PCA9556,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, PCA9556State),
++        VMSTATE_UINT8_ARRAY(regs, PCA9556State, PCA9556_NUM_REGS),
++        VMSTATE_UINT8(pointer, PCA9556State),
++        VMSTATE_BOOL(has_pointer, PCA9556State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void pca9556_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    dc->desc = "PCA9556 I/O port";
++    dc->vmsd = &vmstate_pca9556;
++    RESETTABLE_CLASS(oc)->phases.hold = pca9556_reset_hold;
++    k->event = pca9556_event;
++    k->recv = pca9556_recv;
++    k->send = pca9556_send;
++}
++
++static const TypeInfo pca9556_types[] = {
++    {
++        .name = TYPE_PCA9556,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(PCA9556State),
++        .class_init = pca9556_class_init,
++    },
++};
++
++DEFINE_TYPES(pca9556_types)
+diff --git a/include/hw/gpio/pca9556.h b/include/hw/gpio/pca9556.h
+new file mode 100644
+index 00000000..709c91a4
+--- /dev/null
++++ b/include/hw/gpio/pca9556.h
+@@ -0,0 +1,12 @@
++/*
++ * PCA9556 8-bit I2C I/O port
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_GPIO_PCA9556_H
++#define HW_GPIO_PCA9556_H
++
++#define TYPE_PCA9556 "pca9556"
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

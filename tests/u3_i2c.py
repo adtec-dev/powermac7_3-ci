@@ -144,6 +144,14 @@ READS = [
     ("AD7417 TOTI", 0, 0x58, [3], [0x50, 0]),
     ("cpuid", 0, 0xA0, [0, 0], [0x6F, 0xA0, 0x0F, 0x09]),
     ("cpuid fan limits", 0, 0xA0, [0, 0x4C], [1, 0x2C, 0x0C, 0x80]),
+    ("AD7417 of CPU B", 0, 0x5A, [0], [35, 0]),
+    ("cpuid of CPU B", 0, 0xA2, [0, 0x44], [0x9D, 0xA1, 0xF5, 0xF8]),
+    ("PCA9556 output", 0, 0x30, [1], [0]),
+    ("PCA9556 polarity", 0, 0x30, [2], [0xF0]),
+    ("PCA9556 configuration", 0, 0x32, [3], [0xFF]),
+    ("clock at the high frequency", 0, 0xD4, [0x19], [5]),
+    ("clock time bases running", 0, 0xD4, [0x2E], [0x22]),
+    ("cereal", 1, 0xC0, [0], [0]),
     ("FCU RPM fans", 1, 0x5E, [0x0D], [0x7F]),
     ("FCU PWM fans", 1, 0x5E, [0x2D], [0x06]),
 ]
@@ -178,6 +186,21 @@ def main():
     hi, lo = read_netbsd(q, 1, 0x5E, 2)
     ok &= check("FCU fan 3 at 1500 rpm", (hi << 8 | lo) >> 3, 1500)
 
+    for reg, val in ((1, 0x51), (2, 0), (3, 0)):
+        write(q, 0, 0x32, [reg, val])
+    write(q, 0, 0x32, [0])
+    ok &= check("PCA9556 pins as driven", read_linux(q, 0, 0x32, 1), [0x51])
+    write(q, 0, 0x30, [3])
+    ok &= check("PCA9556 of CPU A as it was", read_linux(q, 0, 0x30, 1),
+                [0xFF])
+
+    write(q, 0, 0xD4, [0xC1])
+    write(q, 0, 0xD4, [0x19])
+    ok &= check("clock at the low frequency", read_linux(q, 0, 0xD4, 1), [1])
+    write(q, 0, 0xD4, [0x2E, 0x11])
+    write(q, 0, 0xD4, [0x2E])
+    ok &= check("clock time bases stopped", read_linux(q, 0, 0xD4, 1), [0x11])
+
     ok &= check("nobody at 0x20", write(q, 0, 0x20, [0]), False)
     ok &= check("FCU not on the first bus", write(q, 0, 0x5E, [0]), False)
     ok &= check("DS1775 after a NAK", read_linux(q, 0, 0x94, 2), [30, 0])
@@ -188,6 +211,13 @@ def main():
     start(q, 0, 0x94)
     active = int(q.cmd("readl 0x%x" % MPIC_SRC0)[1], 0) >> 30 & 1
     ok &= check("interrupt at the U3 MPIC", active, 1)
+    q.close()
+
+    q = QTest(sys.argv[1], args=("-nic", "none", "-smp", "1"))
+    for addr in (0x32, 0x5A, 0xA2):
+        ok &= check("-smp 1: nobody at 0x%x" % addr, write(q, 0, addr, [0]),
+                    False)
+    ok &= check("-smp 1: CPU A is there", write(q, 0, 0x58, [0]), True)
     q.close()
     sys.exit(not ok)
 

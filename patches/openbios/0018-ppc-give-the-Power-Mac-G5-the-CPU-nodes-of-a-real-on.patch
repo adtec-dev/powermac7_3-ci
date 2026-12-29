@@ -1,0 +1,139 @@
+From f86b90dc67c0a908cea611b471ec528f530f1e32 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 05:19:36 +0900
+Subject: [PATCH] ppc: give the Power Mac G5 the CPU nodes of a real one
+
+There is one for each CPU.  The second is "stopped", and both Linux and
+NetBSD start it with the GPIO in its "soft-reset".
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c | 97 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 95 insertions(+), 2 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index eedcf0f..65b4fa4 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -504,8 +504,89 @@ ppc64_patch_handlers(void)
+ #pragma GCC diagnostic pop
+ #endif
+ 
++#define G5_MAX_CPUS         2
++#define G5_SOFT_RESET       0x71    /* the GPIO in mac-io, of the first CPU */
++#define G5_L2_SIZE          0x80000
++#define G5_L2_SETS          0x200
++
+ static void
+-cpu_970_init(const struct cpudef *cpu)
++g5_add_l2_cache(void)
++{
++    phandle_t ph;
++
++    fword("new-device");
++    push_str("l2-cache");
++    fword("device-name");
++    push_str("cache");
++    fword("device-type");
++
++    ph = get_cur_dev();
++    set_property(ph, "cache-unified", "", 0);
++    set_int_property(ph, "d-cache-size", G5_L2_SIZE);
++    set_int_property(ph, "d-cache-sets", G5_L2_SETS);
++    set_int_property(ph, "i-cache-size", G5_L2_SIZE);
++    set_int_property(ph, "i-cache-sets", G5_L2_SETS);
++    set_int_property(ph, "clock-frequency",
++                     fw_cfg_read_i32(FW_CFG_PPC_CLOCKFREQ));
++    fword("finish-device");
++}
++
++/*
++ * What Open Firmware 5.1.8f7 has on a PowerMac7,3. Left out is "cpu-info",
++ * as it is not known what is in it.
++ */
++static void
++g5_add_cpu(const struct cpudef *cpu, int index)
++{
++    static const char * const flags[] = {
++        "64-bit", "32-64-bridge", "general-purpose", "data-streams",
++        "graphics", "performance-monitor", "altivec",
++    };
++    char buf[32];
++    phandle_t ph, cpuid;
++    unsigned int i;
++
++    cpu_generic_init(cpu);
++    ph = get_cur_dev();
++    for (i = 0; i < sizeof(flags) / sizeof(flags[0]); i++)
++        set_property(ph, flags[i], "", 0);
++
++    set_int_property(ph, "reg", index);
++    set_int_property(ph, "cpu#", index);
++    set_int_property(ph, "soft-reset", G5_SOFT_RESET + index);
++    set_int_property(ph, "dcbz", cpu->dcache_block_size);
++    set_int_property(ph, "config-bus-frequency",
++                     fw_cfg_read_i32(FW_CFG_PPC_BUSFREQ));
++    /* The others wait for their soft reset */
++    if (index > 0)
++        set_property(ph, "state", "stopped", sizeof("stopped"));
++
++    snprintf(buf, sizeof(buf), "/u3/i2c/cpuid@%x", 0xa0 + index * 2);
++    cpuid = find_dev(buf);
++    if (cpuid)
++        set_int_property(ph, "cpuid-phandle", cpuid);
++
++    g5_add_l2_cache();
++    fword("finish-device");
++
++    snprintf(buf, sizeof(buf), "cpu%d", index);
++    set_property(find_dev("/aliases"), buf, index ? "/cpus/@1" : "/cpus/@0",
++                 sizeof("/cpus/@0"));
++}
++
++static void
++g5_add_cpus(const struct cpudef *cpu)
++{
++    struct cpudef g5 = *cpu;
++    int i, n = fw_cfg_read_i16(FW_CFG_NB_CPUS);
++
++    g5.name = "PowerPC,G5";
++    for (i = 0; i < n && i < G5_MAX_CPUS; i++)
++        g5_add_cpu(&g5, i);
++}
++
++static void
++cpu_970_add_node(const struct cpudef *cpu)
+ {
+     cpu_generic_init(cpu);
+ 
+@@ -521,6 +602,15 @@ cpu_970_init(const struct cpudef *cpu)
+     fword("property");
+ 
+     fword("finish-device");
++}
++
++static void
++cpu_970_init(const struct cpudef *cpu)
++{
++    if (machine_id == ARCH_POWERMAC7_3)
++        g5_add_cpus(cpu);
++    else
++        cpu_970_add_node(cpu);
+ 
+ #ifdef CONFIG_PPC_64BITSUPPORT
+     /* The 970 is a PPC64 CPU, so we need to activate
+@@ -1202,7 +1292,10 @@ arch_of_init(void)
+     cpu->initfn(cpu);
+     printk("CPU type %s\n", cpu->name);
+ 
+-    snprintf(buf, sizeof(buf), "/cpus/%s", cpu->name);
++    if (machine_id == ARCH_POWERMAC7_3)
++        snprintf(buf, sizeof(buf), "/cpus/PowerPC,G5@0");
++    else
++        snprintf(buf, sizeof(buf), "/cpus/%s", cpu->name);
+     ofmem_register(find_dev("/memory"), find_dev(buf));
+     node_methods_init(buf);
+     if (machine_id == ARCH_POWERMAC7_3) {
+-- 
+2.54.0 (Apple Git-157)
+
