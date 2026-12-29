@@ -1,0 +1,136 @@
+From f769a1446f2fa4e0da62da09341e24cd810ba435 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 10:44:13 +0900
+Subject: [PATCH] powerpc/oea: let Open Firmware serve its own page faults
+
+Open Firmware 5.1.8f7 of a PowerMac7,3 takes page faults during a client
+interface call, and a 64-bit kernel did not survive them:
+
+- Its handlers keep r0 in SPRG0, where the kernel has cpu_info.  The
+  trampoline used whatever it found there on return, and the kernel
+  stopped after the first character it had printed.  Restore SPRG0.
+
+- oea_init() replaced its vectors, but the kernel has no translations to
+  offer before restore_ofmap(), and hung in the next call.  Without BATs
+  the kernel runs untranslated until then and needs no vectors, so call
+  oea_init() right before pmap_bootstrap(), after the last such call.
+---
+ sys/arch/powerpc/oea/ofw_subr.S       | 14 +++++++++-
+ sys/arch/powerpc/oea/ofwoea_machdep.c | 38 +++++++++++++++++++++------
+ 2 files changed, 43 insertions(+), 9 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/ofw_subr.S b/sys/arch/powerpc/oea/ofw_subr.S
+index 7346824..30b2cc5 100644
+--- a/sys/arch/powerpc/oea/ofw_subr.S
++++ b/sys/arch/powerpc/oea/ofw_subr.S
+@@ -84,10 +84,11 @@
+ #ifdef _LP64
+ #define	OFW_LR		16
+ #define	OFW_FRAME	112
+-#define	OFW_TFRAME	288
++#define	OFW_TFRAME	304
+ #define	OFW_TMSR	112
+ #define	OFW_TSDR1	120
+ #define	OFW_TGPR	128	/* r2, r13-r31: 20 doublewords */
++#define	OFW_TSPRG0	288
+ #define	OFW_STKTOP	48
+ #else
+ #define	OFW_LR		4
+@@ -95,6 +96,7 @@
+ #define	OFW_TFRAME	48
+ #define	OFW_TMSR	8
+ #define	OFW_TSDR1	12
++#define	OFW_TSPRG0	16
+ #define	OFW_STKTOP	16
+ #endif
+ 
+@@ -355,6 +357,13 @@ ENTRY_NOPROFILE(openfirmware_trampoline)
+ 	addi	%r5,%r5,_C_LABEL(ofw_battable)@l
+ 	stptr	%r5,CI_BATTABLE(%r4)
+ 
++	/*
++	 * SPRG0 is cpu_info to the kernel, but the firmware may have a use
++	 * of its own for it: the exception handlers of Apple's keep r0
++	 * there.  SPRG1-3 are scratch.
++	 */
++	stptr	%r4,OFW_TSPRG0(%r1)
++
+ 	lis	%r4,ofentry@ha		/* get firmware entry point */
+ 	ldptr	%r4,ofentry@l(%r4)
+ 	mtlr	%r4
+@@ -382,6 +391,9 @@ ENTRY_NOPROFILE(openfirmware_trampoline)
+ 	mtmsr	%r0
+ 	isync
+ 
++	ldptr	%r4,OFW_TSPRG0(%r1)	/* restore cpu_info */
++	mtsprg0	%r4
++
+ 	/* curcpu()->ci_battable = &battable */
+ 	GET_CPUINFO(%r4)
+ 	lis	%r5,_C_LABEL(battable)@ha
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index 2c2fb7c..5306bd1 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -241,6 +241,20 @@ ofwoea_map_console_fb(void)
+ }
+ #endif
+ 
++static void
++ofwoea_install_vectors(void)
++{
++
++	oea_init(pic_ext_intr);
++
++	/*
++	 * Now that we've installed our own exception vectors,
++	 * ensure that exceptions that happen while running
++	 * firmware code fall into ours.
++	 */
++	ofwmsr &= ~PSL_IP;
++}
++
+ void
+ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ {
+@@ -319,14 +333,10 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	if (ofw_quiesce)
+ 		OF_quiesce();
+ 
+-	oea_init(pic_ext_intr);
+-
+-	/*
+-	 * Now that we've installed our own exception vectors,
+-	 * ensure that exceptions that happen while running
+-	 * firmware code fall into ours.
+-	 */
+-	ofwmsr &= ~PSL_IP;
++#ifdef PPC_OEA
++	/* This turns translation on, which the console needs. */
++	ofwoea_install_vectors();
++#endif
+ 
+ 	/* Initialize bus_space */
+ 	ofwoea_bus_space_init();
+@@ -339,6 +349,18 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ #if defined(PPC_OEA64_SLB)
+ 	ofwoea_papr_probe();
+ #endif
++
++#ifndef PPC_OEA
++	/*
++	 * Without BATs we run untranslated until the page table is there,
++	 * and need no vectors before that.  The firmware does: that of a
++	 * G5 takes page faults during a call, which ours cannot serve
++	 * before restore_ofmap().  So leave it its own until now, after
++	 * the last call before that.
++	 */
++	ofwoea_install_vectors();
++#endif
++
+ 	pmap_bootstrap(startkernel, endkernel);
+ 
+ /* as far as I can tell, the pmap_setup_seg0 stuff is horribly broken */
+-- 
+2.54.0 (Apple Git-157)
+

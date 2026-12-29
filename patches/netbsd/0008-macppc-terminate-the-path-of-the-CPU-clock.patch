@@ -1,0 +1,29 @@
+From a27d4cc03e8b953829e6a3c8214dd1fea2068078 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 10:40:23 +0900
+Subject: [PATCH] macppc: terminate the path of the CPU clock
+
+OF_package_to_path() returns the length and no NUL.  On a PowerMac7,3
+what was on the stack came after the name, and OF_open() got that too.
+---
+ sys/arch/macppc/macppc/machdep.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/sys/arch/macppc/macppc/machdep.c b/sys/arch/macppc/macppc/machdep.c
+index c08accb..c8671fd 100644
+--- a/sys/arch/macppc/macppc/machdep.c
++++ b/sys/arch/macppc/macppc/machdep.c
+@@ -159,7 +159,9 @@ initppc(u_int startkernel, u_int endkernel, char *args)
+ 			ch = OF_peer(ch);
+ 		}
+ 		if (clock != 0) {
+-			OF_package_to_path(clock, buffer, 128);
++			/* The firmware does not terminate it */
++			memset(buffer, 0, sizeof(buffer));
++			OF_package_to_path(clock, buffer, sizeof(buffer) - 1);
+ 			printf("clock %s\n", buffer);
+ 			
+ 			int clock_ih = OF_open(buffer);
+-- 
+2.54.0 (Apple Git-157)
+
