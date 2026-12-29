@@ -1,0 +1,31 @@
+name: curve
+on:
+  push:
+    branches: [p-ec]
+    paths: [tests/curve.c, .github/workflows/curve.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  curve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/w/tools
+          key: tools-9f5971584-1
+          fail-on-cache-miss: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52427666621 -n userland -D user
+          tar -x --zstd -f user/userland.tar.zst destdir
+          mkdir out
+          /home/runner/w/tools/bin/powerpc64--netbsd-gcc --sysroot=$PWD/destdir \
+              -O2 -Wall -Wextra -Werror -o out/curve tests/curve.c -lcrypto -lcrypt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: curve
+          path: out
