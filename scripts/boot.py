@@ -71,13 +71,15 @@ def boot(args, limit):
 
 def main():
     qemu, bios, data, disk = sys.argv[1:5]
+    mem = os.environ.get('G5_MEM', '512')
     limit = int(sys.argv[5]) if len(sys.argv) > 5 else 600
     buf = boot([os.path.abspath(qemu), '-L', data, '-bios', bios,
-                '-M', 'powermac7_3', '-m', '512', '-nographic', '-snapshot',
+                '-M', 'powermac7_3', '-m', mem, '-nographic', '-snapshot',
                 '-nic', 'none', '-prom-env', 'auto-boot?=false',
                 '-drive', 'file=%s,format=raw,if=ide' % disk], limit)
     env = re.search(r'ENVSTAT-BEGIN\n(.*?)ENVSTAT-END', buf, re.S)
     env = env.group(1) if env else ''
+    total = re.search(r'total memory = (\d+) MB', buf)
     checks = [
         ('reached the login prompt', 'login: ' in buf),
         ('no panic', not re.search(PANIC, buf)),
@@ -85,6 +87,8 @@ def main():
         ('a fan', re.search(r'\d+.*RPM', env)),
         ('setjmp', 'JMP-END good' in buf),
         ("NetBSD's own setjmp tests", buf.count('ATF end good') == 3),
+        ('disk DMA', buf.count('DMA ok') == 3),
+        ('all of the memory', total and int(total.group(1)) == int(mem)),
         ('elliptic curves', buf.count('CURVE ok') == 5),
         ('nothing dumped core', 'core dumped' not in buf),
     ]

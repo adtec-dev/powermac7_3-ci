@@ -56,6 +56,19 @@ for c in /*.core; do
 	kdump -f /var/tmp/kt | grep -E 'NAMI|mmap|PSIG|SIG' | tail -120
 done
 EOF
+[ -n "$REAL" ] || cat >> "$R/etc/rc.local" <<'EOF'
+# past the caches, over the HFS partition behind its only file
+f=/var/tmp/random
+dd if=/dev/urandom of=$f bs=64k count=512 2>/dev/null
+dd if=$f of=/dev/rwd0c bs=64k seek=1000
+want=$(openssl sha1 < $f)
+for i in 1 2 3; do
+	got=$(dd if=/dev/rwd0c bs=64k skip=1000 count=512 2>/dev/null |
+	    openssl sha1)
+	[ "$got" = "$want" ] && echo "DMA ok" || echo "DMA bad $got $want"
+done
+rm $f
+EOF
 [ -z "$REAL" ] || {
 	# for the real machine: reach it over the network, keep the logs, and
 	# go back to the firmware after 20 minutes unless there is a /stay

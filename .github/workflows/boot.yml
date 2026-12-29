@@ -42,6 +42,11 @@ permissions:
 jobs:
   boot:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        # what the real one has is 2 GB, and 1.5 GB more above 4 GB
+        mem: [512, 3584]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -50,6 +55,7 @@ jobs:
       BUILD_BRANCH: ${{ inputs.branch || 'main' }}
       OPENBIOS_RUN: ${{ inputs.openbios }}
       NETBSD_RUN: ${{ inputs.netbsd }}
+      G5_MEM: ${{ matrix.mem }}
     steps:
       - uses: actions/checkout@v4
       - name: fetch the builds
@@ -124,13 +130,13 @@ jobs:
           python3 scripts/boot.py in/qemu/build/qemu-system-ppc64 \
               in/openbios/openbios-qemu.elf in/qemu/pc-bios g5.img 300
       - name: hash the root for the real machine
-        if: inputs.real
+        if: inputs.real && matrix.mem == 512
         run: |
           cp in/kernel/ofwboot.xcf in/kernel/netbsd .
           gunzip -c root.img.gz | sha1sum
           sha1sum ofwboot.xcf netbsd
       - uses: actions/upload-artifact@v4
-        if: inputs.real
+        if: inputs.real && matrix.mem == 512
         with:
           name: real-root
           path: |
@@ -139,7 +145,7 @@ jobs:
           compression-level: 0
           retention-days: 7
       - name: boot with the screen as console
-        if: always() && steps.fetch.outputs.ready == 'yes'
+        if: always() && steps.fetch.outputs.ready == 'yes' && matrix.mem == 512
         run: |
           chmod +x in/qemu/build/qemu-system-ppc64
           timeout 700 python3 -u scripts/boot_screen.py \
@@ -148,7 +154,7 @@ jobs:
               shots 600
           cat shots/trace.txt shots/serial.txt || true
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && matrix.mem == 512
         with:
           name: shots
           path: shots
