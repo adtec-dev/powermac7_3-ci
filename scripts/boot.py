@@ -115,7 +115,7 @@ def main():
     limit = int(sys.argv[5]) if len(sys.argv) > 5 else 600
     buf, naps = boot([os.path.abspath(qemu), '-L', data, '-bios', bios,
                 '-M', 'powermac7_3', '-m', mem, '-nographic', '-snapshot',
-                '-nic', 'none', '-prom-env', 'auto-boot?=false',
+                '-nic', 'user,model=sungem', '-prom-env', 'auto-boot?=false',
                 '-drive', 'file=%s,format=raw,if=ide' % disk], limit)
     env = re.search(r'ENVSTAT-BEGIN\n(.*?)ENVSTAT-END', buf, re.S)
     env = env.group(1) if env else ''
@@ -132,6 +132,7 @@ def main():
          buf.count('SLEEP ok') == 3 and buf.count('WAKE ok') == 4),
         ('sleep and wakeup', naps == 2 and buf.count('NAP ok') == 2 and
          buf.count('NAP disk ok') == 2),
+        ('Ethernet before and after', buf.count('LAN ok') == 6),
         ('all of the memory', total and int(total.group(1)) == int(mem)),
         ('elliptic curves', buf.count('CURVE ok') == 5),
         ('the CPUs agree on the time',

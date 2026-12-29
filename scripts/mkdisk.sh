@@ -67,12 +67,19 @@ for i in 1 2 3; do
 	    openssl sha1)
 	[ "$got" = "$want" ] && echo "DMA ok" || echo "DMA bad $got $want"
 done
+# QEMU answers for the gateway
+lan() {
+	ping -c 1 -w 10 10.0.2.2 > /dev/null && echo "LAN ok" || echo "LAN bad"
+}
+ifconfig gem0 inet 10.0.2.15 netmask 255.255.255.0 up
+lan
 # every device stops and starts again
 for i in 1 2 3; do
 	sysctl -w machdep.sleep=1 && echo "SLEEP ok" || echo "SLEEP bad"
 	got=$(dd if=/dev/rwd0c bs=64k skip=1000 count=512 2>/dev/null |
 	    openssl sha1)
 	[ "$got" = "$want" ] && echo "WAKE ok" || echo "WAKE bad $got $want"
+	lan
 done
 envstat | grep -q 'degC' && echo "WAKE ok" || echo "WAKE bad sensors"
 # and the power goes, but for the memory; boot.py wakes the machine up
@@ -81,6 +88,7 @@ for i in 1 2; do
 	got=$(dd if=/dev/rwd0c bs=64k skip=1000 count=512 2>/dev/null |
 	    openssl sha1)
 	[ "$got" = "$want" ] && echo "NAP disk ok" || echo "NAP disk bad $got"
+	lan
 done
 rm $f
 EOF

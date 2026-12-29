@@ -1,0 +1,40 @@
+From 5d41131a1f014ec7d98eeb22b2d021d80d02506e Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 22:04:53 +0900
+Subject: [PATCH] bwi: stop the interface before the chip loses its power
+
+bwi_suspend() turned the clock of the chip off, but nobody had stopped
+the interface: the timers for scanning and calibration went on to use
+the registers.  And bwi_resume() did not set the chip up again.
+
+Have pmf(9) stop and start the interface, as it does for other network
+drivers.  FreeBSD and OpenBSD do the same in their suspend and resume.
+---
+ sys/dev/pci/if_bwi_pci.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/sys/dev/pci/if_bwi_pci.c b/sys/dev/pci/if_bwi_pci.c
+index 14029a5b..b7e9c575 100644
+--- a/sys/dev/pci/if_bwi_pci.c
++++ b/sys/dev/pci/if_bwi_pci.c
+@@ -188,12 +188,14 @@ bwi_pci_attach(device_t parent, device_t self, void *aux)
+ 	sc->sc_pci_subvid = PCI_VENDOR(reg);
+ 	sc->sc_pci_subdid = PCI_PRODUCT(reg);
+ 
+-	if (!pmf_device_register(self, bwi_suspend, bwi_resume))
+-		aprint_error_dev(self, "couldn't establish power handler\n");
+-
+ 	error = bwi_attach(sc);
+ 	if (error)
+ 		goto fail;
++
++	if (pmf_device_register(self, bwi_suspend, bwi_resume))
++		pmf_class_network_register(self, &sc->sc_if);
++	else
++		aprint_error_dev(self, "couldn't establish power handler\n");
+ 	return;
+ 
+ fail:
+-- 
+2.54.0 (Apple Git-157)
+
