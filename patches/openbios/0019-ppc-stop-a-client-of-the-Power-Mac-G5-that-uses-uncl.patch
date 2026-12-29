@@ -1,4 +1,4 @@
-From 40400a74150dd3176ed6382172bec97e9a7a04b0 Mon Sep 17 00:00:00 2001
+From 7828fd6f1c32b5cbeceae0065c2cc823279df431 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 09:25:38 +0900
 Subject: [PATCH] ppc: stop a client of the Power Mac G5 that uses unclaimed
@@ -12,11 +12,11 @@ Claim the sections of an XCOFF program, so that it can run at all.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- arch/ppc/qemu/init.c      |  5 +++++
- arch/ppc/qemu/ofmem.c     | 26 +++++++++++++++++++++++++-
+ arch/ppc/qemu/init.c      |  5 ++++
+ arch/ppc/qemu/ofmem.c     | 26 +++++++++++++++++++-
  include/drivers/drivers.h |  1 +
- libopenbios/xcoff_load.c  | 27 +++++++++++++++++++++++++++
- 4 files changed, 58 insertions(+), 1 deletion(-)
+ libopenbios/xcoff_load.c  | 50 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 81 insertions(+), 1 deletion(-)
 
 diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
 index eedcf0f..c95e947 100644
@@ -107,10 +107,10 @@ index 8f59177..c5f0ba5 100644
  extern int has_adb(void);
  #else
 diff --git a/libopenbios/xcoff_load.c b/libopenbios/xcoff_load.c
-index 108da5c..c03c343 100644
+index 108da5c..c66a048 100644
 --- a/libopenbios/xcoff_load.c
 +++ b/libopenbios/xcoff_load.c
-@@ -17,6 +17,7 @@
+@@ -17,12 +17,17 @@
  #include "config.h"
  #include "libopenbios/bindings.h"
  #include "libopenbios/initprogram.h"
@@ -118,12 +118,22 @@ index 108da5c..c03c343 100644
  #include "libopenbios/xcoff_load.h"
  #include "libc/diskio.h"
  
-@@ -36,6 +37,27 @@ extern void             flush_icache_range( char *start, char *stop );
+ #include "arch/common/xcoff.h"
+ 
+ #ifdef CONFIG_PPC
++#include "drivers/drivers.h"
++
++#define LOAD_SIZE	0x800000	/* claimed at load-base by init.c */
++
+ extern void             flush_icache_range( char *start, char *stop );
+ #endif
+ 
+@@ -36,6 +41,45 @@ extern void             flush_icache_range( char *start, char *stop );
      do { } while (0)
  #endif
  
 +#ifdef CONFIG_PPC
-+/* The program finds its sections claimed and mapped */
++/* The sections may share a page; what is claimed already stays so */
 +static void
 +claim_section(COFF_scnhdr_t *shdr)
 +{
@@ -134,30 +144,49 @@ index 108da5c..c03c343 100644
 +	if (shdr->s_size == 0)
 +		return;
 +
-+	/* Two sections can share a page: what is claimed already stays so */
 +	ofmem_claim_phys(start, size, 0);
 +	ofmem_claim_virt(start, size, 0);
 +	ofmem_map(start, start, size, -1);
 +}
-+#else
-+#define claim_section(shdr)	do { } while (0)
++
++/* On a real Power Mac G5 the program has its sections, and what is left of
++ * the memory at load-base is not claimed any more.
++ */
++static void
++claim_program(ucell base, COFF_scnhdr_t *shdr, int n)
++{
++	if (!is_powermac7_3())
++		return;
++
++	ofmem_unmap(base, LOAD_SIZE);
++	ofmem_release_virt(base, LOAD_SIZE);
++	ofmem_release_phys(base, LOAD_SIZE);
++
++	for (; n > 0; n--, shdr++) {
++		if (strcmp(shdr->s_name, ".text") == 0 ||
++		    strcmp(shdr->s_name, ".data") == 0 ||
++		    strcmp(shdr->s_name, ".bss") == 0)
++			claim_section(shdr);
++	}
++}
 +#endif
 +
  int 
  is_xcoff(COFF_filehdr_t *fhdr)
  {
-@@ -201,6 +223,11 @@ xcoff_init_program(void)
- 			shdr->s_name, offset, shdr->s_scnptr,
- 			shdr->s_vaddr, shdr->s_size);
+@@ -233,6 +277,12 @@ xcoff_init_program(void)
+ 	feval("load-state >ls.entry !");
+ 	feval("xcoff load-state >ls.file-type !");
  
-+		if (strcmp(shdr->s_name, ".text") == 0 ||
-+		    strcmp(shdr->s_name, ".data") == 0 ||
-+		    strcmp(shdr->s_name, ".bss") == 0)
-+			claim_section(shdr);
++#ifdef CONFIG_PPC
++	/* Last, as the program can overlap the file it came from */
++	claim_program(pointer2cell(base), (COFF_scnhdr_t *)(base +
++	    sizeof(COFF_filehdr_t) + sizeof(COFF_aouthdr_t)), fhdr->f_nscns);
++#endif
 +
- 		if (strcmp(shdr->s_name, ".text") == 0) {
- 
- 			memcpy((char*)(uintptr_t)shdr->s_vaddr, base + shdr->s_scnptr,
+ 	arch_init_program();
+ 	
+ 	feval("-1 state-valid !");
 -- 
 2.54.0 (Apple Git-157)
 
