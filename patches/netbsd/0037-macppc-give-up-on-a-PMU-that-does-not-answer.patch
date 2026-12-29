@@ -1,0 +1,145 @@
+From 3cce421ea55ac34da2da89c829d2fe2a8a1c58c0 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:25:24 +0900
+Subject: [PATCH 37/39] macppc: give up on a PMU that does not answer
+
+pmu_send() waited for the handshake without a limit, and with interrupts
+blocked, so a PMU that missed a byte hung the machine. Return -1 after a
+second instead, which the callers that care already look for. Clear the
+answer then, as the others go by what is in it.
+---
+ sys/arch/macppc/dev/pmu.c | 65 +++++++++++++++++++++++++++++++--------
+ 1 file changed, 52 insertions(+), 13 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
+index 780aa28c..077d118e 100644
+--- a/sys/arch/macppc/dev/pmu.c
++++ b/sys/arch/macppc/dev/pmu.c
+@@ -67,6 +67,8 @@ __KERNEL_RCSID(0, "$NetBSD: pmu.c,v 1.47 2025/09/21 19:13:48 thorpej Exp $");
+ #define PMU_OUT		0x3	/* sending out a command */
+ #define PMU_IN		0x4	/* receiving data */
+ 
++#define PMU_TIMEOUT_US	1000000	/* any; it takes far less when it works */
++
+ static void pmu_attach(device_t, device_t, void *);
+ static int pmu_match(device_t, cfdata_t, void *);
+ static void pmu_autopoll(void *, int);
+@@ -486,6 +488,23 @@ pmu_read_reg(struct pmu_softc *sc, int offset)
+ 	return bus_space_read_1(sc->sc_memt, sc->sc_memh, offset);
+ }
+ 
++/*
++ * Wait for the PMU to move its side of the handshake.  Without a limit a PMU
++ * that does not answer would hang the machine, with interrupts blocked.
++ */
++static bool
++pmu_wait_intr(struct pmu_softc *sc, bool up)
++{
++	int us;
++
++	for (us = 0; (pmu_intr_state(sc) != 0) != up; us++) {
++		if (us == PMU_TIMEOUT_US)
++			return false;
++		delay(1);
++	}
++	return true;
++}
++
+ static inline int
+ pmu_send_byte(struct pmu_softc *sc, uint8_t data)
+ {
+@@ -494,10 +513,13 @@ pmu_send_byte(struct pmu_softc *sc, uint8_t data)
+ 	pmu_write_reg(sc, vSR, data);
+ 	pmu_ack_off(sc);
+ 	/* wait for intr to come up */
+-	/* XXX should add a timeout and bail if it expires */
+-	do {} while (pmu_intr_state(sc) == 0);
++	if (!pmu_wait_intr(sc, true)) {
++		pmu_ack_on(sc);
++		return -1;
++	}
+ 	pmu_ack_on(sc);
+-	do {} while (pmu_intr_state(sc));
++	if (!pmu_wait_intr(sc, false))
++		return -1;
+ 	pmu_ack_on(sc);
+ 	DPRINTF(" %02x>", data);
+ 	return 0;
+@@ -512,9 +534,13 @@ pmu_read_byte(struct pmu_softc *sc, uint8_t *data)
+ 	__USE(junk);
+ 	pmu_ack_off(sc);
+ 	/* wait for intr to come up */
+-	do {} while (pmu_intr_state(sc) == 0);
++	if (!pmu_wait_intr(sc, true)) {
++		pmu_ack_on(sc);
++		return -1;
++	}
+ 	pmu_ack_on(sc);
+-	do {} while (pmu_intr_state(sc));
++	if (!pmu_wait_intr(sc, false))
++		return -1;
+ 	*data = pmu_read_reg(sc, vSR);
+ 	DPRINTF(" <%02x", *data);
+ 	return 0;
+@@ -536,19 +562,23 @@ pmu_send(void *cookie, int cmd, int length, uint8_t *in_msg, int rlen,
+ 	pmu_write_reg(sc, vIER, intreg);
+ 
+ 	/* wait idle */
+-	do {} while (pmu_intr_state(sc));
++	if (!pmu_wait_intr(sc, false))
++		goto fail;
+ 	sc->sc_error = 0;
+ 
+ 	/* send command */
+-	pmu_send_byte(sc, cmd);
++	if (pmu_send_byte(sc, cmd) < 0)
++		goto fail;
+ 
+ 	/* send length if necessary */
+ 	if (pm_send_cmd_type[cmd] < 0) {
+-		pmu_send_byte(sc, length);
++		if (pmu_send_byte(sc, length) < 0)
++			goto fail;
+ 	}
+ 
+ 	for (i = 0; i < length; i++) {
+-		pmu_send_byte(sc, in_msg[i]);
++		if (pmu_send_byte(sc, in_msg[i]) < 0)
++			goto fail;
+ 		DPRINTF(" next ");
+ 	}
+ 	DPRINTF("done sending\n");
+@@ -560,17 +590,26 @@ pmu_send(void *cookie, int cmd, int length, uint8_t *in_msg, int rlen,
+ 
+ 	/* read command */
+ 	if (rcv_len == 1) {
+-		pmu_read_byte(sc, out_msg);
++		if (pmu_read_byte(sc, out_msg) < 0)
++			goto fail;
+ 		goto done;
+ 	} else
+ 		out_msg[0] = cmd;
+ 	if (rcv_len < 0) {
+-		pmu_read_byte(sc, &out_len);
++		if (pmu_read_byte(sc, &out_len) < 0)
++			goto fail;
+ 		rcv_len = out_len + 1;
+ 	}
+-	for (i = 1; i < uimin(rcv_len, rlen); i++)
+-		pmu_read_byte(sc, &out_msg[i]);
++	for (i = 1; i < uimin(rcv_len, rlen); i++) {
++		if (pmu_read_byte(sc, &out_msg[i]) < 0)
++			goto fail;
++	}
++	goto done;
+ 
++fail:
++	sc->sc_error = EIO;
++	memset(out_msg, 0, rlen);	/* not all callers look at the length */
++	rcv_len = -1;
+ done:
+ 	DPRINTF("\n");
+ 	pmu_write_reg(sc, vIER, (intreg == 0) ? 0 : 0x90);
+-- 
+2.54.0 (Apple Git-157)
+
