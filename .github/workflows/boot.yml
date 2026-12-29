@@ -64,6 +64,15 @@ jobs:
           for w in build netbsd; do
               b=main
               [ $w = netbsd ] || b=$BUILD_BRANCH
+              # One push can start both.  The first to finish would be
+              # booted with the last build of the other; the second
+              # starts this workflow again when it is done.
+              if [ $GITHUB_EVENT_NAME != workflow_dispatch ] &&
+                  gh run list -w $w.yml -b main -L 5 --json status \
+                  -q '.[].status' | grep -qv completed; then
+                  echo "::notice::$w is still running, it will start this again"
+                  exit 0
+              fi
               id=$(gh run list -w $w.yml -b "$b" -s success -L 1 \
                   --json databaseId -q '.[].databaseId')
               if [ -z "$id" ]; then
