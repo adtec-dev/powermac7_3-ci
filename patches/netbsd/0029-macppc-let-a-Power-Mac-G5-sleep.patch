@@ -1,7 +1,7 @@
-From 89209f03f6fb3109213b5359684b3c22409ce6cc Mon Sep 17 00:00:00 2001
+From db4e1872c65498bc9f6dc32dab863ec2ddf56556 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:26:26 +0900
-Subject: [PATCH 29/29] macppc: let a Power Mac G5 sleep
+Subject: [PATCH] macppc: let a Power Mac G5 sleep
 
 machdep.sleep=3 turns everything but the memory off, and the machine goes
 on where it was after a wakeup.  The drivers stop their devices through
@@ -18,11 +18,11 @@ the address in the word at 0x80.
  sys/arch/macppc/dev/pmu.c              |  17 +-
  sys/arch/macppc/dev/pmuvar.h           |   1 +
  sys/arch/macppc/include/pci_machdep.h  |   3 +
- sys/arch/macppc/macppc/g5_sleep.c      | 535 +++++++++++++++++++++++++
+ sys/arch/macppc/macppc/g5_sleep.c      | 536 +++++++++++++++++++++++++
  sys/arch/macppc/macppc/g5_sleep_subr.S | 374 +++++++++++++++++
  sys/arch/macppc/macppc/sleep.c         |  69 +++-
  sys/arch/macppc/pci/u3.c               | 126 +++++-
- 8 files changed, 1123 insertions(+), 6 deletions(-)
+ 8 files changed, 1124 insertions(+), 6 deletions(-)
  create mode 100644 sys/arch/macppc/macppc/g5_sleep.c
  create mode 100644 sys/arch/macppc/macppc/g5_sleep_subr.S
 
@@ -104,10 +104,10 @@ index 9e88a7f4..992d15d1 100644
  
 diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
 new file mode 100644
-index 00000000..d49c147a
+index 00000000..4acb5c96
 --- /dev/null
 +++ b/sys/arch/macppc/macppc/g5_sleep.c
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,536 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -168,6 +168,7 @@ index 00000000..d49c147a
 +#include <machine/trap.h>
 +#include <powerpc/openpic.h>
 +#include <powerpc/spr.h>
++#include <powerpc/oea/spr.h>
 +
 +#include <arch/macppc/dev/dbdma.h>
 +#include <arch/macppc/dev/pmuvar.h>
