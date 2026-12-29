@@ -1,7 +1,7 @@
 From c51ea4c3921e74ef17b12ae803189ccf2d466e05 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 13:09:15 +0900
-Subject: [PATCH 17/19] macppc: use bus_dma for DBDMA, kauai and snapper
+Subject: [PATCH 17/20] macppc: use bus_dma for DBDMA, kauai and snapper
 
 They gave the device the physical address of a buffer, which only works
 as long as the address on the bus is the same.  With the DART of a G5 in
