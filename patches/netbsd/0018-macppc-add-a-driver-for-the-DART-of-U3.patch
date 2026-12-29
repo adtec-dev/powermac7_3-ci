@@ -1,0 +1,467 @@
+From 630091bcbd1ef9d8cedf14efbe3efff073de31e7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 13:09:15 +0900
+Subject: [PATCH 18/20] macppc: add a driver for the DART of U3
+
+The RAM of a Power Mac G5 past the first 2GB starts at 4GB, where a PCI
+device cannot reach it.  U3 has a table that maps the first 2GB of the
+bus to any physical page.  Turn it on if there is RAM up there, and give
+the devices a DMA tag that enters what they load into the table.
+---
+ sys/arch/macppc/conf/files.macppc     |   1 +
+ sys/arch/macppc/include/pci_machdep.h |   1 +
+ sys/arch/macppc/pci/dart.c            | 377 ++++++++++++++++++++++++++
+ sys/arch/macppc/pci/u3.c              |   3 +-
+ sys/arch/macppc/pci/uninorth.c        |   4 +-
+ 5 files changed, 384 insertions(+), 2 deletions(-)
+ create mode 100644 sys/arch/macppc/pci/dart.c
+
+diff --git a/sys/arch/macppc/conf/files.macppc b/sys/arch/macppc/conf/files.macppc
+index fcd8f99..99563b9 100644
+--- a/sys/arch/macppc/conf/files.macppc
++++ b/sys/arch/macppc/conf/files.macppc
+@@ -127,6 +127,7 @@ include "dev/bluetooth/files.bluetooth"
+ device ibmcpc: pcibus, pic_openpic, ipi_openpic, pic_u3_ht
+ attach ibmcpc at mainbus
+ file arch/macppc/pci/u3.c			ibmcpc
++file arch/macppc/pci/dart.c			ibmcpc | uninorth
+ 
+ device ofb: wsemuldisplaydev, rasops8, vcons, drm
+ attach ofb at pci
+diff --git a/sys/arch/macppc/include/pci_machdep.h b/sys/arch/macppc/include/pci_machdep.h
+index aa8a0d0..9e88a7f 100644
+--- a/sys/arch/macppc/include/pci_machdep.h
++++ b/sys/arch/macppc/include/pci_machdep.h
+@@ -52,6 +52,7 @@ void	macppc_pci_attach_hook(device_t, device_t,
+ void	pci_init(int);
+ int	pcidev_to_ofdev(pci_chipset_tag_t, pcitag_t);
+ void	macppc_pci_get_chipset_tag(pci_chipset_tag_t);
++void	dart_init(void);
+ 
+ #endif /* _KERNEL */
+ 
+diff --git a/sys/arch/macppc/pci/dart.c b/sys/arch/macppc/pci/dart.c
+new file mode 100644
+index 0000000..7f1a8e1
+--- /dev/null
++++ b/sys/arch/macppc/pci/dart.c
+@@ -0,0 +1,377 @@
++/*	$NetBSD$	*/
++
++/*-
++ * Copyright (c) 2026 The NetBSD Foundation, Inc.
++ * All rights reserved.
++ *
++ * This code is derived from software contributed to The NetBSD Foundation
++ * by Showta Ishizaki.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE NETBSD FOUNDATION, INC. AND CONTRIBUTORS
++ * ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
++ * TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ */
++
++/*
++ * The DMA Address Relocation Table in Apple's U3 host bridge.
++ *
++ * A PCI device on a Power Mac G5 can put 32 bits of address on the bus.
++ * The RAM past the first 2GB starts at 4GB, above the devices, so no such
++ * address reaches it.  The DART translates the first 2GB of the addresses
++ * that the PCI, HyperTransport and AGP devices use, in pages of 4KB, to any
++ * physical address.  Once it is on there is no way around it: everything
++ * that does DMA has to go through the tag made here.
++ *
++ * For want of a public document the registers and the entries are as Linux
++ * has them in arch/powerpc/sysdev/dart.h and dart_iommu.c.
++ */
++
++#include <sys/cdefs.h>
++__KERNEL_RCSID(0, "$NetBSD$");
++
++#define _POWERPC_BUS_DMA_PRIVATE
++
++#include <sys/param.h>
++#include <sys/bitops.h>
++#include <sys/bus.h>
++#include <sys/cpu.h>
++#include <sys/mutex.h>
++#include <sys/systm.h>
++#include <sys/vmem.h>
++
++#include <uvm/uvm_extern.h>
++#include <uvm/uvm_physseg.h>
++
++#include <dev/ofw/openfirm.h>
++#include <dev/pci/pcivar.h>
++
++#include <machine/autoconf.h>
++#include <machine/pio.h>
++
++#define	DART_CNTL		0x0000
++#define	 DART_CNTL_BASE		__BITS(31,12)	/* page number of the table */
++#define	 DART_CNTL_FLUSHTLB	__BIT(10)
++#define	 DART_CNTL_ENABLE	__BIT(9)
++#define	 DART_CNTL_SIZE		__BITS(8,0)	/* pages in it, 0 for 512 */
++
++#define	DART_ENTRY_VALID	__BIT(31)
++#define	DART_ENTRY_RPN		__BITS(23,0)
++
++#define	DART_PAGE_SHIFT		12
++#define	DART_PAGE_SIZE		(1UL << DART_PAGE_SHIFT)
++#define	DART_PAGE_MASK		(DART_PAGE_SIZE - 1)
++
++#define	DART_WINDOW		0x80000000UL
++#define	DART_NENTRIES		(DART_WINDOW >> DART_PAGE_SHIFT)
++#define	DART_TABLE_SIZE		(DART_NENTRIES * sizeof(uint32_t))
++
++/*
++ * Only addresses from the lower half are given out.  AirPort Extreme has 30
++ * bits for one, and 1GB is far more than is ever loaded at a time.
++ */
++#define	DART_DVA_END		0x40000000UL
++
++struct dart_softc {
++	volatile uint32_t *sc_cntl;
++	volatile uint32_t *sc_table;
++	uint32_t sc_empty;		/* entry for an address not in use */
++	kmutex_t sc_lock;		/* on sc_cntl */
++	vmem_t *sc_dvamap;
++};
++
++static struct dart_softc dart_softc;	/* a U3 has one */
++static struct powerpc_bus_dma_tag dart_bus_dma_tag;
++
++/*
++ * The DART reads the table from memory without looking into the caches.
++ * It may also read one entry more than it needs, so push that out too.
++ */
++static void
++dart_sync_table(struct dart_softc *sc, u_long first, u_long count)
++{
++	const vaddr_t line = curcpu()->ci_ci.dcache_line_size;
++	const vaddr_t end = (vaddr_t)&sc->sc_table[first + count];
++	vaddr_t va = (vaddr_t)&sc->sc_table[first] & ~(line - 1);
++	uint32_t tmp;
++
++	for (; va <= end; va += line)
++		__asm volatile("dcbf 0,%0" :: "r"(va) : "memory");
++
++	/* wait until the last line has left the memory controller */
++	__asm volatile(
++	    "sync; isync; dcbf 0,%1; sync; isync; lwz %0,0(%1); isync"
++	    : "=r"(tmp) : "b"(end) : "memory");
++}
++
++static void
++dart_flush_tlb(struct dart_softc *sc)
++{
++	uint32_t cntl;
++	int try, i;
++
++	mutex_spin_enter(&sc->sc_lock);
++	cntl = in32(sc->sc_cntl) & ~DART_CNTL_FLUSHTLB;
++	for (try = 0; try < 10; try++) {
++		out32(sc->sc_cntl, cntl | DART_CNTL_FLUSHTLB);
++		for (i = 0; i < (1 << try); i++) {
++			if ((in32(sc->sc_cntl) & DART_CNTL_FLUSHTLB) == 0) {
++				mutex_spin_exit(&sc->sc_lock);
++				return;
++			}
++		}
++		/* it sometimes misses the bit, which then has to go up again */
++		out32(sc->sc_cntl, cntl);
++	}
++	panic("%s: the DART does not flush its TLB", __func__);
++}
++
++static int
++dart_enter(struct dart_softc *sc, bus_dma_segment_t *ds, bus_size_t boundary)
++{
++	const paddr_t pa = trunc_page(ds->ds_addr);
++	const bus_size_t offset = ds->ds_addr - pa;
++	const vmem_size_t size = round_page(offset + ds->ds_len);
++	vmem_size_t align;
++	vmem_addr_t dva;
++	u_long first, i;
++	int error;
++
++	KASSERT(DART_ENTRY_RPN >=
++	    ((pa + size - 1) >> DART_PAGE_SHIFT));
++
++	/*
++	 * Keep the place that the segment has in a naturally aligned block
++	 * of its size, and with that the alignment the memory was allocated
++	 * with.  It does not cross the boundary of the map, and must not do
++	 * so after this either.  Inside of a page nothing changes.
++	 */
++	align = (vmem_size_t)1 << fls64(size - 1);
++	error = vmem_xalloc(sc->sc_dvamap, size, align, pa & (align - 1),
++	    boundary < DART_PAGE_SIZE ? 0 : boundary,
++	    VMEM_ADDR_MIN, VMEM_ADDR_MAX, VM_BESTFIT | VM_NOSLEEP, &dva);
++	if (error)
++		return error;
++
++	first = dva >> DART_PAGE_SHIFT;
++	for (i = 0; i < size >> DART_PAGE_SHIFT; i++)
++		sc->sc_table[first + i] = DART_ENTRY_VALID |
++		    __SHIFTIN((pa >> DART_PAGE_SHIFT) + i, DART_ENTRY_RPN);
++	dart_sync_table(sc, first, i);
++
++	ds->ds_addr = dva + offset;
++	return 0;
++}
++
++static void
++dart_remove(struct dart_softc *sc, const bus_dma_segment_t *ds)
++{
++	const vmem_addr_t dva = trunc_page(ds->ds_addr);
++	const vmem_size_t size = round_page(ds->ds_addr - dva + ds->ds_len);
++	const u_long first = dva >> DART_PAGE_SHIFT;
++	u_long i;
++
++	for (i = 0; i < size >> DART_PAGE_SHIFT; i++)
++		sc->sc_table[first + i] = sc->sc_empty;
++	dart_sync_table(sc, first, i);
++
++	/* the next to use the addresses flushes the TLB */
++	vmem_xfree(sc->sc_dvamap, dva, size);
++}
++
++/*
++ * The generic functions fill in a map with physical addresses, which are
++ * then replaced.  _dm_cookie counts the segments in the DART, as the
++ * generic functions clear dm_nsegs before anything else.
++ */
++static void
++dart_release(bus_dmamap_t map)
++{
++	const uintptr_t n = (uintptr_t)map->_dm_cookie;
++	uintptr_t i;
++
++	for (i = 0; i < n; i++)
++		dart_remove(&dart_softc, &map->dm_segs[i]);
++	map->_dm_cookie = NULL;
++	map->dm_mapsize = 0;
++	map->dm_nsegs = 0;
++}
++
++static int
++dart_translate(bus_dmamap_t map)
++{
++	uintptr_t i;
++	int error;
++
++	if (map->dm_mapsize == 0) {
++		map->dm_nsegs = 0;
++		return 0;
++	}
++
++	for (i = 0; i < map->dm_nsegs; i++) {
++		error = dart_enter(&dart_softc, &map->dm_segs[i],
++		    map->_dm_boundary);
++		if (error) {
++			dart_release(map);
++			return error;
++		}
++		map->_dm_cookie = (void *)(i + 1);
++	}
++	dart_flush_tlb(&dart_softc);
++	return 0;
++}
++
++static int
++dart_dmamap_load(bus_dma_tag_t t, bus_dmamap_t map, void *buf,
++    bus_size_t buflen, struct proc *p, int flags)
++{
++	int error;
++
++	dart_release(map);
++	error = _bus_dmamap_load(t, map, buf, buflen, p, flags);
++	return error ? error : dart_translate(map);
++}
++
++static int
++dart_dmamap_load_mbuf(bus_dma_tag_t t, bus_dmamap_t map, struct mbuf *m,
++    int flags)
++{
++	int error;
++
++	dart_release(map);
++	error = _bus_dmamap_load_mbuf(t, map, m, flags);
++	return error ? error : dart_translate(map);
++}
++
++static int
++dart_dmamap_load_uio(bus_dma_tag_t t, bus_dmamap_t map, struct uio *uio,
++    int flags)
++{
++	int error;
++
++	dart_release(map);
++	error = _bus_dmamap_load_uio(t, map, uio, flags);
++	return error ? error : dart_translate(map);
++}
++
++static int
++dart_dmamap_load_raw(bus_dma_tag_t t, bus_dmamap_t map,
++    bus_dma_segment_t *segs, int nsegs, bus_size_t size, int flags)
++{
++	int error;
++
++	dart_release(map);
++	error = _bus_dmamap_load_raw(t, map, segs, nsegs, size, flags);
++	return error ? error : dart_translate(map);
++}
++
++static void
++dart_dmamap_unload(bus_dma_tag_t t, bus_dmamap_t map)
++{
++
++	dart_release(map);
++	_bus_dmamap_unload(t, map);
++}
++
++static void
++dart_dmamap_destroy(bus_dma_tag_t t, bus_dmamap_t map)
++{
++
++	dart_release(map);
++	_bus_dmamap_destroy(t, map);
++}
++
++/*
++ * Make the table, with one page behind it.  Prefetches reach addresses
++ * that are not in use, and all of those lead to that page.
++ */
++static paddr_t
++dart_make_table(struct dart_softc *sc)
++{
++	bus_dma_segment_t seg;
++	void *kva;
++	u_long i;
++	int nsegs;
++
++	if (_bus_dmamem_alloc_range(&pci_bus_dma_tag,
++	    DART_TABLE_SIZE + DART_PAGE_SIZE, DART_PAGE_SIZE, 0, &seg, 1,
++	    &nsegs, BUS_DMA_NOWAIT, 0, DART_WINDOW - DART_PAGE_SIZE) != 0 ||
++	    bus_dmamem_map(&pci_bus_dma_tag, &seg, nsegs,
++	    DART_TABLE_SIZE + DART_PAGE_SIZE, &kva, BUS_DMA_NOWAIT) != 0)
++		panic("%s: no memory for the table", __func__);
++
++	memset(kva, 0, DART_TABLE_SIZE + DART_PAGE_SIZE);
++	sc->sc_table = kva;
++	sc->sc_empty = DART_ENTRY_VALID |
++	    __SHIFTIN((seg.ds_addr + DART_TABLE_SIZE) >> DART_PAGE_SHIFT,
++	    DART_ENTRY_RPN);
++	for (i = 0; i < DART_NENTRIES; i++)
++		sc->sc_table[i] = sc->sc_empty;
++	dart_sync_table(sc, 0, DART_NENTRIES);
++
++	return seg.ds_addr;
++}
++
++/*
++ * Called by each host bridge before it looks for devices, as either may
++ * come first.  Leaves the DART off if all of the RAM can be reached
++ * without it.
++ */
++void
++dart_init(void)
++{
++	static bool done;
++	struct dart_softc *sc = &dart_softc;
++	uint32_t reg[2];
++	paddr_t table;
++	int node;
++
++	if (done)
++		return;
++	done = true;
++
++	if (uvm_physseg_get_highest_frame() < atop(DART_WINDOW) ||
++	    (node = OF_finddevice("/u3/dart")) == -1)
++		return;
++	if (OF_getprop(node, "reg", reg, sizeof(reg)) != sizeof(reg))
++		panic("%s: unexpected reg property", __func__);
++
++	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_VM);
++	/* some devices take address 0 for none */
++	sc->sc_dvamap = vmem_create("dart", DART_PAGE_SIZE,
++	    DART_DVA_END - DART_PAGE_SIZE, DART_PAGE_SIZE, NULL, NULL,
++	    NULL, 0, VM_SLEEP, IPL_VM);
++	table = dart_make_table(sc);
++
++	sc->sc_cntl = (volatile uint32_t *)((char *)mapiodev(reg[0], reg[1],
++	    false) + DART_CNTL);
++	out32(sc->sc_cntl, (table & DART_CNTL_BASE) | DART_CNTL_ENABLE);
++	dart_flush_tlb(sc);
++
++	dart_bus_dma_tag = pci_bus_dma_tag;
++	dart_bus_dma_tag._dmamap_load = dart_dmamap_load;
++	dart_bus_dma_tag._dmamap_load_mbuf = dart_dmamap_load_mbuf;
++	dart_bus_dma_tag._dmamap_load_uio = dart_dmamap_load_uio;
++	dart_bus_dma_tag._dmamap_load_raw = dart_dmamap_load_raw;
++	dart_bus_dma_tag._dmamap_unload = dart_dmamap_unload;
++	dart_bus_dma_tag._dmamap_destroy = dart_dmamap_destroy;
++	macppc_pci_dmat = &dart_bus_dma_tag;
++
++	aprint_normal("dart0: table at 0x%08" PRIxPADDR "\n", table);
++}
+diff --git a/sys/arch/macppc/pci/u3.c b/sys/arch/macppc/pci/u3.c
+index c13f8d3..b59f76c 100644
+--- a/sys/arch/macppc/pci/u3.c
++++ b/sys/arch/macppc/pci/u3.c
+@@ -113,6 +113,7 @@ ibmcpc_attach(device_t parent, device_t self, void *aux)
+ 	pc_data = mapiodev(reg[1], reg[2], false);
+ 
+ 	cpc0 = sc;
++	dart_init();
+ 
+ 	for (child = OF_child(OF_finddevice("/ht")), i = 1; child;
+ 	    child = OF_peer(child), i++) {
+@@ -158,7 +159,7 @@ ibmcpc_attach(device_t parent, device_t self, void *aux)
+ 		memset(&pba, 0, sizeof(pba));
+ 		pba.pba_memt = pc->pc_memt;
+ 		pba.pba_iot = pc->pc_iot;
+-		pba.pba_dmat = &pci_bus_dma_tag;
++		pba.pba_dmat = macppc_pci_dmat;
+ 		pba.pba_dmat64 = NULL;
+ 		pba.pba_bridgetag = NULL;
+ 		pba.pba_pc = pc;
+diff --git a/sys/arch/macppc/pci/uninorth.c b/sys/arch/macppc/pci/uninorth.c
+index 78866cd..fccaf40 100644
+--- a/sys/arch/macppc/pci/uninorth.c
++++ b/sys/arch/macppc/pci/uninorth.c
+@@ -193,10 +193,12 @@ uninorth_attach(device_t parent, device_t self, void *aux)
+ 		pc->pc_conf_write = uninorth_conf_write_v3;
+ 	}
+ 
++	dart_init();
++
+ 	memset(&pba, 0, sizeof(pba));
+ 	pba.pba_memt = pc->pc_memt;
+ 	pba.pba_iot = pc->pc_iot;
+-	pba.pba_dmat = &pci_bus_dma_tag;
++	pba.pba_dmat = macppc_pci_dmat;
+ 	pba.pba_dmat64 = NULL;
+ 	pba.pba_bus = pc->pc_bus;
+ 	pba.pba_bridgetag = NULL;
+-- 
+2.54.0 (Apple Git-157)
+

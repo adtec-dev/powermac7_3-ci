@@ -1,0 +1,65 @@
+From abd93962620feb71154877cb13c0e5d1fc6f17e6 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 13:10:15 +0900
+Subject: [PATCH] ppc: tell of the RAM of the Power Mac G5 above 4GB
+
+QEMU gives its size in a file of its own, as FW_CFG_RAM_SIZE is only the
+part below the devices.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/init.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index bfc0914..ffb1ea3 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -324,6 +324,35 @@ push_physaddr(phys_addr_t value)
+         PUSH((uint64_t)value >> 32);
+ }
+ 
++/*
++ * The RAM of a Power Mac G5 above 4GB goes into "reg" after the rest, in
++ * pieces that fit in one size cell.  It is not in "available", which has 32
++ * bits for an address there, nor used here.
++ */
++static void
++encode_high_ram(void)
++{
++    uint64_t *file, addr, left;
++    uint32_t sz, piece;
++
++    file = (uint64_t *)fw_cfg_read_file("etc/ram-above-4g", &sz);
++    if (file == NULL)
++        return;
++    left = (sz == sizeof(*file)) ? __be64_to_cpu(*file) : 0;
++    free(file);
++
++    for (addr = 0x100000000ULL; left != 0; addr += piece, left -= piece) {
++        piece = MIN(left, 0x40000000);
++        PUSH((uint32_t)addr);
++        PUSH(addr >> 32);
++        fword("encode-phys");
++        fword("encode+");
++        PUSH(piece);
++        fword("encode-int");
++        fword("encode+");
++    }
++}
++
+ /* The root of the device tree starts out with one address cell */
+ static void
+ set_two_address_cells(void)
+@@ -1291,6 +1320,8 @@ arch_of_init(void)
+     PUSH(ram_size & 0xffffffff);
+     fword("encode-int");
+     fword("encode+");
++    if (machine_id == ARCH_POWERMAC7_3)
++        encode_high_ram();
+     push_str("reg");
+     fword("property");
+ 
+-- 
+2.54.0 (Apple Git-157)
+

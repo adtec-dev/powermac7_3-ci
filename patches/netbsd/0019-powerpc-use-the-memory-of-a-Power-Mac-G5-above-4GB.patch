@@ -1,0 +1,42 @@
+From 71da88b685682caa89e0edac4caf9951956977d1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 13:09:15 +0900
+Subject: [PATCH 19/20] powerpc: use the memory of a Power Mac G5 above 4GB
+
+Its Open Firmware has 32 bits for an address in "available", so only the
+first 2GB showed up there.  Take the rest from "reg".
+---
+ sys/arch/powerpc/powerpc/ofw_machdep.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/sys/arch/powerpc/powerpc/ofw_machdep.c b/sys/arch/powerpc/powerpc/ofw_machdep.c
+index ed7b9c6..898607f 100644
+--- a/sys/arch/powerpc/powerpc/ofw_machdep.c
++++ b/sys/arch/powerpc/powerpc/ofw_machdep.c
+@@ -322,6 +322,23 @@ ofw_bootstrap_get_memory(void)
+ 		cnt++;
+ 	}
+ 
++#ifdef _LP64
++	/*
++	 * With 32 bits for an address "available" leaves out the RAM of a
++	 * Power Mac G5 that starts at 4GB.  Devices only reach it through
++	 * the DART, which we have a driver for if it is that of a U3.
++	 */
++	if (acells < ofw_address_cells && OF_finddevice("/u3/dart") != -1) {
++		for (i = 0; i < memcnt && cnt < OFMEM_REGIONS; i++) {
++			if (OFmem[i].start < 0x100000000ULL)
++				continue;
++			OFavail[cnt].start = OFmem[i].start;
++			OFavail[cnt].size = OFmem[i].size;
++			cnt++;
++		}
++	}
++#endif
++
+ 	if (strncmp(model_name, "Pegasos", 7) == 0) {
+ 		/*
+ 		 * Some versions of SmartFirmware, only recognize the first
+-- 
+2.54.0 (Apple Git-157)
+

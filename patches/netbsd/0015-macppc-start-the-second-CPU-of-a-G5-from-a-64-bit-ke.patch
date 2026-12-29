@@ -1,0 +1,189 @@
+From 642da2e251176bae8cb7f35d6ec9d439537b3373 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 12:53:45 +0900
+Subject: [PATCH] macppc: start the second CPU of a G5 from a 64-bit kernel
+
+md_setup_trampoline() put the address of a function descriptor in the
+branch at the reset vector, and the kernels with PPC_OEA64_SLB had no
+cpu_spinup_trampoline.
+
+The soft reset leaves the HID registers of the second 970 as they were, so
+give it those of the boot processor, as the 32-bit bridge kernel does.
+---
+ sys/arch/macppc/macppc/cpu.c           | 15 ++++++--
+ sys/arch/powerpc/oea/cpu_subr.c        | 50 ++++++++++++++++++++++++--
+ sys/arch/powerpc/powerpc/locore_subr.S | 29 +++++++++++++++
+ 3 files changed, 89 insertions(+), 5 deletions(-)
+
+diff --git a/sys/arch/macppc/macppc/cpu.c b/sys/arch/macppc/macppc/cpu.c
+index 790e882..8405fc6 100644
+--- a/sys/arch/macppc/macppc/cpu.c
++++ b/sys/arch/macppc/macppc/cpu.c
+@@ -228,6 +228,17 @@ extern void __u3_ht_set_priority(int, int);
+ int
+ md_setup_trampoline(volatile struct cpu_hatch_data *h, struct cpu_info *ci)
+ {
++#ifdef _LP64
++	/*
++	 * An ELF V1 function symbol is a descriptor whose first doubleword
++	 * is the address of the code (64-bit ELF ABI 1.9, 3.2.5).
++	 */
++	const u_int trampoline =
++	    ((const uint64_t *)(uintptr_t)cpu_spinup_trampoline)[0];
++#else
++	const u_int trampoline = (u_int)cpu_spinup_trampoline;
++#endif
++
+ #ifdef OPENPIC
+ 	if ((openpic_base != NULL) || have_u3_ht()) {
+ 		uintptr_t kl_base = (uintptr_t)oea_mapiodev(0x80000000, 0x1000);
+@@ -244,7 +255,7 @@ md_setup_trampoline(volatile struct cpu_hatch_data *h, struct cpu_info *ci)
+ #pragma GCC diagnostic ignored "-Warray-bounds"
+ 		/* construct an absolute branch instruction */
+ 		*(u_int *)EXC_RST =		/* ba cpu_spinup_trampoline */
+-		    0x48000002 | (u_int)cpu_spinup_trampoline;
++		    0x48000002 | trampoline;
+ #pragma GCC pop_options
+ 		__syncicache((void *)EXC_RST, 0x100);
+ 		h->hatch_running = -1;
+@@ -270,7 +281,7 @@ md_setup_trampoline(volatile struct cpu_hatch_data *h, struct cpu_info *ci)
+ 	} else {
+ #endif /* OPENPIC */
+ 		/* Start secondary CPU and stop timebase. */
+-		out32(0xf2800000, (int)cpu_spinup_trampoline);
++		out32(0xf2800000, trampoline);
+ 		cpu_send_ipi(1, IPI_NOMESG);
+ #ifdef OPENPIC
+ 	}
+diff --git a/sys/arch/powerpc/oea/cpu_subr.c b/sys/arch/powerpc/oea/cpu_subr.c
+index 9580793..9d033d6 100644
+--- a/sys/arch/powerpc/oea/cpu_subr.c
++++ b/sys/arch/powerpc/oea/cpu_subr.c
+@@ -1630,6 +1630,42 @@ cpu_tau_refresh(struct sysmon_envsys *sme, envsys_data_t *edata)
+ #ifdef MULTIPROCESSOR
+ volatile u_int cpu_spinstart_ack, cpu_spinstart_cpunum;
+ 
++#if defined(PPC_OEA64_SLB)
++/*
++ * The HID registers of a 970 are the kernel's to set, unless it runs in a
++ * partition.  A second one that a soft reset started may have others than
++ * the boot processor, which the firmware prepared.
++ */
++static bool
++cpu_hatch_has_hids(void)
++{
++	switch (mfpvr() >> 16) {
++	case IBM970:
++	case IBM970FX:
++	case IBM970MP:
++	case IBM970GX:
++		return pmap_pft_shift == 0;
++	default:
++		return false;
++	}
++}
++
++/* The sequences are in the 970FX User's Manual v1.7, Table 2-5. */
++static void
++cpu_hatch_set_hids(const volatile struct cpu_hatch_data *h)
++{
++	__asm volatile("sync; mtspr %0,%1; isync"
++	    :: "K"(SPR_HID0), "r"(h->hatch_hid0));
++	__asm volatile("mtspr %0,%1; mtspr %0,%1; isync"
++	    :: "K"(SPR_HID1), "r"(h->hatch_hid1));
++	__asm volatile("sync; mtspr %0,%1; isync"
++	    :: "K"(SPR_HID4), "r"(h->hatch_hid4));
++	__asm volatile("sync; mtspr %0,%1; isync"
++	    :: "K"(SPR_HID5), "r"(h->hatch_hid5));
++	__asm volatile("mtspr %0,%1; isync" :: "K"(SPR_HIOR), "r"(0));
++}
++#endif
++
+ int
+ cpu_spinup(device_t self, struct cpu_info *ci)
+ {
+@@ -1690,9 +1726,9 @@ cpu_spinup(device_t self, struct cpu_info *ci)
+ 
+ #if defined(PPC_OEA64_SLB)
+ 	/*
+-	 * Only SDR1 for the SLB generation.  There are no segment
+-	 * registers or ASR to copy, and the HID registers are left as the
+-	 * firmware set them on each processor, as on the boot processor:
++	 * Only SDR1 for the SLB generation, and the HID registers of a
++	 * 970.  There are no segment registers or ASR to copy, and other
++	 * processors keep the HID registers as the firmware set them:
+ 	 * cpu_hatch() has pmap_slb_cpu_hid() and cpu_setup() do there
+ 	 * what was done here.  POWER8 and later let only the hypervisor
+ 	 * read HID0 or SDR1 (POWER8 User's Manual v1.3, Table 3-8), and
+@@ -1700,6 +1736,12 @@ cpu_spinup(device_t self, struct cpu_info *ci)
+ 	 */
+ 	if (pmap_pft_shift == 0)
+ 		__asm volatile ("mfsdr1 %0" : "=r"(h->hatch_sdr1));
++	if (cpu_hatch_has_hids()) {
++		h->hatch_hid0 = mfspr(SPR_HID0);
++		h->hatch_hid1 = mfspr(SPR_HID1);
++		h->hatch_hid4 = mfspr(SPR_HID4);
++		h->hatch_hid5 = mfspr(SPR_HID5);
++	}
+ 	__USE(i);
+ #else
+ 	h->hatch_hid0 = mfspr(SPR_HID0);
+@@ -1852,6 +1894,8 @@ cpu_hatch(void)
+ #endif
+ 
+ #if defined(PPC_OEA64_SLB)
++	if (cpu_hatch_has_hids())
++		cpu_hatch_set_hids(h);
+ 	pmap_slb_cpu_hid();
+ #else
+ #ifdef PPC_OEA64_BRIDGE
+diff --git a/sys/arch/powerpc/powerpc/locore_subr.S b/sys/arch/powerpc/powerpc/locore_subr.S
+index 68e0e80..b5221dc 100644
+--- a/sys/arch/powerpc/powerpc/locore_subr.S
++++ b/sys/arch/powerpc/powerpc/locore_subr.S
+@@ -678,6 +678,7 @@ ENTRY(cpu_spinstart)
+ 	lwz	%r4,_C_LABEL(cpu_spinstart_cpunum)@l(%r6)
+ 	cmpw	%r4,%r3
+ 	bne	1b
++2:
+ 	lis	%r4,_C_LABEL(cpu_hatch_stack)@ha
+ 	lwz	%r1,_C_LABEL(cpu_hatch_stack)@l(%r4)
+ 	lis	%r31,_C_LABEL(cpu_hatch)@ha
+@@ -688,6 +689,34 @@ ENTRY(cpu_spinstart)
+ 	bctrl
+ 	mr	%r1,%r3		/* the return from cpu_hatch is the stack */
+ 	b	_C_LABEL(idle_loop)
++
++/*
++ * The second 970 of a Power Mac G5, which macppc's md_setup_trampoline()
++ * starts with its soft reset.  The HID registers are what the firmware
++ * left.  cpu_hatch() sets them, but HID4[23], rm_ci, has to be clear
++ * before the first load, as real mode bypasses the caches with it (970FX
++ * User's Manual v1.7, 2.1.4.10).  Changing it takes a flush of the ERATs
++ * first (Table 2-5, note 3).
++ */
++ENTRY(cpu_spinup_trampoline)
++	mfmsr	%r0
++	li	%r11,1
++	rldimi	%r0,%r11,63,0		/* MSR[SF] */
++	mtmsrd	%r0
++	isync
++
++	mfspr	%r0,SPR_HID4
++	li	%r11,0
++	rldimi	%r0,%r11,63-23,23	/* rm_ci */
++	slbia
++	sync
++	mtspr	SPR_HID4,%r0
++	isync
++
++	lis	%r31,_C_LABEL(cpu_spinup_trampoline)@ha
++	addi	%r31,%r31,_C_LABEL(cpu_spinup_trampoline)@l
++	ld	%r2,8(%r31)
++	b	2b
+ #endif /* MULTIPROCESSOR && PPC_OEA64_SLB */
+ 
+ #if 0 /* XXX CPU configuration spaghetti */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,127 @@
+From e00c1539dcfb812ba841e3d92d33551a5454e397 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 13:10:15 +0900
+Subject: [PATCH] hw/ppc/powermac7_3: Take more than 2 GiB of RAM
+
+The real one has room for 8 GiB.  What does not fit below the devices
+starts at 4 GiB there, where a PCI device needs the DART to reach it.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/ppc/powermac7_3.c | 47 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index eff6e9d9..fa449301 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -83,6 +83,9 @@
+ #define G5_U3_VSP_IRQ       1
+ /* And its output, to the one in K2 */
+ #define G5_U3_MPIC_IRQ      0x38
++#define G5_LOW_RAM_MAX      (2 * GiB)
++#define G5_HIGH_RAM_BASE    (4 * GiB)
++#define G5_RAM_MAX          (8 * GiB)   /* eight slots for 1 GiB each */
+ #define G5_NVRAM_BASE       0xfff04000
+ #define G5_PROM_BASE        0xfff00000
+ #define G5_PROM_SIZE        (1 * MiB)
+@@ -237,8 +240,31 @@ static uint64_t g5_translate_kernel_address(void *opaque, uint64_t addr)
+     return (addr & 0x0fffffff) + KERNEL_LOAD_ADDR;
+ }
+ 
++/* The devices are from 2 to 4 GiB, and more RAM goes on above them */
++static uint64_t g5_low_ram_size(MachineState *machine)
++{
++    return MIN(machine->ram_size, G5_LOW_RAM_MAX);
++}
++
++static void g5_init_ram(MachineState *machine)
++{
++    MemoryRegion *sysmem = get_system_memory();
++    MemoryRegion *mr = g_new(MemoryRegion, 2);
++    uint64_t low = g5_low_ram_size(machine);
++
++    memory_region_init_alias(&mr[0], OBJECT(machine), "ram-low", machine->ram,
++                             0, low);
++    memory_region_add_subregion(sysmem, 0, &mr[0]);
++    if (machine->ram_size > low) {
++        memory_region_init_alias(&mr[1], OBJECT(machine), "ram-high",
++                                 machine->ram, low, machine->ram_size - low);
++        memory_region_add_subregion(sysmem, G5_HIGH_RAM_BASE, &mr[1]);
++    }
++}
++
+ static void g5_load_kernel(MachineState *machine, G5BootInfo *info)
+ {
++    uint64_t ram_size = g5_low_ram_size(machine);
+     hwaddr end;
+     ssize_t size;
+ 
+@@ -247,7 +273,7 @@ static void g5_load_kernel(MachineState *machine, G5BootInfo *info)
+                     ELFDATA2MSB, PPC_ELF_MACHINE, 0, 0);
+     if (size < 0) {
+         size = load_image_targphys(machine->kernel_filename, KERNEL_LOAD_ADDR,
+-                                   machine->ram_size - KERNEL_LOAD_ADDR,
++                                   ram_size - KERNEL_LOAD_ADDR,
+                                    &error_fatal);
+     }
+     info->kernel_base = KERNEL_LOAD_ADDR;
+@@ -255,12 +281,12 @@ static void g5_load_kernel(MachineState *machine, G5BootInfo *info)
+     end = TARGET_PAGE_ALIGN(KERNEL_LOAD_ADDR + size + KERNEL_GAP);
+ 
+     if (machine->initrd_filename) {
+-        if (end >= machine->ram_size) {
++        if (end >= ram_size) {
+             error_report("no room in memory for the initial ram disk");
+             exit(1);
+         }
+         size = load_image_targphys(machine->initrd_filename, end,
+-                                   machine->ram_size - end, &error_fatal);
++                                   ram_size - end, &error_fatal);
+         info->initrd_base = end;
+         info->initrd_size = size;
+         end = TARGET_PAGE_ALIGN(end + size);
+@@ -561,6 +587,7 @@ static void g5_boot_set(void *opaque, const char *boot_device, Error **errp)
+ 
+ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
+ {
++    uint64_t low = g5_low_ram_size(machine);
+     DeviceState *dev = qdev_new(TYPE_FW_CFG_MEM);
+     FWCfgState *fw_cfg = FW_CFG(dev);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+@@ -574,7 +601,13 @@ static void g5_init_fw_cfg(MachineState *machine, const G5BootInfo *info)
+ 
+     fw_cfg_add_i16(fw_cfg, FW_CFG_NB_CPUS, machine->smp.cpus);
+     fw_cfg_add_i16(fw_cfg, FW_CFG_MAX_CPUS, machine->smp.max_cpus);
+-    fw_cfg_add_i64(fw_cfg, FW_CFG_RAM_SIZE, machine->ram_size);
++    fw_cfg_add_i64(fw_cfg, FW_CFG_RAM_SIZE, low);
++    if (machine->ram_size > low) {
++        uint64_t *high = g_new(uint64_t, 1);
++
++        *high = cpu_to_be64(machine->ram_size - low);
++        fw_cfg_add_file(fw_cfg, "etc/ram-above-4g", high, sizeof(*high));
++    }
+     fw_cfg_add_i16(fw_cfg, FW_CFG_MACHINE_ID, ARCH_POWERMAC7_3);
+     fw_cfg_add_i32(fw_cfg, FW_CFG_KERNEL_ADDR, info->kernel_base);
+     fw_cfg_add_i32(fw_cfg, FW_CFG_KERNEL_SIZE, info->kernel_size);
+@@ -797,14 +830,14 @@ static void powermac7_3_init(MachineState *machine)
+     PowerPCCPU *cpus[G5_MAX_CPUS] = { };
+     int i;
+ 
+-    if (machine->ram_size > 2 * GiB) {
+-        error_report("RAM size more than 2 GiB is not supported");
++    if (machine->ram_size > G5_RAM_MAX) {
++        error_report("RAM size more than 8 GiB is not supported");
+         exit(1);
+     }
+     for (i = 0; i < machine->smp.cpus; i++) {
+         cpus[i] = g5_init_cpu(machine, i);
+     }
+-    memory_region_add_subregion(get_system_memory(), 0, machine->ram);
++    g5_init_ram(machine);
+     g5_load_firmware(machine);
+     if (machine->kernel_filename) {
+         g5_load_kernel(machine, &info);
+-- 
+2.54.0 (Apple Git-157)
+
