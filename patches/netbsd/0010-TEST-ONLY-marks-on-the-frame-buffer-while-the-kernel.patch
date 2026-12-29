@@ -1,0 +1,321 @@
+From d2362d5d9122a96417f03805a11a236ad74c90b2 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 11:12:11 +0900
+Subject: [PATCH] TEST ONLY: marks on the frame buffer while the kernel takes
+ over
+
+---
+ sys/arch/powerpc/oea/oea_machdep.c    |  7 ++++
+ sys/arch/powerpc/oea/ofw_rascons.c    | 60 +++++++++++++++++++++++++++
+ sys/arch/powerpc/oea/ofwoea_machdep.c | 11 ++++-
+ sys/arch/powerpc/oea/pmap.c           | 17 ++++++++
+ sys/arch/powerpc/powerpc/trap.c       | 14 +++++++
+ 5 files changed, 107 insertions(+), 2 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/oea_machdep.c b/sys/arch/powerpc/oea/oea_machdep.c
+index 87bbe3f..50a87aa 100644
+--- a/sys/arch/powerpc/oea/oea_machdep.c
++++ b/sys/arch/powerpc/oea/oea_machdep.c
+@@ -126,6 +126,8 @@ zero_value(void)
+ 	return dont_tell_gcc;
+ }
+ 
++void dbg_mark(const char *, register_t);
++
+ void
+ oea_init(void (*handler)(void))
+ {
+@@ -190,6 +192,7 @@ oea_init(void (*handler)(void))
+ 	KASSERT(curcpu() == ci);
+ 	KASSERT(lwp0.l_cpu == ci);
+ 
++	dbg_mark("oea_init", (register_t)(0));
+ 	curpcb = lwp_getpcb(&lwp0);
+ 	memset(curpcb, 0, sizeof(struct pcb));
+ 
+@@ -353,6 +356,7 @@ oea_init(void (*handler)(void))
+ 	/*
+ 	 * Get the cache sizes because install_extint calls __syncicache.
+ 	 */
++	dbg_mark("vectors in", (register_t)(0));
+ 	cpu_probe_cache();
+ 
+ #define	MxSPR_MASK	0x7c1fffff
+@@ -537,6 +541,7 @@ oea_init(void (*handler)(void))
+ 	}
+ #endif
+ 
++	dbg_mark("extint", (register_t)(0));
+ 	/*
+ 	 * external interrupt handler install
+ 	 */
+@@ -558,7 +563,9 @@ oea_init(void (*handler)(void))
+ 	 * Let's take all the indirect calls via our stubs and patch 
+ 	 * them to be direct calls.
+ 	 */
++	dbg_mark("stubs", (register_t)(0));
+ 	cpu_fixup_stubs();
++	dbg_mark("oea_init done", (register_t)(0));
+ 
+ 	KASSERT(curcpu() == ci);
+ }
+diff --git a/sys/arch/powerpc/oea/ofw_rascons.c b/sys/arch/powerpc/oea/ofw_rascons.c
+index c311b3e..530155c 100644
+--- a/sys/arch/powerpc/oea/ofw_rascons.c
++++ b/sys/arch/powerpc/oea/ofw_rascons.c
+@@ -78,6 +78,66 @@ struct wsscreen_descr rascons_stdscreen = {
+ 	WSSCREEN_REVERSE
+ };
+ 
++/* TEST ONLY: write to the frame buffer with translation off, uncached */
++static void
++dbg_fbwr(vaddr_t a, uint32_t v)
++{
++	register_t msr, t, h, h2;
++
++	__asm volatile(
++	    "mfmsr %0; ori %1,%0,0x8010; xori %1,%1,0x8010; sync;"
++	    "mtmsrd %1; sync; isync;"
++	    "mfspr %2,1012; rldicl %3,%2,32,0; ori %3,%3,0x100;"
++	    "rldicl %3,%3,32,0; sync; mtspr 1012,%3; isync;"
++	    "slbia; isync; stw %5,0(%4); sync;"
++	    "mtspr 1012,%2; isync; slbia; isync;"
++	    "mtmsrd %0; sync; isync"
++	    : "=&r"(msr), "=&r"(t), "=&r"(h), "=&r"(h2)
++	    : "b"(a), "r"(v) : "memory");
++}
++
++void dbg_mark(const char *, register_t);
++void
++dbg_mark(const char *s, register_t v)
++{
++	static int row;
++	struct rasops_info *ri = &rascons_console_screen.scr_ri;
++	const int fh = openfirm6x11.fontheight;
++	char b[64];
++	int i, y, x, w, k, c;
++	uint8_t bits;
++	uint32_t p;
++
++	if (fbaddr == 0 || fh == 0 || ri->ri_stride == 0)
++		return;
++	for (i = 0; s[i] != 0 && i < 30; i++)
++		b[i] = s[i];
++	b[i++] = ' ';
++	for (k = 60; k >= 0; k -= 4)
++		b[i++] = "0123456789abcdef"[(v >> k) & 15];
++	b[i] = 0;
++	w = ri->ri_depth == 8 ? 1 : 4;
++	for (c = 0; b[c] != 0; c++) {
++		for (y = 0; y < fh; y++) {
++			bits = fontbuf[(b[c] - 32) * fh + y];
++			for (x = 0; x < 8; x += 4 / w) {
++				if (w == 1) {
++					p = 0;
++					for (k = 0; k < 4; k++)
++						p = p << 8 | (bits &
++						    (0x80 >> (x + k)) ?
++						    0 : 0x0f);
++				} else
++					p = bits & (0x80 >> x) ? 0 : 0xffffffff;
++				dbg_fbwr(fbaddr + (vaddr_t)ri->ri_stride *
++				    (20 + (row % 60) * (fh + 1) + y) +
++				    (ri->ri_width / 2 + c * 8 + x) * w, p);
++			}
++		}
++	}
++	row++;
++}
++
+ int
+ rascons_cnattach(void)
+ {
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index 23500bb..0ee23e3 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -241,6 +241,8 @@ ofwoea_map_console_fb(void)
+ }
+ #endif
+ 
++void dbg_mark(const char *, register_t);
++
+ static void
+ ofwoea_install_vectors(void)
+ {
+@@ -333,8 +335,7 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	ofwoea_cnprobe();
+ 
+ 	ofprint("DBG quiesce\n");
+-	if (ofw_quiesce)
+-		OF_quiesce();
++	ofw_quiesce = 0;
+ 
+ #ifdef PPC_OEA
+ 	/* This turns translation on, which the console needs. */
+@@ -440,12 +441,15 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ #endif /* PMAC_G5 */
+ #endif /* PPC_OEA64_BRIDGE */
+ 
++	dbg_mark("translation on", (register_t)(0));
+ 	/* Now enable translation (and machine checks/recoverable interrupts) */
+ 	__asm __volatile ("sync; mfmsr %0; ori %0,%0,%1; mtmsr %0; isync"
+ 	    : "=r"(scratch)
+ 	    : "K"(PSL_IR|PSL_DR|PSL_ME|PSL_RI));
+ 
++	dbg_mark("restore_ofmap", (register_t)(0));
+ 	restore_ofmap();
++	dbg_mark("ofmap done", (register_t)(0));
+ 
+ #if NWSDISPLAY > 0
+ 	rascons_finalize();
+@@ -462,7 +466,9 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	ksyms_addsyms_elf((int)((uintptr_t)endsym - (uintptr_t)startsym), startsym, endsym);
+ #endif
+ 
++	dbg_mark("OF call", (register_t)(0));
+ 	ofprint("DBG decr\n");
++	dbg_mark("OF call done", (register_t)(0));
+ 	/* Kick off the clock. */
+ 	init_decrementer();
+ 
+@@ -573,6 +579,7 @@ restore_ofmap(void)
+ 			/* No more, all done! */
+ 			break;
+ 		}
++		dbg_mark("map", (register_t)(va));
+ 
+ 		/*
+ 		 * Every translation, not only those at or above 0xf0000000:
+diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
+index 393dcf1..65398da 100644
+--- a/sys/arch/powerpc/oea/pmap.c
++++ b/sys/arch/powerpc/oea/pmap.c
+@@ -4771,6 +4771,7 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+ 	 * 5-1; 970MP User's Manual v2.3, 5.1), so nothing is mapped at or
+ 	 * past 2^42 whatever the firmware's memory list says.
+ 	 */
++	dbg_mark("hid4", (register_t)(mfspr(1012)));
+ 	pmap_slb_cpu_hid();
+ 
+ 	if (top > pmap_slb_real_limit()) {
+@@ -4785,6 +4786,7 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+ 		top = (vaddr_t)USER_ADDR - PMAP_DMAP_BASE;
+ 	}
+ 
++	dbg_mark("dmap to", (register_t)(top));
+ 	for (va = SEGMENT_LENGTH; va < top; va += 1UL << ADDR_LPIDX_SHFT) {
+ 		ptegidx = va_to_pteg_large(pmap_kernel(), PMAP_DMAP_BASE + va);
+ 		pmap_pte_create_large(&pte, pmap_kernel(),
+@@ -4831,6 +4833,8 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+ }
+ #endif /* PMAP_OEA64_BRIDGE || PMAP_OEA64_SLB */
+ 
++void dbg_mark(const char *, register_t);
++
+ /*
+  * Set up the bottom level of the data structures necessary for the kernel
+  * to manage memory.  MMU hardware is programmed in pmap_bootstrap2().
+@@ -5045,6 +5049,8 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+ 		    pmap_pteg_table, size);
+ #endif
+ 
++	dbg_mark("pteg", (register_t)((uintptr_t)pmap_pteg_table));
++	dbg_mark("pteg cnt", (register_t)(pmap_pteg_cnt));
+ 	memset(__UNVOLATILE(pmap_pteg_table), 0,
+ 		pmap_pteg_cnt * sizeof(struct pteg));
+ 	pmap_pteg_mask = pmap_pteg_cnt - 1;
+@@ -5101,6 +5107,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+ 		    pmap_pvo_table, size);
+ #endif
+ 
++	dbg_mark("pvo", (register_t)((uintptr_t)pmap_pvo_table));
+ 	for (i = 0; i < pmap_pteg_cnt; i++)
+ 		TAILQ_INIT(&pmap_pvo_table[i]);
+ 
+@@ -5111,9 +5118,12 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+ 	msgbuf_paddr = pmap_boot_find_memory(MSGBUFSIZE, PAGE_SIZE, 1);
+ #endif
+ 
++	dbg_mark("msgbuf", (register_t)(msgbuf_paddr));
+ 	for (mp = avail, i = 0; i < avail_cnt; mp++, i++) {
+ 		paddr_t pfstart = atop(mp->start);
+ 		paddr_t pfend = atop(mp->start + mp->size);
++		dbg_mark("avail start", (register_t)(mp->start));
++		dbg_mark("  size", (register_t)(mp->size));
+ 		if (mp->size == 0)
+ 			continue;
+ 		if (mp->start + mp->size <= PMAP_DIRECT_MAPPED_LEN) {
+@@ -5142,6 +5152,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+ 		|= 1 << (PHYSMAP_VSIDBITS % VSID_NBPW);
+ 	pmap_vsid_bitmap[0] |= 1;
+ 
++	dbg_mark("physload done", (register_t)(0));
+ 	/*
+ 	 * Initialize kernel pmap.
+ 	 */
+@@ -5197,6 +5208,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+ 	}
+ #endif
+ 
++	dbg_mark("pools", (register_t)(0));
+ 	pool_init(&pmap_pvo_pool, sizeof(struct pvo_entry),
+ 	    PMAP_PVO_ENTRY_ALIGN, 0, 0, "pmap_pvopl",
+ 	    &pmap_pool_allocator, IPL_VM);
+@@ -5462,9 +5474,11 @@ pmap_bootstrap2(void)
+ 	 * and DR 0 (Figure 28) and reaches everything by real address,
+ 	 * so it can fault on nothing.
+ 	 */
++	dbg_mark("slb", (register_t)(0));
+ 	pmap_slb_cpu_init();
+ #endif
+ 
++	dbg_mark("tlbia", (register_t)(0));
+ 	tlbia();
+ 
+ #if defined(PMAPDEBUG)
+@@ -5481,6 +5495,9 @@ pmap_bootstrap2(void)
+ void
+ pmap_bootstrap(paddr_t kernelstart, paddr_t kernelend)
+ {
++	dbg_mark("bootstrap1", (register_t)(0));
+ 	pmap_bootstrap1(kernelstart, kernelend);
++	dbg_mark("bootstrap2", (register_t)(0));
+ 	pmap_bootstrap2();
++	dbg_mark("bootstrap done", (register_t)(0));
+ }
+diff --git a/sys/arch/powerpc/powerpc/trap.c b/sys/arch/powerpc/powerpc/trap.c
+index 3881172..9df6608 100644
+--- a/sys/arch/powerpc/powerpc/trap.c
++++ b/sys/arch/powerpc/powerpc/trap.c
+@@ -89,6 +89,8 @@ struct dsi_info {
+ 
+ static const struct dsi_info* get_dsi_info(register_t);
+ 
++void dbg_mark(const char *, register_t);
++
+ void
+ trap(struct trapframe *tf)
+ {
+@@ -102,6 +104,18 @@ trap(struct trapframe *tf)
+ 	int type = tf->tf_exc;
+ 	int ftype, rv;
+ 
++	if (cold && !usertrap) {
++		static int n;
++
++		if (n++ < 6) {
++			dbg_mark("TRAP", type);
++			dbg_mark(" srr0", tf->tf_srr0);
++			dbg_mark(" srr1", tf->tf_srr1);
++			dbg_mark(" dar", tf->tf_dar);
++			dbg_mark(" dsisr", tf->tf_dsisr);
++			dbg_mark(" lr", tf->tf_lr);
++		}
++	}
+ 	ci->ci_ev_traps.ev_count++;
+ 
+ 	KASSERTMSG(!usertrap || tf == l->l_md.md_utf,
+-- 
+2.54.0 (Apple Git-157)
+
