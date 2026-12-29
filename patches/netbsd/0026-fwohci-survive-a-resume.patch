@@ -1,0 +1,99 @@
+From 4ebf5ec307e8a53c770680e1a655d2b8cf1435d7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:18:16 +0900
+Subject: [PATCH 26/29] fwohci: survive a resume
+
+The interrupt handler returned without doing anything while
+device_is_active() was false.  That includes the time from when
+fwohci_resume() has enabled the interrupts and started a bus reset until
+the power management framework has marked the driver as resumed.  If the
+bus reset came in this window, its interrupt was never acknowledged and
+the CPU did not get out of the handler again.  Ask device_has_power(),
+as ohci and ehci do.
+
+fwohci_reset() moved the transmit queues back to their first entries but
+left the last queued one, to which the next is linked, and the number
+queued.  The next packet could then be linked to itself, and the
+controller went on into an unused entry and stopped with an
+unrecoverable error.  Do not touch the queues there; fwohci_attach() has
+just set them up, and after a resume the bus reset empties them.  The
+receive buffers in turn were handed out again as they were, partly
+filled.  Set them up anew.
+---
+ sys/dev/ieee1394/fwohci.c | 32 +++++++++++++++++---------------
+ 1 file changed, 17 insertions(+), 15 deletions(-)
+
+diff --git a/sys/dev/ieee1394/fwohci.c b/sys/dev/ieee1394/fwohci.c
+index 4403a848..69bf23bf 100644
+--- a/sys/dev/ieee1394/fwohci.c
++++ b/sys/dev/ieee1394/fwohci.c
+@@ -547,7 +547,12 @@ fwohci_intr(void *arg)
+ 	struct fwohci_softc *sc = (struct fwohci_softc *)arg;
+ 	uint32_t stat, irstat, itstat;
+ 
+-	if (!device_is_active(sc->fc.dev))
++	/*
++	 * Not device_is_active(): the driver still counts as suspended when
++	 * fwohci_resume() has the interrupts enabled, and an interrupt that
++	 * is not acknowledged then never ends.
++	 */
++	if (!device_has_power(sc->fc.dev))
+ 		return 0;
+ 
+ 	if (!(sc->intmask & OHCI_INT_EN))
+@@ -1220,7 +1225,6 @@ fwohci_probe_phy(struct fwohci_softc *sc)
+ static void
+ fwohci_reset(struct fwohci_softc *sc)
+ {
+-	struct fwohcidb_tr *db_tr;
+ 	uint32_t reg, reg2;
+ 	int i, max_rec, speed;
+ 
+@@ -1299,18 +1303,11 @@ fwohci_reset(struct fwohci_softc *sc)
+ 	    /* CycleLimit   PhyRespRetries ATRespRetries ATReqRetries */
+ 	    (0xffffU << 16) | (0x0f << 8) | (0x0f << 4) | 0x0f);
+ 
+-	sc->atrq.top = STAILQ_FIRST(&sc->atrq.db_trq);
+-	sc->atrs.top = STAILQ_FIRST(&sc->atrs.db_trq);
+-	sc->atrq.bottom = sc->atrq.top;
+-	sc->atrs.bottom = sc->atrs.top;
+-
+-	for (i = 0, db_tr = sc->atrq.top; i < sc->atrq.ndb;
+-	    i++, db_tr = STAILQ_NEXT(db_tr, link))
+-		db_tr->xfer = NULL;
+-	for (i = 0, db_tr = sc->atrs.top; i < sc->atrs.ndb;
+-	    i++, db_tr = STAILQ_NEXT(db_tr, link))
+-		db_tr->xfer = NULL;
+-
++	/*
++	 * The transmit queues stay as they are.  What was not sent before a
++	 * suspend is finished by fwohci_txd() after the bus reset, like
++	 * anything else that a bus reset finds in them.
++	 */
+ 
+ 	/* Enable interrupts */
+ 	sc->intmask =  (OHCI_INT_ERR | OHCI_INT_PHY_SID
+@@ -1881,7 +1878,11 @@ fwohci_rx_enable(struct fwohci_softc *sc, struct fwohci_dbch *dbch)
+ 	for (i = 0, dbch->bottom = dbch->top; i < dbch->ndb - 1; i++)
+ 		dbch->bottom = STAILQ_NEXT(dbch->bottom, link);
+ 	db_tr = dbch->top;
+-	if (db_tr->dbcnt != 0)
++	/*
++	 * An asynchronous context starts over only after a reset of the
++	 * controller, and needs all of its buffers empty again.
++	 */
++	if (db_tr->dbcnt != 0 && (dbch->xferq.flag & FWXFERQ_STREAM))
+ 		goto run;
+ 	for (idb = 0; idb < dbch->ndb; idb++) {
+ 		if (dbch->off == OHCI_ARQOFF ||
+@@ -1907,6 +1908,7 @@ fwohci_rx_enable(struct fwohci_softc *sc, struct fwohci_dbch *dbch)
+ 	FWOHCI_DMA_CLEAR(dbch->bottom->db[db_tr->dbcnt - 1].db.desc.depend,
+ 	    0xf);
+ 	dbch->buf_offset = 0;
++	dbch->pdb_tr = NULL;
+ run:
+ 	fwdma_sync_multiseg_all(dbch->am,
+ 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
+-- 
+2.54.0 (Apple Git-157)
+
