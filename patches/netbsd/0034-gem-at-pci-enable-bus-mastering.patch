@@ -1,0 +1,32 @@
+From 5706c4d874f7670a01518af4d596a16819fcee25 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 01:22:43 +0900
+Subject: [PATCH] gem at pci: enable bus mastering
+
+The driver left it to the firmware. Without it the chip reads zeroes for its
+descriptors: nothing goes out, though the packets count as sent. Seen in QEMU,
+where the firmware of a Power Mac G5 does not enable it. FreeBSD does it in
+its gem_pci_attach().
+---
+ sys/dev/pci/if_gem_pci.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/sys/dev/pci/if_gem_pci.c b/sys/dev/pci/if_gem_pci.c
+index 8b5a214e..a5f53d33 100644
+--- a/sys/dev/pci/if_gem_pci.c
++++ b/sys/dev/pci/if_gem_pci.c
+@@ -213,6 +213,11 @@ gem_pci_attach(device_t parent, device_t self, void *aux)
+ 
+ 	sc->sc_flags |= GEM_PCI;
+ 
++	/* Enable bus mastering. */
++	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG,
++	    pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG) |
++	    PCI_COMMAND_MASTER_ENABLE);
++
+ #define PCI_GEM_BASEADDR	(PCI_MAPREG_START + 0x00)
+ 
+ 	/* XXX Need to check for a 64-bit mem BAR? */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -70,7 +70,8 @@ def main():
         srv.listen(1)
         p = subprocess.Popen(
             [qemu, "-L", data, "-bios", bios, "-M", "powermac7_3",
-             "-m", "512", "-display", "none", "-snapshot", "-nic", "none",
+             "-m", "512", "-display", "none", "-snapshot",
+             "-nic", "user,model=sungem",
              "-serial", "file:%s/serial.txt" % out,
              "-trace", "rv360_mode", "-D", "%s/trace.txt" % out,
              "-prom-env", "auto-boot?=true",
