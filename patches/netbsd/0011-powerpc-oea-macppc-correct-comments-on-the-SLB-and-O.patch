@@ -1,0 +1,100 @@
+From 1af9a0a3f3cd098713fa16362eafde32267e151a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 11:51:40 +0900
+Subject: [PATCH] powerpc/oea, macppc: correct comments on the SLB and Open
+ Firmware's maps
+
+ci_slb is filled by pmap_slb_cpu_init(), not oea_init(), which sets only
+ci_slbstk.  restore_ofmap() leaves the mode of a translation to
+pmap_enter().  std.macppc64 still said that NetBSD cannot reload the SLB
+of a G5; std.macppc64.slb does.
+---
+ sys/arch/macppc/conf/std.macppc64     |  3 +--
+ sys/arch/powerpc/oea/cpu_subr.c       |  9 +++++----
+ sys/arch/powerpc/oea/ofw_subr.S       | 13 +++++++------
+ sys/arch/powerpc/oea/ofwoea_machdep.c |  4 +++-
+ 4 files changed, 16 insertions(+), 13 deletions(-)
+
+diff --git a/sys/arch/macppc/conf/std.macppc64 b/sys/arch/macppc/conf/std.macppc64
+index 08db98c..398b5c2 100644
+--- a/sys/arch/macppc/conf/std.macppc64
++++ b/sys/arch/macppc/conf/std.macppc64
+@@ -12,8 +12,7 @@
+ # software (970FX user's manual) and its ASR takes no part in address
+ # translation, so a kernel that expects the processor to walk a table
+ # has nobody to walk it.  This configuration exists to build the
+-# shared code for a second port; running a G5 needs SLB support that
+-# NetBSD does not have yet.
++# shared code for a second port; std.macppc64.slb is the one for a G5.
+ 
+ no options 	PPC_OEA64_BRIDGE
+ options 	PPC_OEA64
+diff --git a/sys/arch/powerpc/oea/cpu_subr.c b/sys/arch/powerpc/oea/cpu_subr.c
+index 6e046a5..9580793 100644
+--- a/sys/arch/powerpc/oea/cpu_subr.c
++++ b/sys/arch/powerpc/oea/cpu_subr.c
+@@ -680,10 +680,11 @@ cpu_attach_common(device_t self, int id)
+ 	ci->ci_cpuid = id;
+ #ifdef PPC_OEA64_SLB
+ 	/*
+-	 * The boot processor's is already set, in oea_init(): a segment
+-	 * interrupt can arrive as soon as translation is on, which is
+-	 * well before this.  Setting it again costs nothing and keeps
+-	 * the two paths from having to agree about which CPU is which.
++	 * The boot processor's are already set, ci_slbstk in oea_init()
++	 * and ci_slb in pmap_slb_cpu_init(): a segment interrupt can
++	 * arrive as soon as translation is on, which is well before
++	 * this.  Setting them again costs nothing and keeps the paths
++	 * from having to agree about which CPU is which.
+ 	 */
+ 	ci->ci_slbstk = cpu_slbstk[id];
+ 	ci->ci_slb = cpu_slb[id];
+diff --git a/sys/arch/powerpc/oea/ofw_subr.S b/sys/arch/powerpc/oea/ofw_subr.S
+index 30b2cc5..91d01ac 100644
+--- a/sys/arch/powerpc/oea/ofw_subr.S
++++ b/sys/arch/powerpc/oea/ofw_subr.S
+@@ -301,12 +301,13 @@ ENTRY_NOPROFILE(openfirmware_trampoline)
+ 	 * stays -- slbia does not touch it (Chapter 4), and it maps the
+ 	 * instruction after the slbia.
+ 	 *
+-	 * None of that before oea_init() fills ci_slb.  This runs earlier
+-	 * than that -- ofwinit() is called from locore -- and with the
+-	 * field still zero the loop would write the shadow through a null
+-	 * pointer: eight bytes at 0x18, 0x28, ... 0x1f8, which is the
+-	 * firmware's own exception vectors.  Nothing has taken the SLB
+-	 * over that early either, so leave it as the firmware left it.
++	 * None of that before pmap_slb_cpu_init() fills ci_slb.  This
++	 * runs earlier than that -- ofwinit() is called from locore --
++	 * and with the field still zero the loop would write the shadow
++	 * through a null pointer: eight bytes at 0x18, 0x28, ... 0x1f8,
++	 * which is the firmware's own exception vectors.  Nothing has
++	 * taken the SLB over that early either, so leave it as the
++	 * firmware left it.
+ 	 */
+ 	GET_CPUINFO(%r4)
+ 	ldptr	%r6,CI_SLB(%r4)
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index 5306bd1..b4381b4 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -559,7 +559,6 @@ restore_ofmap(void)
+ 		va = ofw_translations[i].virt;
+ 		size = ofw_translations[i].size;
+ 		pa = ofw_translations[i].phys;
+-		/* XXX mode */
+ 
+ 		if (size == 0) {
+ 			/* No more, all done! */
+@@ -567,6 +566,9 @@ restore_ofmap(void)
+ 		}
+ 
+ 		/*
++		 * The mode the firmware gave is not used: pmap_enter()
++		 * maps what is not memory uncached and guarded.
++		 *
+ 		 * Every translation, not only those at or above 0xf0000000:
+ 		 * a client that takes over the MMU and still calls Open
+ 		 * Firmware in virtual mode must preserve the firmware's
+-- 
+2.54.0 (Apple Git-157)
+
