@@ -1,0 +1,101 @@
+From fbed2d21279f30cb45ea5d572df8561e473edc79 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 10:40:23 +0900
+Subject: [PATCH] TEST ONLY: show how far the kernel comes over the firmware's
+ telnet
+
+---
+ sys/arch/powerpc/oea/ofwoea_machdep.c  |  8 ++++++++
+ sys/arch/powerpc/powerpc/ofw_machdep.c | 12 ++++++++++++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index 5306bd1..23500bb 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -324,12 +324,15 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 			bootpath[len] = 0;
+ 	}
+ 
++	ofprint("DBG timebase\n");
+ 	/* Get the timebase frequency from the firmware. */
+ 	get_timebase_frequency();
+ 
++	ofprint("DBG cnprobe\n");
+ 	/* Probe for the console device; it's initialized later. */
+ 	ofwoea_cnprobe();
+ 
++	ofprint("DBG quiesce\n");
+ 	if (ofw_quiesce)
+ 		OF_quiesce();
+ 
+@@ -338,17 +341,21 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	ofwoea_install_vectors();
+ #endif
+ 
++	ofprint("DBG bus_space\n");
+ 	/* Initialize bus_space */
+ 	ofwoea_bus_space_init();
+ 
++	ofprint("DBG consinit\n");
+ 	/* Initialize the console device. */
+ 	ofwoea_consinit();
+ 
++	ofprint("DBG uvm_md\n");
+ 	uvm_md_init();
+ 
+ #if defined(PPC_OEA64_SLB)
+ 	ofwoea_papr_probe();
+ #endif
++	ofprint("DBG oea_init\n");
+ 
+ #ifndef PPC_OEA
+ 	/*
+@@ -455,6 +462,7 @@ ofwoea_initppc(u_int startkernel, u_int endkernel, char *args)
+ 	ksyms_addsyms_elf((int)((uintptr_t)endsym - (uintptr_t)startsym), startsym, endsym);
+ #endif
+ 
++	ofprint("DBG decr\n");
+ 	/* Kick off the clock. */
+ 	init_decrementer();
+ 
+diff --git a/sys/arch/powerpc/powerpc/ofw_machdep.c b/sys/arch/powerpc/powerpc/ofw_machdep.c
+index ed7b9c6..6ef3585 100644
+--- a/sys/arch/powerpc/powerpc/ofw_machdep.c
++++ b/sys/arch/powerpc/powerpc/ofw_machdep.c
+@@ -109,6 +109,16 @@ bool	ofwbootcons_suppress;
+ int	ofw_address_cells;
+ int	ofw_size_cells;
+ 
++/* TEST ONLY: have the firmware's telnet send what it was given */
++static void
++ofw_dbg_poll(int n)
++{
++	char c;
++
++	while (n-- > 0)
++		(void)OF_read(ofw_stdin, &c, 1);
++}
++
+ void ofprint(const char *blah, ...)
+ {
+ 	va_list va;
+@@ -122,6 +132,7 @@ void ofprint(const char *blah, ...)
+ 	/* Apple OF only does a newline on \n, so add an explicit CR */
+ 	if ((len > 0) && (buf[len - 1] == '\n'))
+ 		OF_write(console_instance, "\r", 1);
++	ofw_dbg_poll(3000);
+ }
+ 
+ static int
+@@ -152,6 +163,7 @@ ofwbootcons_cnputc(dev_t dev, int c)
+ 	}
+ 
+ 	OF_write(ofw_stdout, &ch, 1);
++	ofw_dbg_poll(c == '\n' ? 3000 : 2);
+ }
+ 
+ static struct consdev consdev_ofwbootcons = {
+-- 
+2.54.0 (Apple Git-157)
+
