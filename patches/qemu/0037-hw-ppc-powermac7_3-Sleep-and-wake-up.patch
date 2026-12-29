@@ -1,7 +1,7 @@
-From 3c743deb7616565060b1ce2a789dc7ce0b91d42d Mon Sep 17 00:00:00 2001
+From 53003d7c8874b0e36959d654535f081cebb617b1 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:30:40 +0900
-Subject: [PATCH 37/37] hw/ppc/powermac7_3: Sleep and wake up
+Subject: [PATCH] hw/ppc/powermac7_3: Sleep and wake up
 
 The PMU turns everything but the memory off on a command. It is a
 device of its own on top of via-pmu, so that the other Macs stay as they are.
@@ -13,10 +13,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  hw/misc/macio/k2_macio.c         |   6 +-
  hw/misc/macio/k2_pmu.c           | 126 +++++++++++++++++++++++++++++++
  hw/misc/macio/meson.build        |   2 +-
- hw/ppc/powermac7_3.c             |  11 +++
+ hw/ppc/powermac7_3.c             |  12 +++
  include/hw/misc/macio/k2_macio.h |   4 +-
  include/hw/misc/macio/k2_pmu.h   |  30 ++++++++
- 6 files changed, 174 insertions(+), 5 deletions(-)
+ 6 files changed, 175 insertions(+), 5 deletions(-)
  create mode 100644 hw/misc/macio/k2_pmu.c
  create mode 100644 include/hw/misc/macio/k2_pmu.h
 
@@ -199,18 +199,20 @@ index af75317a..74177837 100644
  macio_ss.add(when: 'CONFIG_MAC_DBDMA', if_true: files('mac_dbdma.c'))
  macio_ss.add(when: 'CONFIG_MAC_PMU', if_true: files('pmu.c'))
 diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
-index 95e5b42d..96f201e6 100644
+index 95e5b42d..89e03567 100644
 --- a/hw/ppc/powermac7_3.c
 +++ b/hw/ppc/powermac7_3.c
-@@ -44,6 +44,7 @@
+@@ -43,7 +43,9 @@
+ #include "hw/sensor/tmp105.h"
  #include "hw/usb/usb.h"
  #include "net/net.h"
++#include "system/cpus.h"
  #include "system/reset.h"
 +#include "system/runstate.h"
  #include "system/system.h"
  #include "target/ppc/cpu.h"
  #include "target/ppc/spr_common.h"
-@@ -857,6 +858,7 @@ static void powermac7_3_init(MachineState *machine)
+@@ -857,6 +859,7 @@ static void powermac7_3_init(MachineState *machine)
  
      g5_init_nvram();
      g5_init_fw_cfg(machine, &info);
@@ -218,7 +220,7 @@ index 95e5b42d..96f201e6 100644
  }
  
  /* Unlike the other sensors, a TMP105 goes back to 0 degrees at a reset */
-@@ -870,6 +872,14 @@ static void powermac7_3_reset(MachineState *machine, ResetType type)
+@@ -870,6 +873,14 @@ static void powermac7_3_reset(MachineState *machine, ResetType type)
      }
  }
  
@@ -233,7 +235,7 @@ index 95e5b42d..96f201e6 100644
  static void powermac7_3_class_init(ObjectClass *oc, const void *data)
  {
      MachineClass *mc = MACHINE_CLASS(oc);
-@@ -877,6 +887,7 @@ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
+@@ -877,6 +888,7 @@ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
      mc->desc = "Power Mac G5 (PowerMac7,3)";
      mc->init = powermac7_3_init;
      mc->reset = powermac7_3_reset;

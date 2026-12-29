@@ -1,4 +1,4 @@
-From db4e1872c65498bc9f6dc32dab863ec2ddf56556 Mon Sep 17 00:00:00 2001
+From f7c95b4a48c8b580cda2b3f17ec2d8b7496a4754 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:26:26 +0900
 Subject: [PATCH] macppc: let a Power Mac G5 sleep
@@ -18,11 +18,11 @@ the address in the word at 0x80.
  sys/arch/macppc/dev/pmu.c              |  17 +-
  sys/arch/macppc/dev/pmuvar.h           |   1 +
  sys/arch/macppc/include/pci_machdep.h  |   3 +
- sys/arch/macppc/macppc/g5_sleep.c      | 536 +++++++++++++++++++++++++
+ sys/arch/macppc/macppc/g5_sleep.c      | 546 +++++++++++++++++++++++++
  sys/arch/macppc/macppc/g5_sleep_subr.S | 374 +++++++++++++++++
  sys/arch/macppc/macppc/sleep.c         |  69 +++-
  sys/arch/macppc/pci/u3.c               | 126 +++++-
- 8 files changed, 1124 insertions(+), 6 deletions(-)
+ 8 files changed, 1134 insertions(+), 6 deletions(-)
  create mode 100644 sys/arch/macppc/macppc/g5_sleep.c
  create mode 100644 sys/arch/macppc/macppc/g5_sleep_subr.S
 
@@ -104,10 +104,10 @@ index 9e88a7f4..992d15d1 100644
  
 diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
 new file mode 100644
-index 00000000..4acb5c96
+index 00000000..f39af8b4
 --- /dev/null
 +++ b/sys/arch/macppc/macppc/g5_sleep.c
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,546 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -485,6 +485,17 @@ index 00000000..4acb5c96
 +		out8(k2_base + K2_VIA + via_regs[i], k2_state.via[i]);
 +}
 +
++/* Where the firmware goes when it finds HWINIT_SLEEPING */
++static void
++g5_set_wake_address(uint32_t addr)
++{
++/* XXXGCC12: as in md_set_reset_vector(), an address this low is no array */
++#pragma GCC push_options
++#pragma GCC diagnostic ignored "-Warray-bounds"
++	out32(0x80, addr);
++#pragma GCC pop_options
++}
++
 +/*
 + * A decrementer interrupt that is pending would end the nap, and it goes
 + * away only when it is taken.
@@ -622,8 +633,7 @@ index 00000000..4acb5c96
 +		k2_save();
 +		k2_sleep();
 +
-+		/* where the firmware goes when it finds HWINIT_SLEEPING */
-+		out32(0x80, EXC_RST);
++		g5_set_wake_address(EXC_RST);
 +		g5_waking = gc;
 +		g5_cpu_sleep(gc);
 +
