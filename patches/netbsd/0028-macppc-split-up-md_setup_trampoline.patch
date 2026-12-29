@@ -1,0 +1,245 @@
+From 784c4bd42bdd236b9dcc469e92da6bd1c12132c8 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:26:26 +0900
+Subject: [PATCH 28/29] macppc: split up md_setup_trampoline()
+
+Finding the soft reset GPIO, setting the reset vector and pulsing the
+GPIO are needed one by one when a CPU is started again after sleep, where
+Open Firmware can not be asked and the vector leads somewhere else.
+No functional change.
+---
+ sys/arch/macppc/macppc/cpu.c         | 93 ++++++++++++++++++----------
+ sys/arch/macppc/macppc/g5_sleepvar.h | 84 +++++++++++++++++++++++++
+ 2 files changed, 146 insertions(+), 31 deletions(-)
+ create mode 100644 sys/arch/macppc/macppc/g5_sleepvar.h
+
+diff --git a/sys/arch/macppc/macppc/cpu.c b/sys/arch/macppc/macppc/cpu.c
+index d99570b0..0f35d80e 100644
+--- a/sys/arch/macppc/macppc/cpu.c
++++ b/sys/arch/macppc/macppc/cpu.c
+@@ -68,6 +68,8 @@ __KERNEL_RCSID(0, "$NetBSD: cpu.c,v 1.73 2023/08/03 08:16:31 mrg Exp $");
+ #include <machine/pio.h>
+ #include <machine/trap.h>
+ 
++#include <arch/macppc/macppc/g5_sleepvar.h>
++
+ #include "pic_openpic.h"
+ #include "pic_u3_ht.h"
+ 
+@@ -245,27 +247,47 @@ static volatile struct {
+ } tbsync;
+ #endif
+ 
+-int
+-md_setup_trampoline(volatile struct cpu_hatch_data *h, struct cpu_info *ci)
++static u_int
++code_address(void (*func)(void))
+ {
+ #ifdef _LP64
+ 	/*
+ 	 * An ELF V1 function symbol is a descriptor whose first doubleword
+ 	 * is the address of the code (64-bit ELF ABI 1.9, 3.2.5).
+ 	 */
+-	const u_int trampoline =
+-	    ((const uint64_t *)(uintptr_t)cpu_spinup_trampoline)[0];
++	return ((const uint64_t *)(uintptr_t)func)[0];
+ #else
+-	const u_int trampoline = (u_int)cpu_spinup_trampoline;
++	return (u_int)func;
+ #endif
++}
+ 
+ #ifdef OPENPIC
+-	if ((openpic_base != NULL) || have_u3_ht()) {
+-		uintptr_t kl_base = (uintptr_t)oea_mapiodev(0x80000000, 0x1000);
+-		uintptr_t gpio = kl_base + 0x5c;	/* XXX */
+-		u_int node, off;
+-		char cpupath[32];
++/* The K2 or KeyLargo GPIO that is the soft reset of a CPU, or 0 */
++uintptr_t
++md_soft_reset_gpio(struct cpu_info *ci)
++{
++	uintptr_t kl_base = (uintptr_t)oea_mapiodev(0x80000000, 0x1000);
++	uintptr_t gpio = kl_base + 0x5c;	/* XXX */
++	u_int node, off;
++	char cpupath[32];
++
++	/* see if there's an OF property for the reset register */
++	snprintf(cpupath, sizeof(cpupath), "/cpus/@%x", ci->ci_cpuid);
++	node = OF_finddevice(cpupath);
++	if (node == -1) {
++		printf(": no OF node for CPU %d?\n", ci->ci_cpuid);
++		return 0;
++	}
++	if (OF_getprop(node, "soft-reset", &off, 4) == 4) {
++		gpio = kl_base + off;
++	}
++	return gpio;
++}
+ 
++/* Have the CPUs start at func when they are reset */
++void
++md_set_reset_vector(void (*func)(void))
++{
+ /*
+  * XXXGCC12 has:
+  * macppc/cpu.c:239:17: error: array subscript 0 is outside array bounds
+@@ -273,35 +295,44 @@ md_setup_trampoline(volatile struct cpu_hatch_data *h, struct cpu_info *ci)
+  */
+ #pragma GCC push_options
+ #pragma GCC diagnostic ignored "-Warray-bounds"
+-		/* construct an absolute branch instruction */
+-		*(u_int *)EXC_RST =		/* ba cpu_spinup_trampoline */
+-		    0x48000002 | trampoline;
++	/* construct an absolute branch instruction */
++	*(u_int *)EXC_RST = 0x48000002 | code_address(func);	/* ba func */
+ #pragma GCC pop_options
+-		__syncicache((void *)EXC_RST, 0x100);
+-		tbsync.request = tbsync.reply = 0;
+-
+-		/* see if there's an OF property for the reset register */
+-		snprintf(cpupath, sizeof(cpupath), "/cpus/@%x", ci->ci_cpuid);
+-		node = OF_finddevice(cpupath);
+-		if (node == -1) {
+-			printf(": no OF node for CPU %d?\n", ci->ci_cpuid);
+-			return -1;
+-		}
+-		if (OF_getprop(node, "soft-reset", &off, 4) == 4) {
+-			gpio = kl_base + off;
+-		}
++	__syncicache((void *)EXC_RST, 0x100);
++}
+ 
+-		/* Start secondary CPU. */
++/* Start another CPU, which then calls md_sync_timebase() */
++void
++md_soft_reset(uintptr_t gpio)
++{
++
++	tbsync.request = tbsync.reply = 0;
+ #if 1
+-		out8(gpio, 4);
+-		out8(gpio, 0);
++	out8(gpio, 4);
++	out8(gpio, 0);
+ #else
+-		openpic_write(OPENPIC_PROC_INIT, (1 << 1));
++	openpic_write(OPENPIC_PROC_INIT, (1 << 1));
+ #endif
++}
++#endif /* OPENPIC */
++
++int
++md_setup_trampoline(volatile struct cpu_hatch_data *h, struct cpu_info *ci)
++{
++#ifdef OPENPIC
++	if ((openpic_base != NULL) || have_u3_ht()) {
++		const uintptr_t gpio = md_soft_reset_gpio(ci);
++
++		if (gpio == 0)
++			return -1;
++		md_set_reset_vector(cpu_spinup_trampoline);
++
++		/* Start secondary CPU. */
++		md_soft_reset(gpio);
+ 	} else {
+ #endif /* OPENPIC */
+ 		/* Start secondary CPU and stop timebase. */
+-		out32(0xf2800000, trampoline);
++		out32(0xf2800000, code_address(cpu_spinup_trampoline));
+ 		cpu_send_ipi(1, IPI_NOMESG);
+ #ifdef OPENPIC
+ 	}
+diff --git a/sys/arch/macppc/macppc/g5_sleepvar.h b/sys/arch/macppc/macppc/g5_sleepvar.h
+new file mode 100644
+index 00000000..cd831df8
+--- /dev/null
++++ b/sys/arch/macppc/macppc/g5_sleepvar.h
+@@ -0,0 +1,84 @@
++/*	$NetBSD$	*/
++
++/*-
++ * Copyright (c) 2026 Showta Ishizaki
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++#ifndef _MACPPC_G5_SLEEPVAR_H_
++#define _MACPPC_G5_SLEEPVAR_H_
++
++/* What g5_sleep_subr.S keeps of a CPU while its power is off */
++#define	G5C_R1		0
++#define	G5C_R2		8
++#define	G5C_R13		16	/* and on to r31 */
++#define	G5C_CR		168
++#define	G5C_LR		176
++#define	G5C_MSR		184
++#define	G5C_SPRG0	192
++#define	G5C_SDR1	200
++#define	G5C_HID0	208
++#define	G5C_HID1	216
++#define	G5C_HID4	224
++#define	G5C_HID5	232
++#define	G5C_TB		240
++#define	G5C_DOWN	248
++
++#define	G5_WAKE_STACK_SIZE	4096
++
++#ifndef _LOCORE
++struct g5_cpu {
++	register_t gc_r1;
++	register_t gc_r2;
++	register_t gc_r13[19];
++	register_t gc_cr;
++	register_t gc_lr;
++	register_t gc_msr;
++	register_t gc_sprg0;
++	register_t gc_sdr1;
++	register_t gc_hid0;
++	register_t gc_hid1;
++	register_t gc_hid4;
++	register_t gc_hid5;
++	uint64_t gc_tb;
++	volatile uint32_t gc_down;	/* its caches are in memory */
++	volatile uint32_t gc_up;	/* it runs again */
++} __aligned(128);
++
++/* g5_sleep_subr.S */
++extern struct g5_cpu *g5_waking;
++void	g5_cpu_sleep(struct g5_cpu *);
++void	g5_cpu_wakeup(void);
++
++/* g5_sleep.c */
++int	g5_sleep_init(void);
++int	g5_sleep(void);
++
++/* cpu.c */
++uintptr_t md_soft_reset_gpio(struct cpu_info *);
++void	md_set_reset_vector(void (*)(void));
++void	md_soft_reset(uintptr_t);
++#endif
++
++#endif /* _MACPPC_G5_SLEEPVAR_H_ */
+-- 
+2.54.0 (Apple Git-157)
+

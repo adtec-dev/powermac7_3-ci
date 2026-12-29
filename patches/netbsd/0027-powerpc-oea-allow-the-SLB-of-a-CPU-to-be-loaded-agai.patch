@@ -1,0 +1,53 @@
+From 73170b33747b71540fb246087f03105f77c7ef56 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:26:25 +0900
+Subject: [PATCH 27/29] powerpc/oea: allow the SLB of a CPU to be loaded again
+
+pmap_slb_cpu_init() is for a processor that starts for the first time.
+After its power has been off, the shadow of its SLB still has the entries
+from before, and the faults would be answered from those.  Add
+pmap_slb_cpu_resume(), which empties the shadow first.
+---
+ sys/arch/powerpc/include/oea/pmap.h |  1 +
+ sys/arch/powerpc/oea/pmap.c         | 13 +++++++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/sys/arch/powerpc/include/oea/pmap.h b/sys/arch/powerpc/include/oea/pmap.h
+index 3690a947..068fac82 100644
+--- a/sys/arch/powerpc/include/oea/pmap.h
++++ b/sys/arch/powerpc/include/oea/pmap.h
+@@ -210,6 +210,7 @@ int pmap_pte_spill(pmap_t, vaddr_t, bool);
+ extern u_int pmap_pft_shift;
+ extern paddr_t pmap_boot_rma_end;
+ void pmap_slb_cpu_init(void);
++void pmap_slb_cpu_resume(void);
+ void pmap_slb_cpu_hid(void);
+ /*
+  * Called from the Data and Instruction Segment vectors, which is why it
+diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
+index 3c824fd9..8a62c592 100644
+--- a/sys/arch/powerpc/oea/pmap.c
++++ b/sys/arch/powerpc/oea/pmap.c
+@@ -5359,6 +5359,19 @@ pmap_slb_cpu_init(void)
+ 	 */
+ 	ci->ci_slb = shadow;
+ }
++
++/*
++ * The same for a processor whose power was off.  Its SLB and TLB hold
++ * nothing that is of use, and nothing of what the shadow has.
++ */
++void
++pmap_slb_cpu_resume(void)
++{
++
++	memset(cpu_slb[cpu_number()], 0, sizeof(cpu_slb[0]));
++	pmap_slb_cpu_init();
++	tlbia();
++}
+ #endif /* PMAP_OEA64_SLB */
+ 
+ /*
+-- 
+2.54.0 (Apple Git-157)
+

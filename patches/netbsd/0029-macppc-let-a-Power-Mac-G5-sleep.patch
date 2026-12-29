@@ -1,0 +1,1290 @@
+From fc71b12cd7615d094862479412a64947fc1ada04 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:26:26 +0900
+Subject: [PATCH 29/29] macppc: let a Power Mac G5 sleep
+
+machdep.sleep=3 turns everything but the memory off, and the machine goes
+on where it was after a wakeup.  The drivers stop their devices through
+pmf(9).  What they rely on but do not write themselves is saved here: the
+U3 host bridge, the K2 with its interrupt controller, and the headers of
+the PCI bridges, which pmf(9) does not see as they are not attached.
+
+The second CPU leaves its caches in memory and naps, the PMU is told to
+turn the power off, and the first CPU does the same.  On the way back the
+firmware finds 1 in the hardware init state register of U3 and jumps to
+the address in the word at 0x80.
+---
+ sys/arch/macppc/conf/files.macppc      |   4 +-
+ sys/arch/macppc/dev/pmu.c              |  17 +-
+ sys/arch/macppc/dev/pmuvar.h           |   1 +
+ sys/arch/macppc/include/pci_machdep.h  |   3 +
+ sys/arch/macppc/macppc/g5_sleep.c      | 535 +++++++++++++++++++++++++
+ sys/arch/macppc/macppc/g5_sleep_subr.S | 374 +++++++++++++++++
+ sys/arch/macppc/macppc/sleep.c         |  69 +++-
+ sys/arch/macppc/pci/u3.c               | 126 +++++-
+ 8 files changed, 1123 insertions(+), 6 deletions(-)
+ create mode 100644 sys/arch/macppc/macppc/g5_sleep.c
+ create mode 100644 sys/arch/macppc/macppc/g5_sleep_subr.S
+
+diff --git a/sys/arch/macppc/conf/files.macppc b/sys/arch/macppc/conf/files.macppc
+index 17c0a2c1..b79dc563 100644
+--- a/sys/arch/macppc/conf/files.macppc
++++ b/sys/arch/macppc/conf/files.macppc
+@@ -20,6 +20,8 @@ file arch/powerpc/oea/ofwoea_machdep.c
+ file arch/powerpc/oea/ofw_consinit.c
+ file arch/macppc/macppc/machdep.c
+ file arch/macppc/macppc/sleep.c
++file arch/macppc/macppc/g5_sleep.c		ppc_oea64_slb & ibmcpc
++file arch/macppc/macppc/g5_sleep_subr.S		ppc_oea64_slb & ibmcpc
+ file arch/macppc/macppc/static_edid.c
+ file arch/powerpc/oea/ofw_rascons.c
+ file arch/macppc/dev/dbdma.c
+@@ -127,7 +129,7 @@ include "dev/bluetooth/files.bluetooth"
+ 
+ device ibmcpc: pcibus, pic_openpic, ipi_openpic, pic_u3_ht
+ attach ibmcpc at mainbus
+-file arch/macppc/pci/u3.c			ibmcpc
++file arch/macppc/pci/u3.c			ibmcpc	needs-flag
+ file arch/macppc/pci/dart.c			ibmcpc | uninorth
+ 
+ device ofb: wsemuldisplaydev, rasops8, vcons, drm
+diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
+index c105ab74..780aa28c 100644
+--- a/sys/arch/macppc/dev/pmu.c
++++ b/sys/arch/macppc/dev/pmu.c
+@@ -784,7 +784,22 @@ pmu_poweroff(void)
+ 	if (pmu_send(sc, PMU_POWER_OFF, 4, cmd, 16, resp) >= 0)
+ 		while (1);
+ }
+-	
++
++/*
++ * Have the power turned off, except for what the memory needs.  It goes
++ * within 100ms.  Returns false if the PMU did not take the command.
++ */
++bool
++pmu_sleep(void)
++{
++	uint8_t cmd[] = {'M', 'A', 'T', 'T'};
++	uint8_t resp[16];
++
++	return pmu0 != NULL &&
++	    pmu_send(pmu0, PMU_SLEEP, sizeof(cmd), cmd, sizeof(resp),
++	    resp) >= 0;
++}
++
+ void
+ pmu_restart(void)
+ {
+diff --git a/sys/arch/macppc/dev/pmuvar.h b/sys/arch/macppc/dev/pmuvar.h
+index a29371c5..ab1c7bd4 100644
+--- a/sys/arch/macppc/dev/pmuvar.h
++++ b/sys/arch/macppc/dev/pmuvar.h
+@@ -151,6 +151,7 @@ struct pmu_ops {
+ 
+ void pmu_poweroff(void);
+ void pmu_restart(void);
++bool pmu_sleep(void);
+ void pmu_modem(int);
+ 
+ #endif /* PMUVAR_H */
+diff --git a/sys/arch/macppc/include/pci_machdep.h b/sys/arch/macppc/include/pci_machdep.h
+index 9e88a7f4..992d15d1 100644
+--- a/sys/arch/macppc/include/pci_machdep.h
++++ b/sys/arch/macppc/include/pci_machdep.h
+@@ -53,6 +53,9 @@ void	pci_init(int);
+ int	pcidev_to_ofdev(pci_chipset_tag_t, pcitag_t);
+ void	macppc_pci_get_chipset_tag(pci_chipset_tag_t);
+ void	dart_init(void);
++void	ibmcpc_save(void);
++void	ibmcpc_slow_links(void);
++void	ibmcpc_restore(void);
+ 
+ #endif /* _KERNEL */
+ 
+diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
+new file mode 100644
+index 00000000..d49c147a
+--- /dev/null
++++ b/sys/arch/macppc/macppc/g5_sleep.c
+@@ -0,0 +1,535 @@
++/*	$NetBSD$	*/
++
++/*-
++ * Copyright (c) 2026 Showta Ishizaki
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * Turn a Power Mac G5 off but for its memory, and take it up again where it
++ * was.  The drivers have stopped their devices already.  What is saved here
++ * is what they rely on without writing it themselves.
++ *
++ * What has to be kept, and the order of things, is as in Apple's
++ * AppleMacRISC4PE (MacRISC4CPU::quiesceCPU() and initCPU(), AppleU3) and
++ * AppleKeyLargo (AppleK2).
++ */
++
++#include <sys/cdefs.h>
++__KERNEL_RCSID(0, "$NetBSD$");
++
++#include "opt_multiprocessor.h"
++
++#include <sys/param.h>
++#include <sys/cpu.h>
++#include <sys/ipi.h>
++#include <sys/pcu.h>
++#include <sys/systm.h>
++
++#include <uvm/uvm_extern.h>
++
++#include <dev/ofw/openfirm.h>
++#include <dev/pci/pcivar.h>
++
++#include <machine/autoconf.h>
++#include <machine/pio.h>
++#include <machine/psl.h>
++#include <machine/trap.h>
++#include <powerpc/openpic.h>
++#include <powerpc/spr.h>
++
++#include <arch/macppc/dev/dbdma.h>
++#include <arch/macppc/dev/pmuvar.h>
++#include <arch/macppc/macppc/g5_sleepvar.h>
++
++/* U3 */
++#define	U3_ADDR			0xf8000000
++#define	U3_SIZE			0x00080000
++#define	U3_VSP_RESET		0x00010
++#define	U3_HWINIT_STATE		0x00070
++#define	 HWINIT_SLEEPING	1	/* has the firmware wake us up */
++#define	 HWINIT_RUNNING		2
++#define	U3_TOGGLE		0x000e0
++#define	 U3_MPIC_OUTPUTS	0x00000004
++#define	U3_CLOCK_CONTROL	0x00f00
++#define	U3_DART_CONTROL		0x33000
++#define	U3_HT_LINK_CONFIG	0x70110
++#define	 U3_HT_LINK_WIDTHS	0x77000000
++#define	U3_HT_LINK_FREQ		0x70120
++#define	 U3_HT_LINK_FREQ_MASK	0x00000f00
++
++/* K2 */
++#define	K2_ADDR			0x80000000
++#define	K2_SIZE			0x00080000
++#define	K2_FCR_BASE		0x00024	/* of 6 to 10, backwards, and 0 to 5 */
++#define	K2_NFCR			11
++#define	K2_FCR0			0x00038
++#define	 FCR0_USB_CELLS		0x01100000
++#define	 FCR0_SCC		0x00000070
++#define	K2_FCR1			0x0003c
++#define	 FCR1_I2S		0x001a3400
++#define	 FCR1_GB_CLK		0x00400000
++#define	 FCR1_SATA_CLK		0x02000000
++#define	 FCR1_UATA_CLK		0x10000000
++#define	K2_FCR2			0x00040
++#define	 FCR2_MPIC_OUTPUTS	0x00010000
++#define	K2_FCR3			0x00044
++#define	 FCR3_OSC25_SHUTDOWN	0x00000001
++#define	K2_GPIO_LEVELS		0x00050
++#define	K2_GPIO			0x00058
++#define	K2_NGPIO		51
++#define	K2_DBDMA		0x08000
++#define	K2_NDBDMA		13
++#define	K2_I2S			0x10000	/* two of these, 0x1000 apart */
++#define	K2_NI2S			2
++#define	K2_NI2SREG		10	/* 0x10 apart */
++#define	K2_VIA			0x16000
++
++#define	MPIC_NSRC		64
++#define	MPIC_NIPI		4
++#define	MPIC_NTIMER		4
++#define	MPIC_NCPU		4
++
++#define	G5_MAXCPU		2
++
++extern uint32_t ticks_per_intr;
++
++/* In the order they are to be written */
++static const uint16_t via_regs[] = {
++	0x1e00,			/* buffer A */
++	0x0600,			/* direction A */
++	0x0000,			/* buffer B */
++	0x0400,			/* direction B */
++	0x1800,			/* peripheral control */
++	0x1600,			/* auxiliary control */
++	0x1c00,			/* interrupt enable */
++	0x0800, 0x0a00,		/* timer 1 */
++};
++
++static struct {
++	uint32_t vsp_reset;
++	uint32_t clock_control;
++	uint32_t dart_control;
++} u3_state;
++
++static struct {
++	uint32_t levels[2];
++	uint8_t gpio[K2_NGPIO];
++	uint32_t i2s[K2_NI2S][K2_NI2SREG];
++	struct {
++		uint32_t cmdptr;
++		uint32_t intselect;
++		uint32_t branch;
++		uint32_t wait;
++	} dbdma[K2_NDBDMA];
++	uint32_t fcr[K2_NFCR];
++	uint8_t via[__arraycount(via_regs)];
++} k2_state;
++
++static struct {
++	uint32_t config;
++	uint32_t ipi[MPIC_NIPI];
++	uint32_t spurious;
++	uint32_t timer_freq;
++	struct {
++		uint32_t base;
++		uint32_t vector;
++		uint32_t dest;
++	} timer[MPIC_NTIMER];
++	struct {
++		uint32_t vector;
++		uint32_t dest;
++	} src[MPIC_NSRC];
++	uint32_t priority[MPIC_NCPU];
++} mpic_state;
++
++static struct g5_cpu g5_cpus[G5_MAXCPU];
++static uintptr_t u3_base, k2_base;
++#ifdef MULTIPROCESSOR
++static uintptr_t g5_reset_gpio;
++static u_int g5_ipi;
++#endif
++
++CTASSERT(offsetof(struct g5_cpu, gc_r13) == G5C_R13);
++CTASSERT(offsetof(struct g5_cpu, gc_cr) == G5C_CR);
++CTASSERT(offsetof(struct g5_cpu, gc_hid5) == G5C_HID5);
++CTASSERT(offsetof(struct g5_cpu, gc_tb) == G5C_TB);
++CTASSERT(offsetof(struct g5_cpu, gc_down) == G5C_DOWN);
++
++static void
++u3_save(void)
++{
++
++	u3_state.vsp_reset = in32(u3_base + U3_VSP_RESET);
++	u3_state.clock_control = in32(u3_base + U3_CLOCK_CONTROL);
++	u3_state.dart_control = in32(u3_base + U3_DART_CONTROL);
++}
++
++static void
++u3_clear(u_int reg, uint32_t bits)
++{
++
++	out32(u3_base + reg, in32(u3_base + reg) & ~bits);
++}
++
++static void
++u3_sleep(void)
++{
++
++	out32(u3_base + U3_HWINIT_STATE, HWINIT_SLEEPING);
++	u3_clear(U3_TOGGLE, U3_MPIC_OUTPUTS);
++
++	/* both ends of the links have to agree when they come up again */
++	u3_clear(U3_HT_LINK_FREQ, U3_HT_LINK_FREQ_MASK);
++	ibmcpc_slow_links();
++	u3_clear(U3_HT_LINK_CONFIG, U3_HT_LINK_WIDTHS);
++}
++
++static void
++u3_wakeup(void)
++{
++
++	out32(u3_base + U3_TOGGLE,
++	    in32(u3_base + U3_TOGGLE) | U3_MPIC_OUTPUTS);
++	out32(u3_base + U3_HWINIT_STATE, HWINIT_RUNNING);
++	out32(u3_base + U3_DART_CONTROL, u3_state.dart_control);
++	out32(u3_base + U3_CLOCK_CONTROL, u3_state.clock_control);
++	out32(u3_base + U3_VSP_RESET, u3_state.vsp_reset);
++}
++
++static void
++mpic_save(void)
++{
++	u_int i;
++
++	mpic_state.config = openpic_read(OPENPIC_CONFIG);
++	for (i = 0; i < MPIC_NIPI; i++)
++		mpic_state.ipi[i] = openpic_read(OPENPIC_IPI_VECTOR(i));
++	mpic_state.spurious = openpic_read(OPENPIC_SPURIOUS_VECTOR);
++	mpic_state.timer_freq = openpic_read(OPENPIC_TIMER_FREQ);
++	for (i = 0; i < MPIC_NTIMER; i++) {
++		mpic_state.timer[i].base = openpic_read(OPENPIC_TIMER_BC(i));
++		mpic_state.timer[i].vector =
++		    openpic_read(OPENPIC_TIMER_VECTOR(i));
++		mpic_state.timer[i].dest = openpic_read(OPENPIC_TIMER_DEST(i));
++	}
++	for (i = 0; i < MPIC_NSRC; i++) {
++		mpic_state.src[i].vector =
++		    openpic_read(OPENPIC_SRC_VECTOR(i)) & ~OPENPIC_ACTIVITY;
++		mpic_state.src[i].dest = openpic_read(OPENPIC_IDEST(i));
++	}
++	for (i = 0; i < MPIC_NCPU; i++)
++		mpic_state.priority[i] = openpic_read(OPENPIC_CPU_PRIORITY(i));
++}
++
++/* Interrupt nobody from here on */
++static void
++mpic_sleep(void)
++{
++	u_int i;
++
++	for (i = 0; i < MPIC_NIPI; i++)
++		openpic_write(OPENPIC_IPI_VECTOR(i),
++		    mpic_state.ipi[i] | OPENPIC_IMASK);
++	for (i = 0; i < MPIC_NCPU; i++)
++		openpic_write(OPENPIC_CPU_PRIORITY(i),
++		    OPENPIC_CPU_PRIORITY_MASK);
++}
++
++static void
++mpic_restore(void)
++{
++	u_int i;
++
++	openpic_write(OPENPIC_CONFIG,
++	    mpic_state.config & ~OPENPIC_CONFIG_RESET);
++	for (i = 0; i < MPIC_NIPI; i++)
++		openpic_write(OPENPIC_IPI_VECTOR(i), mpic_state.ipi[i]);
++	openpic_write(OPENPIC_SPURIOUS_VECTOR, mpic_state.spurious);
++	openpic_write(OPENPIC_TIMER_FREQ, mpic_state.timer_freq);
++	for (i = 0; i < MPIC_NTIMER; i++) {
++		openpic_write(OPENPIC_TIMER_BC(i), mpic_state.timer[i].base);
++		openpic_write(OPENPIC_TIMER_VECTOR(i),
++		    mpic_state.timer[i].vector);
++		openpic_write(OPENPIC_TIMER_DEST(i), mpic_state.timer[i].dest);
++	}
++	for (i = 0; i < MPIC_NSRC; i++) {
++		openpic_write(OPENPIC_IDEST(i), mpic_state.src[i].dest);
++		openpic_write(OPENPIC_SRC_VECTOR(i), mpic_state.src[i].vector);
++	}
++	for (i = 0; i < MPIC_NCPU; i++)
++		openpic_write(OPENPIC_CPU_PRIORITY(i), mpic_state.priority[i]);
++}
++
++static inline uintptr_t
++k2_i2s_reg(u_int cell, u_int reg)
++{
++
++	return k2_base + K2_I2S + cell * 0x1000 + reg * 0x10;
++}
++
++static inline dbdma_regmap_t *
++k2_dbdma(u_int chan)
++{
++
++	return (dbdma_regmap_t *)(k2_base + K2_DBDMA + chan * 0x100);
++}
++
++static void
++k2_save(void)
++{
++	u_int i, j;
++
++	for (i = 0; i < __arraycount(k2_state.levels); i++)
++		k2_state.levels[i] = in32rb(k2_base + K2_GPIO_LEVELS + i * 4);
++	for (i = 0; i < K2_NGPIO; i++)
++		k2_state.gpio[i] = in8(k2_base + K2_GPIO + i);
++	for (i = 0; i < K2_NI2S; i++) {
++		for (j = 0; j < K2_NI2SREG; j++)
++			k2_state.i2s[i][j] = in32rb(k2_i2s_reg(i, j));
++	}
++	for (i = 0; i < K2_NDBDMA; i++) {
++		dbdma_regmap_t * const dr = k2_dbdma(i);
++
++		k2_state.dbdma[i].cmdptr = in32rb(&dr->d_cmdptrlo);
++		k2_state.dbdma[i].intselect = in32rb(&dr->d_intselect);
++		k2_state.dbdma[i].branch = in32rb(&dr->d_branch);
++		k2_state.dbdma[i].wait = in32rb(&dr->d_wait);
++	}
++	for (i = 0; i < K2_NFCR; i++)
++		k2_state.fcr[i] = in32rb(k2_base + K2_FCR_BASE + i * 4);
++	for (i = 0; i < __arraycount(via_regs); i++)
++		k2_state.via[i] = in8(k2_base + K2_VIA + via_regs[i]);
++}
++
++static void
++k2_clear(u_int reg, uint32_t bits)
++{
++
++	out32rb(k2_base + reg, in32rb(k2_base + reg) & ~bits);
++}
++
++static void
++k2_sleep(void)
++{
++
++	k2_clear(K2_FCR0, FCR0_USB_CELLS);
++	k2_clear(K2_FCR1,
++	    FCR1_I2S | FCR1_GB_CLK | FCR1_SATA_CLK | FCR1_UATA_CLK);
++	k2_clear(K2_FCR2, FCR2_MPIC_OUTPUTS);
++	/* the Ethernet PHY keeps its clock, to wake the machine up */
++	k2_clear(K2_FCR3, FCR3_OSC25_SHUTDOWN);
++	delay(100);
++	k2_clear(K2_FCR0, FCR0_SCC);
++}
++
++static void
++k2_restore(void)
++{
++	u_int i, j;
++
++	for (i = 0; i < K2_NFCR; i++)
++		out32rb(k2_base + K2_FCR_BASE + i * 4, k2_state.fcr[i]);
++	delay(250);
++
++	for (i = 0; i < K2_NDBDMA; i++) {
++		dbdma_regmap_t * const dr = k2_dbdma(i);
++
++		dbdma_reset(dr);
++		out32rb(&dr->d_cmdptrlo, k2_state.dbdma[i].cmdptr);
++		out32rb(&dr->d_intselect, k2_state.dbdma[i].intselect);
++		out32rb(&dr->d_branch, k2_state.dbdma[i].branch);
++		out32rb(&dr->d_wait, k2_state.dbdma[i].wait);
++	}
++	for (i = 0; i < K2_NI2S; i++) {
++		for (j = 0; j < K2_NI2SREG; j++)
++			out32rb(k2_i2s_reg(i, j), k2_state.i2s[i][j]);
++	}
++	for (i = 0; i < __arraycount(k2_state.levels); i++)
++		out32rb(k2_base + K2_GPIO_LEVELS + i * 4, k2_state.levels[i]);
++	for (i = 0; i < K2_NGPIO; i++)
++		out8(k2_base + K2_GPIO + i, k2_state.gpio[i]);
++	for (i = 0; i < __arraycount(via_regs); i++)
++		out8(k2_base + K2_VIA + via_regs[i], k2_state.via[i]);
++}
++
++/*
++ * A decrementer interrupt that is pending would end the nap, and it goes
++ * away only when it is taken.
++ */
++static void
++g5_drain_decrementer(void)
++{
++	const register_t msr = mfmsr();
++
++	mtmsr(msr | PSL_EE);
++	__asm volatile("isync");
++	delay(1);
++	mtmsr(msr);
++	__asm volatile("isync");
++}
++
++static void
++g5_start_decrementer(void)
++{
++
++	__asm volatile("mtdec %0" :: "r"(ticks_per_intr));
++}
++
++#ifdef MULTIPROCESSOR
++/* What the second CPU does all this time */
++static void
++g5_sleep_ipi(void *arg)
++{
++	struct g5_cpu *gc = arg;
++
++	pcu_save_all_on_cpu();
++	g5_drain_decrementer();
++	g5_cpu_sleep(gc);
++	md_sync_timebase(NULL);
++	g5_start_decrementer();
++	gc->gc_up = 1;
++}
++
++static bool
++g5_wait(volatile uint32_t *flag)
++{
++	u_int ms;
++
++	for (ms = 0; *flag == 0; ms++) {
++		if (ms == 1000)
++			return false;
++		delay(1000);
++	}
++	return true;
++}
++
++static bool
++g5_stop_cpu(struct g5_cpu *gc)
++{
++
++	if (ncpu == 1)
++		return true;
++	gc->gc_down = gc->gc_up = 0;
++	ipi_trigger(g5_ipi, cpu_lookup(1));
++	return g5_wait(&gc->gc_down);
++}
++
++static void
++g5_start_cpu(struct g5_cpu *gc)
++{
++
++	if (ncpu == 1)
++		return;
++	g5_waking = gc;
++	__asm volatile("sync");
++	md_soft_reset(g5_reset_gpio);
++	md_presync_timebase(NULL);
++	if (!g5_wait(&gc->gc_up))
++		panic("%s: cpu1 did not wake up", __func__);
++}
++#endif
++
++int
++g5_sleep_init(void)
++{
++
++	if (u3_base != 0)
++		return 0;
++	if ((mfpvr() >> 16) != IBM970FX || OF_finddevice("/u3") == -1 ||
++	    OF_finddevice("/ht/pci/mac-io") == -1 || openpic_base == NULL)
++		return ENODEV;
++#ifdef MULTIPROCESSOR
++	if (ncpu > G5_MAXCPU)
++		return ENODEV;
++	if (ncpu > 1) {
++		g5_reset_gpio = md_soft_reset_gpio(cpu_lookup(1));
++		if (g5_reset_gpio == 0)
++			return ENODEV;
++		g5_ipi = ipi_register(g5_sleep_ipi, &g5_cpus[1]);
++		if (g5_ipi == 0)
++			return EAGAIN;
++	}
++#endif
++	k2_base = (uintptr_t)mapiodev(K2_ADDR, K2_SIZE, false);
++	u3_base = (uintptr_t)mapiodev(U3_ADDR, U3_SIZE, false);
++	return 0;
++}
++
++/*
++ * Sleep, and return after waking up.  This runs on the first CPU, as that is
++ * the one the firmware starts.
++ */
++int
++g5_sleep(void)
++{
++	struct g5_cpu * const gc = &g5_cpus[0];
++	register_t msr;
++	int error = 0, s;
++
++	KASSERT(cpu_number() == 0);
++
++	pcu_save_all_on_cpu();
++	s = splhigh();
++	md_set_reset_vector(g5_cpu_wakeup);
++#ifdef MULTIPROCESSOR
++	if (!g5_stop_cpu(&g5_cpus[1]))
++		panic("%s: cpu1 does not stop", __func__);
++#endif
++	g5_drain_decrementer();
++	msr = mfmsr();
++	mtmsr(msr & ~PSL_EE);
++
++	ibmcpc_save();
++	mpic_save();
++	u3_save();
++	u3_sleep();
++	if (pmu_sleep()) {
++		/* there are 100ms from here */
++		mpic_sleep();
++		k2_save();
++		k2_sleep();
++
++		/* where the firmware goes when it finds HWINIT_SLEEPING */
++		out32(0x80, EXC_RST);
++		g5_waking = gc;
++		g5_cpu_sleep(gc);
++
++		u3_wakeup();
++		ibmcpc_restore();
++		mpic_restore();
++		k2_restore();
++	} else {
++		u3_wakeup();
++		error = EIO;
++	}
++#ifdef MULTIPROCESSOR
++	g5_start_cpu(&g5_cpus[1]);
++#endif
++
++	g5_start_decrementer();
++	mtmsr(msr);
++	splx(s);
++	return error;
++}
+diff --git a/sys/arch/macppc/macppc/g5_sleep_subr.S b/sys/arch/macppc/macppc/g5_sleep_subr.S
+new file mode 100644
+index 00000000..2041e698
+--- /dev/null
++++ b/sys/arch/macppc/macppc/g5_sleep_subr.S
+@@ -0,0 +1,374 @@
++/*	$NetBSD$	*/
++
++/*-
++ * Copyright (c) 2026 Showta Ishizaki
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * Take a 970FX to where its power can be turned off, and back.
++ *
++ * What the 970FX User's Manual does not have, which is how to get the L2
++ * cache into memory and how it has to be waiting when the power goes, is as
++ * in ml_ppc_do_sleep() and cacheInit() of Apple's xnu-1228, in
++ * osfmk/ppc/machine_routines_asm.s.
++ */
++
++#include <machine/asm.h>
++#include <machine/param.h>
++#include <machine/psl.h>
++#include <powerpc/spr.h>
++#include <powerpc/oea/spr.h>
++
++#include <arch/macppc/macppc/g5_sleepvar.h>
++
++/* The mode ring of the storage subsystem; xnu calls it GUSModeReg */
++#define	SCOM_GUS_MODE	0x0430		/* upper half of the address */
++#define	SCOM_READ	0x8000
++#define	GUS_MODE_DMAP	0x8000		/* the L2 cache is direct mapped */
++
++#define	CACHE_LINE	128
++#define	L1I_SIZE	0x10000
++#define	FLUSH_BASE	0x0040		/* upper half; 4MB, on a multiple */
++#define	FLUSH_WAY	0x0008		/* upper half; on to the next way */
++#define	FLUSH_END	0x0080		/* upper half; set from 8MB on */
++
++/* The sequences for HID registers are in the manual (v1.7), Table 2-5 */
++#define	SET_HID0(r, tmp)						\
++	sync;								\
++	mtspr	SPR_HID0,r;						\
++	mfspr	tmp,SPR_HID0;						\
++	mfspr	tmp,SPR_HID0;						\
++	mfspr	tmp,SPR_HID0;						\
++	mfspr	tmp,SPR_HID0;						\
++	mfspr	tmp,SPR_HID0;						\
++	mfspr	tmp,SPR_HID0;						\
++	isync
++
++#define	SET_HID1(r)							\
++	isync;								\
++	mtspr	SPR_HID1,r;						\
++	mtspr	SPR_HID1,r;						\
++	isync
++
++#define	SET_HID4(r)							\
++	sync;								\
++	mtspr	SPR_HID4,r;						\
++	isync
++
++	.data
++	.align	3
++GLOBAL(g5_waking)
++	.quad	0			/* whose power comes back */
++
++	.bss
++	.align	4
++g5_wake_stack:
++	.space	G5_WAKE_STACK_SIZE
++
++/*
++ * Invalidate the L1 instruction cache.  With bits 9 and 10 of HID1 set an
++ * icbi takes any line that has its index.
++ */
++	.text
++	.align	5
++g5_icache_inval:
++	mfspr	%r9,SPR_HID1
++	li	%r0,-1
++	mr	%r10,%r9
++	rldimi	%r10,%r0,54,9
++	SET_HID1(%r10)
++	li	%r11,0
++1:	icbi	0,%r11
++	addi	%r11,%r11,CACHE_LINE
++	andis.	%r0,%r11,L1I_SIZE@h
++	beq	1b
++	SET_HID1(%r9)
++	blr
++
++/*
++ * Write all of the L2 cache to memory, with translation off.  The L1 data
++ * cache is written through, so it only must not have anything to answer the
++ * loads with.
++ */
++	.align	5
++g5_cache_flush:
++	mflr	%r12
++	li	%r0,0
++
++	/* no prefetches from here on */
++	mfspr	%r8,SPR_HID1
++	mr	%r9,%r8
++	rldimi	%r9,%r0,55,7
++	SET_HID1(%r9)
++	mfspr	%r7,SPR_HID4
++	li	%r0,-1
++	mr	%r9,%r7
++	rldimi	%r9,%r0,38,25
++	SET_HID4(%r9)
++
++	/* invalidate the L1 data cache, and turn it off */
++	li	%r10,1
++	sldi	%r10,%r10,63-28
++	or	%r10,%r10,%r9
++	oris	%r11,%r9,0x0600
++	SET_HID4(%r10)
++	SET_HID4(%r11)
++
++	/* have the address alone choose the way of the L2 */
++	lis	%r5,SCOM_GUS_MODE
++	ori	%r6,%r5,SCOM_READ
++	sync
++	mtspr	SPR_SCOMC,%r6
++	mfspr	%r4,SPR_SCOMD
++	mfspr	%r6,SPR_SCOMC
++	sync
++	isync
++	ori	%r6,%r4,GUS_MODE_DMAP
++	sync
++	mtspr	SPR_SCOMD,%r6
++	mtspr	SPR_SCOMC,%r5
++	mfspr	%r6,SPR_SCOMC
++	sync
++	isync
++
++	/* load 4MB, which puts something else into every line of it */
++	li	%r3,0
++1:	lis	%r6,FLUSH_BASE
++	or	%r6,%r6,%r3
++	li	%r0,8
++	mtctr	%r0
++2:	lwz	%r0,0(%r6)
++	addis	%r6,%r6,FLUSH_WAY
++	bdnz	2b
++	addi	%r3,%r3,CACHE_LINE
++	andis.	%r0,%r3,FLUSH_WAY
++	beq	1b
++	sync
++
++	/* and flush that */
++	lis	%r6,FLUSH_BASE
++3:	dcbf	0,%r6
++	addi	%r6,%r6,CACHE_LINE
++	andis.	%r0,%r6,FLUSH_END
++	beq	3b
++	sync
++
++	bl	g5_icache_inval
++
++	sync
++	mtspr	SPR_SCOMD,%r4
++	mtspr	SPR_SCOMC,%r5
++	mfspr	%r6,SPR_SCOMC
++	sync
++	isync
++	SET_HID1(%r8)
++	SET_HID4(%r7)
++
++	mtlr	%r12
++	blr
++
++/*
++ * void g5_cpu_sleep(struct g5_cpu *)
++ *
++ * Returns when g5_cpu_wakeup() has been entered with g5_waking set to the
++ * same argument.  Both the argument and the text have the same effective and
++ * real address.  Interrupts have to be off, and the FPU and AltiVec registers
++ * saved.
++ */
++ENTRY_NOPROFILE(g5_cpu_sleep)
++	std	%r1,G5C_R1(%r3)
++	std	%r2,G5C_R2(%r3)
++	std	%r13,G5C_R13+0(%r3)
++	std	%r14,G5C_R13+8(%r3)
++	std	%r15,G5C_R13+16(%r3)
++	std	%r16,G5C_R13+24(%r3)
++	std	%r17,G5C_R13+32(%r3)
++	std	%r18,G5C_R13+40(%r3)
++	std	%r19,G5C_R13+48(%r3)
++	std	%r20,G5C_R13+56(%r3)
++	std	%r21,G5C_R13+64(%r3)
++	std	%r22,G5C_R13+72(%r3)
++	std	%r23,G5C_R13+80(%r3)
++	std	%r24,G5C_R13+88(%r3)
++	std	%r25,G5C_R13+96(%r3)
++	std	%r26,G5C_R13+104(%r3)
++	std	%r27,G5C_R13+112(%r3)
++	std	%r28,G5C_R13+120(%r3)
++	std	%r29,G5C_R13+128(%r3)
++	std	%r30,G5C_R13+136(%r3)
++	std	%r31,G5C_R13+144(%r3)
++	mfcr	%r0
++	std	%r0,G5C_CR(%r3)
++	mflr	%r0
++	std	%r0,G5C_LR(%r3)
++	mfmsr	%r0
++	std	%r0,G5C_MSR(%r3)
++	mfsprg0	%r0
++	std	%r0,G5C_SPRG0(%r3)
++	mfsdr1	%r0
++	std	%r0,G5C_SDR1(%r3)
++	mfspr	%r0,SPR_HID0
++	std	%r0,G5C_HID0(%r3)
++	mfspr	%r0,SPR_HID1
++	std	%r0,G5C_HID1(%r3)
++	mfspr	%r0,SPR_HID4
++	std	%r0,G5C_HID4(%r3)
++	mfspr	%r0,SPR_HID5
++	std	%r0,G5C_HID5(%r3)
++	mftb	%r0
++	std	%r0,G5C_TB(%r3)
++	mr	%r31,%r3
++
++	/* translation off */
++	mfmsr	%r30
++	li	%r0,PSL_IR|PSL_DR
++	andc	%r30,%r30,%r0
++	mtmsrd	%r30
++	isync
++
++	/* no decrementer interrupt for now */
++	lis	%r29,0x7fff
++	ori	%r29,%r29,0xffff
++	mtdec	%r29
++	isync
++
++	bl	g5_cache_flush
++
++	li	%r0,1
++	stw	%r0,G5C_DOWN(%r31)
++	dcbf	0,%r31
++	li	%r4,CACHE_LINE
++	dcbf	%r31,%r4
++	sync
++
++	/*
++	 * cpu_setup() has selected the nap mode, and that is what this is
++	 * until the power goes.
++	 */
++	oris	%r30,%r30,PSL_POW@h
++	li	%r0,0x4000
++	mtdec	%r0
++	isync
++	mfdec	%r0
++1:	sync
++	mtmsr	%r30
++	isync
++	mtdec	%r29
++	isync
++	mfdec	%r0
++	b	1b
++
++/*
++ * What the system reset vector leads to.  Everything about the CPU is as the
++ * firmware left it.
++ */
++ENTRY_NOPROFILE(g5_cpu_wakeup)
++	mfmsr	%r0
++	li	%r11,1
++	rldimi	%r0,%r11,63,0		/* MSR[SF] */
++	mtmsrd	%r0
++	isync
++
++	/* as in cpu_spinup_trampoline(), before the first load */
++	mfspr	%r0,SPR_HID4
++	li	%r11,0
++	rldimi	%r0,%r11,63-23,23	/* rm_ci */
++	slbia
++	SET_HID4(%r0)
++
++	lis	%r31,g5_waking@ha
++	ld	%r31,g5_waking@l(%r31)
++
++	ld	%r3,G5C_HID0(%r31)
++	SET_HID0(%r3, %r0)
++	ld	%r3,G5C_HID1(%r31)
++	SET_HID1(%r3)
++	ld	%r3,G5C_HID4(%r31)
++	SET_HID4(%r3)
++	lis	%r3,0xe000		/* any, to have the ERATs cleared */
++	srdi	%r3,%r3,1
++	slbie	%r3
++	ld	%r3,G5C_HID5(%r31)
++	sync
++	mtspr	SPR_HID5,%r3
++	isync
++	bl	g5_icache_inval		/* what dcbz does may have changed */
++
++	li	%r0,0
++	mtspr	SPR_HIOR,%r0
++	ld	%r0,G5C_SPRG0(%r31)
++	mtsprg0	%r0
++	ptesync
++	ld	%r0,G5C_SDR1(%r31)
++	mtsdr1	%r0
++	isync
++
++	lis	%r1,g5_wake_stack@ha
++	addi	%r1,%r1,g5_wake_stack@l
++	addi	%r1,%r1,G5_WAKE_STACK_SIZE-128
++	li	%r0,0
++	std	%r0,0(%r1)
++	ld	%r2,G5C_R2(%r31)
++	ld	%r13,G5C_R13+0(%r31)
++	CALL(pmap_slb_cpu_resume)
++
++	lis	%r0,0x7fff
++	mtdec	%r0
++	ld	%r3,G5C_TB(%r31)
++	li	%r0,0
++	mttbl	%r0
++	srdi	%r4,%r3,32
++	mttbu	%r4
++	mttbl	%r3
++
++	ld	%r0,G5C_MSR(%r31)
++	mtmsrd	%r0
++	isync
++
++	mr	%r3,%r31
++	ld	%r1,G5C_R1(%r3)
++	ld	%r14,G5C_R13+8(%r3)
++	ld	%r15,G5C_R13+16(%r3)
++	ld	%r16,G5C_R13+24(%r3)
++	ld	%r17,G5C_R13+32(%r3)
++	ld	%r18,G5C_R13+40(%r3)
++	ld	%r19,G5C_R13+48(%r3)
++	ld	%r20,G5C_R13+56(%r3)
++	ld	%r21,G5C_R13+64(%r3)
++	ld	%r22,G5C_R13+72(%r3)
++	ld	%r23,G5C_R13+80(%r3)
++	ld	%r24,G5C_R13+88(%r3)
++	ld	%r25,G5C_R13+96(%r3)
++	ld	%r26,G5C_R13+104(%r3)
++	ld	%r27,G5C_R13+112(%r3)
++	ld	%r28,G5C_R13+120(%r3)
++	ld	%r29,G5C_R13+128(%r3)
++	ld	%r30,G5C_R13+136(%r3)
++	ld	%r31,G5C_R13+144(%r3)
++	ld	%r0,G5C_CR(%r3)
++	mtcr	%r0
++	ld	%r0,G5C_LR(%r3)
++	mtlr	%r0
++	blr
+diff --git a/sys/arch/macppc/macppc/sleep.c b/sys/arch/macppc/macppc/sleep.c
+index 4f504e43..27b6c33a 100644
+--- a/sys/arch/macppc/macppc/sleep.c
++++ b/sys/arch/macppc/macppc/sleep.c
+@@ -35,29 +35,92 @@
+ #include <sys/cdefs.h>
+ __KERNEL_RCSID(0, "$NetBSD$");
+ 
++#include "opt_ppcarch.h"
++#include "ibmcpc.h"
++
+ #include <sys/param.h>
++#include <sys/cpu.h>
+ #include <sys/device.h>
++#include <sys/kthread.h>
+ #include <sys/pmf.h>
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
++#include <sys/timevar.h>
++
++#include <arch/macppc/macppc/g5_sleepvar.h>
+ 
+ #define SLEEP_NONE	0
+ #define SLEEP_DEVICES	1	/* stop the devices, and start them again */
++#define SLEEP_MEMORY	3	/* turn everything but the memory off */
++
++#if defined(PPC_OEA64_SLB) && NIBMCPC > 0
++/* Bound to the first CPU */
++static void
++sleep_thread(void *arg)
++{
++	int * const error = arg;
++
++	*error = g5_sleep();
++	kthread_exit(0);
++}
++
++static int
++sleep_machine(void)
++{
++	lwp_t *l;
++	int error, result;
++
++	error = kthread_create(PRI_NONE, KTHREAD_MPSAFE | KTHREAD_MUSTJOIN,
++	    cpu_lookup(0), sleep_thread, &result, &l, "sleep");
++	if (error)
++		return error;
++	kthread_join(l);
++	return result;
++}
++
++static int
++sleep_machine_init(void)
++{
++
++	return g5_sleep_init();
++}
++#else
++static int
++sleep_machine(void)
++{
++
++	return ENODEV;
++}
++
++static int
++sleep_machine_init(void)
++{
++
++	return ENODEV;
++}
++#endif
+ 
+ static int
+ sleep_enter(int state)
+ {
++	int error = 0;
+ 
+ 	if (state == SLEEP_NONE)
+ 		return 0;
+-	if (state != SLEEP_DEVICES)
++	if (state != SLEEP_DEVICES && state != SLEEP_MEMORY)
+ 		return EINVAL;
++	if (state == SLEEP_MEMORY && (error = sleep_machine_init()) != 0)
++		return error;
+ 
+ 	if (!pmf_system_suspend(PMF_Q_NONE))
+ 		return EBUSY;
++	if (state == SLEEP_MEMORY)
++		error = sleep_machine();
+ 	if (!pmf_system_resume(PMF_Q_NONE))
+-		return EIO;
+-	return 0;
++		error = EIO;
++	if (state == SLEEP_MEMORY)
++		inittodr(time_second);
++	return error;
+ }
+ 
+ static int
+diff --git a/sys/arch/macppc/pci/u3.c b/sys/arch/macppc/pci/u3.c
+index a52c13a3..696dce63 100644
+--- a/sys/arch/macppc/pci/u3.c
++++ b/sys/arch/macppc/pci/u3.c
+@@ -60,6 +60,16 @@ struct ibmcpc_softc
+ /* kinda ugly but there can be only one */
+ static struct ibmcpc_softc *cpc0 = NULL;
+ 
++/*
++ * The configuration headers that pmf(9) does not see, as the bridges are
++ * not attached, or needs too late: mac-io has the interrupt controller.
++ */
++static struct ibmcpc_header {
++	uintptr_t ch_addr;
++	pcireg_t ch_regs[PCI_INTERRUPT_REG / 4 + 1];
++} ibmcpc_headers[__arraycount(((struct ibmcpc_softc *)0)->sc_pc) + 1];
++static u_int ibmcpc_nheaders;
++
+ static void ibmcpc_attach(device_t, device_t, void *);
+ static int ibmcpc_match(device_t, cfdata_t, void *);
+ 
+@@ -71,6 +81,24 @@ CFATTACH_DECL_NEW(ibmcpc, sizeof(struct ibmcpc_softc),
+ 
+ #define PCI_DEVFN(slot,func)    ((((slot) & 0x1f) << 3) | ((func) & 0x07))
+ 
++/*
++ * The first cell of "reg" is the configuration address (PCI binding to IEEE
++ * 1275, 2.2.1.1).
++ */
++static void
++ibmcpc_add_header(int node, uintptr_t conf)
++{
++	uint32_t addr;
++
++	if (ibmcpc_nheaders == __arraycount(ibmcpc_headers) ||
++	    OF_getprop(node, "reg", &addr, sizeof(addr)) != sizeof(addr))
++		return;
++	addr &= 0x00ffff00;
++	if (addr > 0xffff)
++		conf += 0x01000000UL;
++	ibmcpc_headers[ibmcpc_nheaders++].ch_addr = conf + addr;
++}
++
+ static int
+ ibmcpc_match(device_t parent, cfdata_t cf, void *aux)
+ {
+@@ -96,7 +124,7 @@ ibmcpc_attach(device_t parent, device_t self, void *aux)
+ 	pci_chipset_tag_t pc = sc->sc_pc;
+ 	struct confargs *ca = aux;
+ 	struct pcibus_attach_args pba;
+-	int node = ca->ca_node, child;
++	int node = ca->ca_node, child, macio;
+ 	uint32_t reg[6], busrange[2], i;
+ 	void *pc_data;
+ 	char name[32];
+@@ -129,6 +157,11 @@ ibmcpc_attach(device_t parent, device_t self, void *aux)
+ 		if (OF_getprop(child, "bus-range", busrange, 8) < 8)
+ 			continue;
+ 
++		ibmcpc_add_header(child, (uintptr_t)pc_data);
++		macio = of_find_firstchild_byname(child, "mac-io");
++		if (macio != -1)
++			ibmcpc_add_header(macio, (uintptr_t)pc_data);
++
+ 		memset(&sc->sc_iot, 0, sizeof(sc->sc_iot));
+ 		sc->sc_iot.pbs_flags = _BUS_SPACE_LITTLE_ENDIAN |
+ 		    _BUS_SPACE_IO_TYPE;
+@@ -258,3 +291,94 @@ ibmcpc_conf_write(void *cookie, pcitag_t tag, int reg, pcireg_t data)
+ done:
+ 	return;
+ }
++
++/*
++ * For a machine whose power is going to be off.  These run on one CPU with
++ * all interrupts disabled.
++ */
++void
++ibmcpc_save(void)
++{
++	struct ibmcpc_header *ch;
++	u_int i, r;
++
++	for (i = 0; i < ibmcpc_nheaders; i++) {
++		ch = &ibmcpc_headers[i];
++		for (r = 0; r < __arraycount(ch->ch_regs); r++)
++			ch->ch_regs[r] = in32rb(ch->ch_addr + r * 4);
++	}
++}
++
++void
++ibmcpc_restore(void)
++{
++	struct ibmcpc_header *ch;
++	pcireg_t val;
++	u_int i, r;
++
++	for (i = 0; i < ibmcpc_nheaders; i++) {
++		ch = &ibmcpc_headers[i];
++		for (r = PCI_BHLC_REG / 4; r < __arraycount(ch->ch_regs); r++) {
++			val = ch->ch_regs[r];
++			/* the upper half is status, cleared by writing it */
++			if (r == PCI_BRIDGE_STATIO_REG / 4 &&
++			    PCI_HDRTYPE_TYPE(ch->ch_regs[PCI_BHLC_REG / 4]) ==
++			    PCI_HDRTYPE_PPB)
++				val &= 0xffff;
++			out32rb(ch->ch_addr + r * 4, val);
++		}
++		/* so is that of the command register */
++		out32rb(ch->ch_addr + PCI_COMMAND_STATUS_REG,
++		    ch->ch_regs[PCI_COMMAND_STATUS_REG / 4] & 0xffff);
++	}
++}
++
++/*
++ * Have the HyperTransport links come up again at 200MHz and 8 bits, as they
++ * do after a cold reset.  The registers are those of the slave interface
++ * block of the HyperTransport I/O Link Specification.
++ */
++#define	HT_LINK_CONTROL0	0x04
++#define	 HT_LINK_WIDTHS		0x77000000
++#define	HT_LINK_FREQ0		0x0c
++#define	HT_LINK_FREQ1		0x10
++#define	 HT_LINK_FREQ		0x00000f00
++
++static void
++ibmcpc_clear(uintptr_t addr, uint32_t bits)
++{
++
++	out32rb(addr, in32rb(addr) & ~bits);
++}
++
++void
++ibmcpc_slow_links(void)
++{
++	uintptr_t addr;
++	uint32_t cap;
++	u_int i, ptr, n;
++
++	for (i = 0; i < ibmcpc_nheaders; i++) {
++		addr = ibmcpc_headers[i].ch_addr;
++		if ((in32rb(addr + PCI_COMMAND_STATUS_REG) &
++		    PCI_STATUS_CAPLIST_SUPPORT) == 0)
++			continue;
++		ptr = PCI_CAPLIST_PTR(in32rb(addr + PCI_CAPLISTPTR_REG));
++		/* 48 is how many there is room for */
++		for (n = 0; ptr >= 0x40 && n < 48; n++) {
++			ptr &= ~3;
++			cap = in32rb(addr + ptr);
++			if (PCI_CAPLIST_CAP(cap) == PCI_CAP_LDT &&
++			    PCI_HT_CAP(cap) == PCI_HT_CAP_SLAVE) {
++				ibmcpc_clear(addr + ptr + HT_LINK_FREQ0,
++				    HT_LINK_FREQ);
++				ibmcpc_clear(addr + ptr + HT_LINK_FREQ1,
++				    HT_LINK_FREQ);
++				ibmcpc_clear(addr + ptr + HT_LINK_CONTROL0,
++				    HT_LINK_WIDTHS);
++				break;
++			}
++			ptr = PCI_CAPLIST_NEXT(cap);
++		}
++	}
++}
+-- 
+2.54.0 (Apple Git-157)
+
