@@ -1,4 +1,4 @@
-From 784c4bd42bdd236b9dcc469e92da6bd1c12132c8 Mon Sep 17 00:00:00 2001
+From ff69428697f15f556af0e145e9d4fa4a773f77e9 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:26:26 +0900
 Subject: [PATCH 28/29] macppc: split up md_setup_trampoline()

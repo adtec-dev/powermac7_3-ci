@@ -75,6 +75,13 @@ for i in 1 2 3; do
 	[ "$got" = "$want" ] && echo "WAKE ok" || echo "WAKE bad $got $want"
 done
 envstat | grep -q 'degC' && echo "WAKE ok" || echo "WAKE bad sensors"
+# and the power goes, but for the memory; boot.py wakes the machine up
+for i in 1 2; do
+	sysctl -w machdep.sleep=3 && echo "NAP ok" || echo "NAP bad"
+	got=$(dd if=/dev/rwd0c bs=64k skip=1000 count=512 2>/dev/null |
+	    openssl sha1)
+	[ "$got" = "$want" ] && echo "NAP disk ok" || echo "NAP disk bad $got"
+done
 rm $f
 EOF
 [ -z "$REAL" ] || {

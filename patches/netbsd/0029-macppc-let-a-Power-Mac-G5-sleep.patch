@@ -1,4 +1,4 @@
-From fc71b12cd7615d094862479412a64947fc1ada04 Mon Sep 17 00:00:00 2001
+From 89209f03f6fb3109213b5359684b3c22409ce6cc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:26:26 +0900
 Subject: [PATCH 29/29] macppc: let a Power Mac G5 sleep

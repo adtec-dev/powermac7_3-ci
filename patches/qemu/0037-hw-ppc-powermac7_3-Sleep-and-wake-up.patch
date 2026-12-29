@@ -1,0 +1,301 @@
+From 3c743deb7616565060b1ce2a789dc7ce0b91d42d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:30:40 +0900
+Subject: [PATCH 37/37] hw/ppc/powermac7_3: Sleep and wake up
+
+The PMU turns everything but the memory off on a command. It is a
+device of its own on top of via-pmu, so that the other Macs stay as they are.
+A wakeup resets all but the memory, the PMU and the mark in U3, by which the
+firmware knows that it has to go on with the OS that is in the memory.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/k2_macio.c         |   6 +-
+ hw/misc/macio/k2_pmu.c           | 126 +++++++++++++++++++++++++++++++
+ hw/misc/macio/meson.build        |   2 +-
+ hw/ppc/powermac7_3.c             |  11 +++
+ include/hw/misc/macio/k2_macio.h |   4 +-
+ include/hw/misc/macio/k2_pmu.h   |  30 ++++++++
+ 6 files changed, 174 insertions(+), 5 deletions(-)
+ create mode 100644 hw/misc/macio/k2_pmu.c
+ create mode 100644 include/hw/misc/macio/k2_pmu.h
+
+diff --git a/hw/misc/macio/k2_macio.c b/hw/misc/macio/k2_macio.c
+index f0024882..9bcada5d 100644
+--- a/hw/misc/macio/k2_macio.c
++++ b/hw/misc/macio/k2_macio.c
+@@ -187,9 +187,10 @@ static bool k2_macio_add_pmu(K2MacIOState *s, Error **errp)
+                              &error_abort);
+     /* The keyboard and the mouse of a G5 are on the USB */
+     qdev_prop_set_bit(DEVICE(&s->pmu), "has-adb", false);
+-    if (!k2_macio_add(s, &s->pmu, K2_PMU_BASE, errp)) {
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pmu), errp)) {
+         return false;
+     }
++    memory_region_add_subregion(&s->bar, K2_PMU_BASE, &s->pmu.regs);
+     k2_macio_connect(s, &s->pmu, 0, K2_PMU_IRQ);
+     return true;
+ }
+@@ -230,7 +231,7 @@ static void k2_macio_init(Object *obj)
+     object_initialize_child(obj, "fcr", &s->fcr, TYPE_K2_FCR_REGS);
+     object_initialize_child(obj, "i2c", &s->i2c, TYPE_KEYWEST_I2C);
+     object_initialize_child(obj, "pmu-gpio", &s->pmu_gpio, TYPE_MACIO_GPIO);
+-    object_initialize_child(obj, "pmu", &s->pmu, TYPE_VIA_PMU);
++    object_initialize_child(obj, "pmu", &s->pmu, TYPE_K2_PMU);
+ }
+ 
+ static const VMStateDescription vmstate_k2_macio = {
+@@ -239,6 +240,7 @@ static const VMStateDescription vmstate_k2_macio = {
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(parent_obj, K2MacIOState),
++        VMSTATE_TIMER(pmu.power_off, K2MacIOState),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+diff --git a/hw/misc/macio/k2_pmu.c b/hw/misc/macio/k2_pmu.c
+new file mode 100644
+index 00000000..b4d92f48
+--- /dev/null
++++ b/hw/misc/macio/k2_pmu.c
+@@ -0,0 +1,126 @@
++/*
++ * The PMU of the Power Mac G5
++ *
++ * It is the one of the other models, and can turn everything but the memory
++ * off as well. It has power of its own, so it keeps its state then.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "hw/misc/macio/k2_pmu.h"
++#include "system/runstate.h"
++
++/*
++ * How long after the command the power goes: MacRISC4CPU::quiesceCPU() of
++ * Apple's AppleMacRISC4PE says that there are 100ms.
++ */
++#define K2_PMU_POWER_OFF_MS 100
++
++static void k2_pmu_power_off(void *opaque)
++{
++    qemu_system_suspend_request();
++}
++
++/* It wants to hear a word, as with PMU_SHUTDOWN */
++static void k2_pmu_sleep(K2PMUState *s)
++{
++    static const uint8_t word[] = { 'M', 'A', 'T', 'T' };
++    PMUState *pmu = VIA_PMU(s);
++
++    if (pmu->cmd_buf_pos != sizeof(word) ||
++        memcmp(pmu->cmd_buf, word, sizeof(word))) {
++        qemu_log_mask(LOG_GUEST_ERROR, "PMU: SLEEP command, bad argument\n");
++        return;
++    }
++    timer_mod(&s->power_off, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
++              K2_PMU_POWER_OFF_MS);
++}
++
++static uint64_t k2_pmu_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PMUState *pmu = VIA_PMU(opaque);
++    uint64_t val = 0;
++
++    memory_region_dispatch_read(&pmu->mem, addr, &val, MO_8,
++                                MEMTXATTRS_UNSPECIFIED);
++    return val;
++}
++
++/* The last byte of a command is what ends pmu_state_cmd */
++static void k2_pmu_write(void *opaque, hwaddr addr, uint64_t val,
++                         unsigned size)
++{
++    PMUState *pmu = VIA_PMU(opaque);
++    bool receiving = pmu->cmd_state == pmu_state_cmd;
++
++    memory_region_dispatch_write(&pmu->mem, addr, val, MO_8,
++                                 MEMTXATTRS_UNSPECIFIED);
++    if (receiving && pmu->cmd_state != pmu_state_cmd &&
++        pmu->cmd == PMU_SLEEP) {
++        k2_pmu_sleep(K2_PMU(opaque));
++    }
++}
++
++static const MemoryRegionOps k2_pmu_ops = {
++    .read = k2_pmu_read,
++    .write = k2_pmu_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 1,
++};
++
++static void k2_pmu_reset_hold(Object *obj, ResetType type)
++{
++    K2PMUState *s = K2_PMU(obj);
++    PMUState *pmu = VIA_PMU(obj);
++    uint8_t intmask = pmu->intmask;
++    uint8_t intbits = pmu->intbits;
++
++    K2_PMU_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    timer_del(&s->power_off);
++    if (type == RESET_TYPE_WAKEUP) {
++        pmu->intmask = intmask;
++        pmu->intbits = intbits;
++    }
++}
++
++static void k2_pmu_init(Object *obj)
++{
++    K2PMUState *s = K2_PMU(obj);
++    PMUState *pmu = VIA_PMU(obj);
++
++    /* In front of the registers of the parent */
++    memory_region_init_io(&s->regs, obj, &k2_pmu_ops, s, "k2-pmu",
++                          memory_region_size(&pmu->mem));
++    timer_init_ms(&s->power_off, QEMU_CLOCK_VIRTUAL, k2_pmu_power_off, s);
++}
++
++static void k2_pmu_finalize(Object *obj)
++{
++    timer_del(&K2_PMU(obj)->power_off);
++}
++
++static void k2_pmu_class_init(ObjectClass *oc, const void *data)
++{
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(oc), NULL,
++                                       k2_pmu_reset_hold, NULL,
++                                       &K2_PMU_CLASS(oc)->parent_phases);
++}
++
++static const TypeInfo k2_pmu_types[] = {
++    {
++        .name = TYPE_K2_PMU,
++        .parent = TYPE_VIA_PMU,
++        .instance_size = sizeof(K2PMUState),
++        .instance_init = k2_pmu_init,
++        .instance_finalize = k2_pmu_finalize,
++        .class_size = sizeof(K2PMUClass),
++        .class_init = k2_pmu_class_init,
++    },
++};
++
++DEFINE_TYPES(k2_pmu_types)
+diff --git a/hw/misc/macio/meson.build b/hw/misc/macio/meson.build
+index af75317a..74177837 100644
+--- a/hw/misc/macio/meson.build
++++ b/hw/misc/macio/meson.build
+@@ -2,7 +2,7 @@ macio_ss = ss.source_set()
+ macio_ss.add(files('macio.c'))
+ macio_ss.add(when: 'CONFIG_K2_FCR', if_true: files('k2_fcr.c'))
+ macio_ss.add(when: 'CONFIG_CUDA', if_true: files('cuda.c'))
+-macio_ss.add(when: 'CONFIG_K2_MACIO', if_true: files('k2_macio.c'))
++macio_ss.add(when: 'CONFIG_K2_MACIO', if_true: files('k2_macio.c', 'k2_pmu.c'))
+ macio_ss.add(when: 'CONFIG_MACIO_GPIO', if_true: files('gpio.c'))
+ macio_ss.add(when: 'CONFIG_MAC_DBDMA', if_true: files('mac_dbdma.c'))
+ macio_ss.add(when: 'CONFIG_MAC_PMU', if_true: files('pmu.c'))
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index 95e5b42d..96f201e6 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -44,6 +44,7 @@
+ #include "hw/usb/usb.h"
+ #include "net/net.h"
+ #include "system/reset.h"
++#include "system/runstate.h"
+ #include "system/system.h"
+ #include "target/ppc/cpu.h"
+ #include "target/ppc/spr_common.h"
+@@ -857,6 +858,7 @@ static void powermac7_3_init(MachineState *machine)
+ 
+     g5_init_nvram();
+     g5_init_fw_cfg(machine, &info);
++    qemu_register_wakeup_support();
+ }
+ 
+ /* Unlike the other sensors, a TMP105 goes back to 0 degrees at a reset */
+@@ -870,6 +872,14 @@ static void powermac7_3_reset(MachineState *machine, ResetType type)
+     }
+ }
+ 
++/* All but the memory, the PMU and a part of U3 was off */
++static void powermac7_3_wakeup(MachineState *machine)
++{
++    cpu_synchronize_all_states();
++    powermac7_3_reset(machine, RESET_TYPE_WAKEUP);
++    cpu_synchronize_all_post_reset();
++}
++
+ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+@@ -877,6 +887,7 @@ static void powermac7_3_class_init(ObjectClass *oc, const void *data)
+     mc->desc = "Power Mac G5 (PowerMac7,3)";
+     mc->init = powermac7_3_init;
+     mc->reset = powermac7_3_reset;
++    mc->wakeup = powermac7_3_wakeup;
+     mc->block_default_type = IF_IDE;
+     mc->max_cpus = G5_MAX_CPUS;
+     mc->default_cpus = G5_MAX_CPUS;
+diff --git a/include/hw/misc/macio/k2_macio.h b/include/hw/misc/macio/k2_macio.h
+index 8f78169e..943688df 100644
+--- a/include/hw/misc/macio/k2_macio.h
++++ b/include/hw/misc/macio/k2_macio.h
+@@ -14,7 +14,7 @@
+ #include "hw/misc/macio/gpio.h"
+ #include "hw/misc/macio/k2_dbdma.h"
+ #include "hw/misc/macio/k2_fcr.h"
+-#include "hw/misc/macio/pmu.h"
++#include "hw/misc/macio/k2_pmu.h"
+ #include "hw/pci/pci_device.h"
+ #include "qom/object.h"
+ 
+@@ -37,7 +37,7 @@ struct K2MacIOState {
+     K2FCRState fcr;
+     KeywestI2CState i2c;
+     MacIOGPIOState pmu_gpio;
+-    PMUState pmu;
++    K2PMUState pmu;
+ };
+ 
+ #endif
+diff --git a/include/hw/misc/macio/k2_pmu.h b/include/hw/misc/macio/k2_pmu.h
+new file mode 100644
+index 00000000..16156c2a
+--- /dev/null
++++ b/include/hw/misc/macio/k2_pmu.h
+@@ -0,0 +1,30 @@
++/*
++ * The PMU of the Power Mac G5
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_MACIO_K2_PMU_H
++#define HW_MISC_MACIO_K2_PMU_H
++
++#include "hw/misc/macio/pmu.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_K2_PMU "k2-pmu"
++OBJECT_DECLARE_TYPE(K2PMUState, K2PMUClass, K2_PMU)
++
++struct K2PMUState {
++    PMUState parent_obj;
++
++    MemoryRegion regs;
++    QEMUTimer power_off;        /* k2_macio.c migrates it */
++};
++
++struct K2PMUClass {
++    DeviceClass parent_class;
++
++    ResettablePhases parent_phases;
++};
++
++#endif

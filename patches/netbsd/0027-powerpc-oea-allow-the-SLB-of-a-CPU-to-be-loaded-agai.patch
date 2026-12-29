@@ -1,4 +1,4 @@
-From 73170b33747b71540fb246087f03105f77c7ef56 Mon Sep 17 00:00:00 2001
+From f3ee271a1a9ab94324bc553f3ef3488c4702c1af Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 16:26:25 +0900
 Subject: [PATCH 27/29] powerpc/oea: allow the SLB of a CPU to be loaded again
