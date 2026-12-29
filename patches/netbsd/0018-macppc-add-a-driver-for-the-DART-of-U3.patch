@@ -1,4 +1,4 @@
-From 62f44cd22d85ebe82d5ac2bd17a408283f36365c Mon Sep 17 00:00:00 2001
+From bfb10b2b82b7519287aeb1cf2830e51d2e6a8216 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 13:09:15 +0900
 Subject: [PATCH 18/19] macppc: add a driver for the DART of U3
@@ -10,10 +10,10 @@ the devices a DMA tag that enters what they load into the table.
 ---
  sys/arch/macppc/conf/files.macppc     |   1 +
  sys/arch/macppc/include/pci_machdep.h |   1 +
- sys/arch/macppc/pci/dart.c            | 387 ++++++++++++++++++++++++++
+ sys/arch/macppc/pci/dart.c            | 375 ++++++++++++++++++++++++++
  sys/arch/macppc/pci/u3.c              |   3 +-
  sys/arch/macppc/pci/uninorth.c        |   4 +-
- 5 files changed, 394 insertions(+), 2 deletions(-)
+ 5 files changed, 382 insertions(+), 2 deletions(-)
  create mode 100644 sys/arch/macppc/pci/dart.c
 
 diff --git a/sys/arch/macppc/conf/files.macppc b/sys/arch/macppc/conf/files.macppc
@@ -42,10 +42,10 @@ index aa8a0d0..9e88a7f 100644
  
 diff --git a/sys/arch/macppc/pci/dart.c b/sys/arch/macppc/pci/dart.c
 new file mode 100644
-index 0000000..c80e7f0
+index 0000000..2e42ce9
 --- /dev/null
 +++ b/sys/arch/macppc/pci/dart.c
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,375 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -343,19 +343,6 @@ index 0000000..c80e7f0
 +	_bus_dmamap_destroy(t, map);
 +}
 +
-+static bool
-+dart_needed(void)
-+{
-+	uvm_physseg_t bank;
-+
-+	for (bank = uvm_physseg_get_first(); uvm_physseg_valid_p(bank);
-+	     bank = uvm_physseg_get_next(bank)) {
-+		if (uvm_physseg_get_end(bank) > atop(DART_WINDOW))
-+			return true;
-+	}
-+	return false;
-+}
-+
 +/*
 + * Make the table, with one page behind it.  Prefetches reach addresses
 + * that are not in use, and all of those lead to that page.
@@ -405,7 +392,8 @@ index 0000000..c80e7f0
 +		return;
 +	done = true;
 +
-+	if (!dart_needed() || (node = OF_finddevice("/u3/dart")) == -1)
++	if (uvm_physseg_get_highest_frame() < atop(DART_WINDOW) ||
++	    (node = OF_finddevice("/u3/dart")) == -1)
 +		return;
 +	if (OF_getprop(node, "reg", reg, sizeof(reg)) != sizeof(reg))
 +		panic("%s: unexpected reg property", __func__);

@@ -65,9 +65,10 @@ jobs:
           # white on black, and green for the kernel
           cp $GITHUB_WORKSPACE/scripts/POWERMAC_G5.local \
               sys/arch/macppc/conf/
-          ./build.sh -m macppc64 -j4 -U -u -O $W/obj -T $W/tools \
-              kernel=GENERIC64.SLB > $W/kernel.log 2>&1 ||
-              { tail -40 $W/kernel.log; exit 1; }
+          # -k: show all of the errors at once
+          MAKEFLAGS=-k ./build.sh -m macppc64 -j4 -U -u -O $W/obj \
+              -T $W/tools kernel=GENERIC64.SLB > $W/kernel.log 2>&1 ||
+              { grep -E 'error:|undefined ref' $W/kernel.log; tail -40 $W/kernel.log; exit 1; }
           mkdir $W/out
           cp $W/obj/sys/arch/macppc/compile/GENERIC64.SLB/netbsd $W/out/
       - name: ofwboot

@@ -1,4 +1,4 @@
-From f99faf40d5512d558cea668cd1644f659fde86ef Mon Sep 17 00:00:00 2001
+From c51ea4c3921e74ef17b12ae803189ccf2d466e05 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 13:09:15 +0900
 Subject: [PATCH 17/19] macppc: use bus_dma for DBDMA, kauai and snapper
@@ -12,12 +12,12 @@ dbdma_start() and the new dbdma_vtobus() can look up the address.  The
 devices of mac-io are not given a tag, so there is a variable for it.
 ---
  sys/arch/macppc/dev/dbdma.c           | 137 +++++++++++++++++++-------
- sys/arch/macppc/dev/dbdma.h           |   1 +
+ sys/arch/macppc/dev/dbdma.h           |   3 +
  sys/arch/macppc/dev/kauai.c           |  71 +++++++------
  sys/arch/macppc/dev/snapper.c         |  60 ++++++++---
  sys/arch/macppc/include/pci_machdep.h |   1 +
  sys/arch/macppc/pci/pci_machdep.c     |   2 +
- 6 files changed, 188 insertions(+), 84 deletions(-)
+ 6 files changed, 190 insertions(+), 84 deletions(-)
 
 diff --git a/sys/arch/macppc/dev/dbdma.c b/sys/arch/macppc/dev/dbdma.c
 index c71080f..5e9eb3b 100644
@@ -205,10 +205,19 @@ index c71080f..5e9eb3b 100644
 +	kmem_free(da, sizeof(*da));
  }
 diff --git a/sys/arch/macppc/dev/dbdma.h b/sys/arch/macppc/dev/dbdma.h
-index b4c3dd3..27bc421 100644
+index b4c3dd3..bc6af3d 100644
 --- a/sys/arch/macppc/dev/dbdma.h
 +++ b/sys/arch/macppc/dev/dbdma.h
-@@ -168,5 +168,6 @@ void	dbdma_pause(dbdma_regmap_t *channel);
+@@ -25,6 +25,8 @@
+ #ifndef _POWERMAC_DBDMA_H_
+ #define _POWERMAC_DBDMA_H_
+ 
++#include <sys/bus.h>
++
+ #define	DBDMA_CMD_OUT_MORE	0
+ #define	DBDMA_CMD_OUT_LAST	1
+ #define	DBDMA_CMD_IN_MORE	2
+@@ -168,5 +170,6 @@ void	dbdma_pause(dbdma_regmap_t *channel);
  
  dbdma_command_t	*dbdma_alloc(int, void **);	/* Allocate command structures */
  void	dbdma_free(void *, int);
