@@ -1,0 +1,70 @@
+From 7eb38da44a0fb86a388c7f1c479669b503de6932 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:27:49 +0900
+Subject: [PATCH] hw/misc/macio/k2_pmu: Answer the sleep command
+
+The answer was 0, as for any command that the parent does not know. The
+driver of Mac OS X wants 0x70 and repeats the command until it gets it.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/k2_pmu.c | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/macio/k2_pmu.c b/hw/misc/macio/k2_pmu.c
+index 4e731426..8bf33fb1 100644
+--- a/hw/misc/macio/k2_pmu.c
++++ b/hw/misc/macio/k2_pmu.c
+@@ -23,12 +23,18 @@
+ /* The last byte of "pmu-version" in the device tree of a PowerMac7,3 */
+ #define K2_PMU_VERSION 0x0c
+ 
++/* What putMachineToSleep() of Apple's ApplePMU waits for */
++#define K2_PMU_SLEEP_ACK 0x70
++
+ static void k2_pmu_power_off(void *opaque)
+ {
+     qemu_system_suspend_request();
+ }
+ 
+-/* It wants to hear a word, as with PMU_SHUTDOWN */
++/*
++ * It wants to hear a word, as with PMU_SHUTDOWN. Mac OS X repeats the command
++ * until the answer is K2_PMU_SLEEP_ACK.
++ */
+ static void k2_pmu_sleep(K2PMUState *s)
+ {
+     static const uint8_t word[] = { 'M', 'A', 'T', 'T' };
+@@ -39,6 +45,7 @@ static void k2_pmu_sleep(K2PMUState *s)
+         qemu_log_mask(LOG_GUEST_ERROR, "PMU: SLEEP command, bad argument\n");
+         return;
+     }
++    pmu->cmd_rsp[0] = K2_PMU_SLEEP_ACK;
+     timer_mod(&s->power_off, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+               K2_PMU_POWER_OFF_MS);
+ }
+@@ -59,16 +66,15 @@ static void k2_pmu_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+ {
+     PMUState *pmu = VIA_PMU(opaque);
+-    bool receiving = pmu->cmd_state == pmu_state_cmd;
+     bool answering = pmu->cmd_state == pmu_state_rsp;
+ 
+     mos6522_write(MOS6522(&pmu->mos6522_pmu), (addr >> 9) & 0xf, val, size);
+-    if (receiving && pmu->cmd_state != pmu_state_cmd &&
+-        pmu->cmd == PMU_SLEEP) {
+-        k2_pmu_sleep(K2_PMU(opaque));
++    if (answering || pmu->cmd_state != pmu_state_rsp) {
++        return;
+     }
+-    if (!answering && pmu->cmd_state == pmu_state_rsp &&
+-        pmu->cmd == PMU_GET_VERSION) {
++    if (pmu->cmd == PMU_SLEEP) {
++        k2_pmu_sleep(K2_PMU(opaque));
++    } else if (pmu->cmd == PMU_GET_VERSION) {
+         pmu->cmd_rsp[0] = K2_PMU_VERSION;
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,157 @@
+From fb94b2acd787ed4e14e978e4ea70a41f03e9de07 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:25:24 +0900
+Subject: [PATCH 38/40] macppc: wake up again when the power of a Power Mac G5
+ does not go
+
+The first CPU napped until the firmware started it, and when the PMU took
+the command but left the power on, that was forever: the fans go to full
+speed, and only the power button helps. Look at the time base when the
+decrementer ends the nap, and after two seconds go the way the firmware
+would have gone, with EIO as the result.
+
+When the PMU does not take the command, the HyperTransport links have to be
+set up again as well, not only the U3.
+---
+ sys/arch/macppc/macppc/g5_sleep.c      | 11 ++++++++++-
+ sys/arch/macppc/macppc/g5_sleep_subr.S | 27 +++++++++++++++++++++-----
+ sys/arch/macppc/macppc/g5_sleepvar.h   |  6 +++++-
+ 3 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
+index 1685c021..b1998dd8 100644
+--- a/sys/arch/macppc/macppc/g5_sleep.c
++++ b/sys/arch/macppc/macppc/g5_sleep.c
+@@ -114,7 +114,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
+ 
+ #define	G5_MAXCPU		2
+ 
+-extern uint32_t ticks_per_intr;
++extern uint32_t ticks_per_intr, ticks_per_sec;
+ 
+ /* In the order they are to be written */
+ static const uint16_t via_regs[] = {
+@@ -176,7 +176,10 @@ CTASSERT(offsetof(struct g5_cpu, gc_r13) == G5C_R13);
+ CTASSERT(offsetof(struct g5_cpu, gc_cr) == G5C_CR);
+ CTASSERT(offsetof(struct g5_cpu, gc_hid5) == G5C_HID5);
+ CTASSERT(offsetof(struct g5_cpu, gc_tb) == G5C_TB);
++CTASSERT(offsetof(struct g5_cpu, gc_limit) == G5C_LIMIT);
+ CTASSERT(offsetof(struct g5_cpu, gc_down) == G5C_DOWN);
++CTASSERT(offsetof(struct g5_cpu, gc_late) == G5C_LATE);
++CTASSERT(sizeof(struct g5_cpu) == 3 * 128);	/* see g5_cpu_sleep */
+ 
+ static void
+ u3_save(void)
+@@ -444,6 +447,7 @@ g5_stop_cpu(struct g5_cpu *gc)
+ 	if (ncpu == 1)
+ 		return true;
+ 	gc->gc_down = gc->gc_up = 0;
++	gc->gc_limit = UINT64_MAX;
+ 	ipi_trigger(g5_ipi, cpu_lookup(1));
+ 	return g5_wait(&gc->gc_down);
+ }
+@@ -526,7 +530,11 @@ g5_sleep(void)
+ 
+ 		g5_set_wake_address(EXC_RST);
+ 		g5_waking = gc;
++		gc->gc_late = 0;
++		gc->gc_limit = 2 * (uint64_t)ticks_per_sec;
+ 		g5_cpu_sleep(gc);
++		if (gc->gc_late)
++			error = EIO;
+ 
+ 		u3_wakeup();
+ 		ibmcpc_restore();
+@@ -534,6 +542,7 @@ g5_sleep(void)
+ 		k2_restore();
+ 	} else {
+ 		u3_wakeup();
++		ibmcpc_restore();
+ 		error = EIO;
+ 	}
+ #ifdef MULTIPROCESSOR
+diff --git a/sys/arch/macppc/macppc/g5_sleep_subr.S b/sys/arch/macppc/macppc/g5_sleep_subr.S
+index 2041e698..2b46e9ab 100644
+--- a/sys/arch/macppc/macppc/g5_sleep_subr.S
++++ b/sys/arch/macppc/macppc/g5_sleep_subr.S
+@@ -193,9 +193,10 @@ g5_cache_flush:
+  * void g5_cpu_sleep(struct g5_cpu *)
+  *
+  * Returns when g5_cpu_wakeup() has been entered with g5_waking set to the
+- * same argument.  Both the argument and the text have the same effective and
+- * real address.  Interrupts have to be off, and the FPU and AltiVec registers
+- * saved.
++ * same argument.  The firmware does that, or this itself when the power is
++ * still there after gc_limit; then gc_late is set.  Both the argument and the
++ * text have the same effective and real address.  Interrupts have to be off,
++ * and the FPU and AltiVec registers saved.
+  */
+ ENTRY_NOPROFILE(g5_cpu_sleep)
+ 	std	%r1,G5C_R1(%r3)
+@@ -261,12 +262,16 @@ ENTRY_NOPROFILE(g5_cpu_sleep)
+ 	dcbf	0,%r31
+ 	li	%r4,CACHE_LINE
+ 	dcbf	%r31,%r4
++	li	%r4,CACHE_LINE*2
++	dcbf	%r31,%r4
+ 	sync
+ 
+ 	/*
+ 	 * cpu_setup() has selected the nap mode, and that is what this is
+-	 * until the power goes.
++	 * until the power goes.  The decrementer ends it to have a look at
++	 * the time.
+ 	 */
++	lis	%r29,0x0200
+ 	oris	%r30,%r30,PSL_POW@h
+ 	li	%r0,0x4000
+ 	mtdec	%r0
+@@ -278,7 +283,19 @@ ENTRY_NOPROFILE(g5_cpu_sleep)
+ 	mtdec	%r29
+ 	isync
+ 	mfdec	%r0
+-	b	1b
++	mftb	%r0
++	ld	%r4,G5C_TB(%r31)
++	subf	%r0,%r4,%r0
++	ld	%r4,G5C_LIMIT(%r31)
++	cmpld	%r0,%r4
++	blt	1b
++
++	xoris	%r30,%r30,PSL_POW@h
++	mtmsrd	%r30
++	isync
++	li	%r0,1
++	stw	%r0,G5C_LATE(%r31)
++	b	g5_cpu_wakeup
+ 
+ /*
+  * What the system reset vector leads to.  Everything about the CPU is as the
+diff --git a/sys/arch/macppc/macppc/g5_sleepvar.h b/sys/arch/macppc/macppc/g5_sleepvar.h
+index 353e4fda..8efb58ce 100644
+--- a/sys/arch/macppc/macppc/g5_sleepvar.h
++++ b/sys/arch/macppc/macppc/g5_sleepvar.h
+@@ -43,7 +43,9 @@
+ #define	G5C_HID4	224
+ #define	G5C_HID5	232
+ #define	G5C_TB		240
+-#define	G5C_DOWN	248
++#define	G5C_LIMIT	248
++#define	G5C_DOWN	256
++#define	G5C_LATE	260
+ 
+ #define	G5_WAKE_STACK_SIZE	4096
+ 
+@@ -62,7 +64,9 @@ struct g5_cpu {
+ 	register_t gc_hid4;
+ 	register_t gc_hid5;
+ 	uint64_t gc_tb;
++	uint64_t gc_limit;		/* how long to wait for that */
+ 	volatile uint32_t gc_down;	/* its caches are in memory */
++	volatile uint32_t gc_late;	/* the power did not go */
+ 	volatile uint32_t gc_up;	/* it runs again */
+ } __aligned(128);
+ 
+-- 
+2.54.0 (Apple Git-157)
+
