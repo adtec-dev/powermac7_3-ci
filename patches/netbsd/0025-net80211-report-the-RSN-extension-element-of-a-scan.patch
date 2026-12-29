@@ -1,0 +1,135 @@
+From 6a2607d45d22c1e990639f6f90d15acd81ffc2d7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:01:20 +0900
+Subject: [PATCH 25/29] net80211: report the RSN extension element of a scan
+
+An access point that can do WPA3 as well has an RSNXE in its beacons, and
+puts the same into message 3 of the 4-way handshake.  The kernel dropped
+the element, so wpa_supplicant took the one in the message for a mismatch
+and left the network:
+
+	WPA: RSNXE mismatch between Beacon/ProbeResp and EAPOL-Key msg 3/4
+
+Keep it with the RSN and WME elements and return it after those.
+---
+ sys/net80211/ieee80211.h       | 3 ++-
+ sys/net80211/ieee80211_input.c | 5 +++++
+ sys/net80211/ieee80211_ioctl.c | 6 ++++++
+ sys/net80211/ieee80211_node.c  | 5 +++++
+ sys/net80211/ieee80211_node.h  | 2 ++
+ 5 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/sys/net80211/ieee80211.h b/sys/net80211/ieee80211.h
+index 09fb50a1..e79e6760 100644
+--- a/sys/net80211/ieee80211.h
++++ b/sys/net80211/ieee80211.h
+@@ -515,7 +515,8 @@ enum {
+ 	IEEE80211_ELEMID_MMIE		= 76,	/* 11w */
+ 	IEEE80211_ELEMID_TPC		= 150,
+ 	IEEE80211_ELEMID_CCKM		= 156,
+-	IEEE80211_ELEMID_VENDOR		= 221	/* vendor private */
++	IEEE80211_ELEMID_VENDOR		= 221,	/* vendor private */
++	IEEE80211_ELEMID_RSN_EXT	= 244	/* RSN extension */
+ };
+ 
+ struct ieee80211_tim_ie {
+diff --git a/sys/net80211/ieee80211_input.c b/sys/net80211/ieee80211_input.c
+index c0e9fe8a..eab063b3 100644
+--- a/sys/net80211/ieee80211_input.c
++++ b/sys/net80211/ieee80211_input.c
+@@ -2102,6 +2102,7 @@ ieee80211_recv_mgmt_beacon(struct ieee80211com *ic, struct mbuf *m0,
+ 	 *	[tlv] extended supported rates
+ 	 *	[tlv] WME
+ 	 *	[tlv] WPA or RSN
++	 *	[tlv] RSN extension
+ 	 */
+ 	IEEE80211_VERIFY_LENGTH(efrm - frm, 12);
+ 	memset(&scan, 0, sizeof(scan));
+@@ -2176,6 +2177,10 @@ ieee80211_recv_mgmt_beacon(struct ieee80211com *ic, struct mbuf *m0,
+ 				scan.sp_wme = frm;
+ 			/* XXX Atheros OUI support */
+ 			break;
++		case IEEE80211_ELEMID_RSN_EXT:
++			/* no length check needed */
++			scan.sp_rsnx = frm;
++			break;
+ 		default:
+ 			IEEE80211_DISCARD_IE(ic, IEEE80211_MSG_ELEMID,
+ 			    wh, "unhandled", "id %u, len %u", *frm, frm[1]);
+diff --git a/sys/net80211/ieee80211_ioctl.c b/sys/net80211/ieee80211_ioctl.c
+index 0eec0bce..0db197af 100644
+--- a/sys/net80211/ieee80211_ioctl.c
++++ b/sys/net80211/ieee80211_ioctl.c
+@@ -1037,6 +1037,8 @@ get_scan_result(struct ieee80211req_scan_result *sr,
+ 		ielen += 2+ni->ni_wpa_ie[1];
+ 	if (ni->ni_wme_ie != NULL)
+ 		ielen += 2+ni->ni_wme_ie[1];
++	if (ni->ni_rsnx_ie != NULL)
++		ielen += 2+ni->ni_rsnx_ie[1];
+ 
+ 	/*
+ 	 * The value sr->isr_ie_len is defined as a uint8_t, so we
+@@ -1104,6 +1106,10 @@ ieee80211_ioctl_getscanresults(struct ieee80211com *ic, struct ieee80211req *ire
+ 			memcpy(cp, ni->ni_wme_ie, 2+ni->ni_wme_ie[1]);
+ 			cp += 2+ni->ni_wme_ie[1];
+ 		}
++		if (sr->isr_ie_len > 0 && ni->ni_rsnx_ie != NULL) {
++			memcpy(cp, ni->ni_rsnx_ie, 2+ni->ni_rsnx_ie[1]);
++			cp += 2+ni->ni_rsnx_ie[1];
++		}
+ 		error = copyout(sr, p, sr->isr_len);
+ 		if (error)
+ 			break;
+diff --git a/sys/net80211/ieee80211_node.c b/sys/net80211/ieee80211_node.c
+index d4672230..62f6d70b 100644
+--- a/sys/net80211/ieee80211_node.c
++++ b/sys/net80211/ieee80211_node.c
+@@ -1042,6 +1042,8 @@ node_free(struct ieee80211_node *ni)
+ 		free(ni->ni_wpa_ie, M_DEVBUF);
+ 	if (ni->ni_wme_ie != NULL)
+ 		free(ni->ni_wme_ie, M_DEVBUF);
++	if (ni->ni_rsnx_ie != NULL)
++		free(ni->ni_rsnx_ie, M_DEVBUF);
+ 	IEEE80211_NODE_SAVEQ_DESTROY(ni);
+ 	free(ni, M_80211_NODE);
+ }
+@@ -1358,6 +1360,7 @@ ieee80211_add_scan(struct ieee80211com *ic,
+ 	 */
+ 	saveie(&ni->ni_wme_ie, sp->sp_wme);
+ 	saveie(&ni->ni_wpa_ie, sp->sp_wpa);
++	saveie(&ni->ni_rsnx_ie, sp->sp_rsnx);
+ 
+ 	/* NB: must be after ni_chan is setup */
+ 	ieee80211_setup_rates(ni, sp->sp_rates, sp->sp_xrates,
+@@ -1388,6 +1391,8 @@ ieee80211_init_neighbor(struct ieee80211com *ic, struct ieee80211_node *ni,
+ 		ieee80211_saveie(&ni->ni_wme_ie, sp->sp_wme);
+ 	if (sp->sp_wpa != NULL)
+ 		ieee80211_saveie(&ni->ni_wpa_ie, sp->sp_wpa);
++	if (sp->sp_rsnx != NULL)
++		ieee80211_saveie(&ni->ni_rsnx_ie, sp->sp_rsnx);
+ 
+ 	/* NB: must be after ni_chan is setup */
+ 	ieee80211_setup_rates(ni, sp->sp_rates, sp->sp_xrates,
+diff --git a/sys/net80211/ieee80211_node.h b/sys/net80211/ieee80211_node.h
+index 6f34355d..5ff8b14e 100644
+--- a/sys/net80211/ieee80211_node.h
++++ b/sys/net80211/ieee80211_node.h
+@@ -111,6 +111,7 @@ struct ieee80211_node {
+ 	u_int32_t		*ni_challenge;	/* shared-key challenge */
+ 	u_int8_t		*ni_wpa_ie;	/* captured WPA/RSN ie */
+ 	u_int8_t		*ni_wme_ie;	/* captured WME ie */
++	u_int8_t		*ni_rsnx_ie;	/* captured RSNX ie */
+ 	u_int16_t		ni_txseqs[17];	/* tx seq per-tid */
+ 	u_int16_t		ni_rxseqs[17];	/* rx seq previous per-tid*/
+ 	u_int32_t		ni_rxfragstamp;	/* time stamp of last rx frag */
+@@ -313,6 +314,7 @@ struct ieee80211_scanparams {
+ 	u_int8_t	*sp_xrates;
+ 	u_int8_t	*sp_wpa;
+ 	u_int8_t	*sp_wme;
++	u_int8_t	*sp_rsnx;
+ };
+ 
+ /*
+-- 
+2.54.0 (Apple Git-157)
+
