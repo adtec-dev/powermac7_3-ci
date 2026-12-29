@@ -9,7 +9,9 @@ import pty
 import re
 import select
 import signal
+import socket
 import sys
+import tempfile
 import time
 
 STEPS = [
@@ -24,7 +26,44 @@ PANIC = r'(?<!on)panic: |\ndb(\{\d+\})?> '
 END = r'login: |Enter pathname of shell|' + PANIC
 
 
+class Waker:
+    """Wake the machine up a while after it went to sleep"""
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.buf = ''
+        self.when = 0
+        self.naps = 0
+
+    def poll(self):
+        if self.sock is None:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.connect(self.path)
+            except OSError:
+                self.sock = None
+                return
+            self.sock.setblocking(False)
+            self.sock.send(b'{"execute": "qmp_capabilities"}\n')
+        try:
+            self.buf += self.sock.recv(65536).decode()
+        except OSError:
+            pass
+        if '"SUSPEND"' in self.buf:
+            self.buf = ''
+            self.when = time.time() + 2
+            print('\n== asleep')
+        if self.when and time.time() > self.when:
+            self.when = 0
+            self.naps += 1
+            self.sock.send(b'{"execute": "system_wakeup"}\n')
+            print('\n== woken up')
+
+
 def boot(args, limit):
+    qmp = os.path.join(tempfile.mkdtemp(), 'qmp')
+    args += ['-qmp', 'unix:%s,server=on,wait=off' % qmp]
+    waker = Waker(qmp)
     pid, fd = pty.fork()
     if pid == 0:
         os.execv(args[0], args)
@@ -32,6 +71,7 @@ def boot(args, limit):
     pos = 0
     start = time.time()
     while time.time() - start < limit:
+        waker.poll()
         if select.select([fd], [], [], 0.5)[0]:
             try:
                 data = os.read(fd, 65536)
@@ -66,14 +106,14 @@ def boot(args, limit):
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     print('\n== stopped after %d s' % (time.time() - start))
-    return buf
+    return buf, waker.naps
 
 
 def main():
     qemu, bios, data, disk = sys.argv[1:5]
     mem = os.environ.get('G5_MEM', '512')
     limit = int(sys.argv[5]) if len(sys.argv) > 5 else 600
-    buf = boot([os.path.abspath(qemu), '-L', data, '-bios', bios,
+    buf, naps = boot([os.path.abspath(qemu), '-L', data, '-bios', bios,
                 '-M', 'powermac7_3', '-m', mem, '-nographic', '-snapshot',
                 '-nic', 'none', '-prom-env', 'auto-boot?=false',
                 '-drive', 'file=%s,format=raw,if=ide' % disk], limit)
@@ -90,6 +130,8 @@ def main():
         ('disk DMA', buf.count('DMA ok') == 3),
         ('devices stop and start',
          buf.count('SLEEP ok') == 3 and buf.count('WAKE ok') == 4),
+        ('sleep and wakeup', naps == 2 and buf.count('NAP ok') == 2 and
+         buf.count('NAP disk ok') == 2),
         ('all of the memory', total and int(total.group(1)) == int(mem)),
         ('elliptic curves', buf.count('CURVE ok') == 5),
         ('the CPUs agree on the time',

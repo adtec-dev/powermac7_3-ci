@@ -1,0 +1,257 @@
+From c170d1613cbaafd77a8159190685c479a718549f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:30:40 +0900
+Subject: [PATCH 36/37] hw/misc: Add registers of U3 for the Power Mac G5
+
+The machine had those of a UniNorth so far, which reads as zero almost
+everywhere. An OS leaves a mark for the firmware in one register before the
+machine goes to sleep, and saves and restores a few others.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/Kconfig      |   3 +
+ hw/misc/meson.build  |   1 +
+ hw/misc/u3.c         | 152 +++++++++++++++++++++++++++++++++++++++++++
+ hw/ppc/Kconfig       |   1 +
+ hw/ppc/powermac7_3.c |   3 +-
+ include/hw/misc/u3.h |  13 ++++
+ 6 files changed, 172 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/u3.c
+ create mode 100644 include/hw/misc/u3.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 11bf6d73..d458c958 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -68,6 +68,9 @@ config MAC_PULSAR
+     bool
+     depends on I2C
+ 
++config U3
++    bool
++
+ config U3_VSP
+     bool
+ 
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 35ddabce..d4df9c0f 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -22,6 +22,7 @@ system_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m_ras.c'))
+ # Mac devices
+ system_ss.add(when: 'CONFIG_MAC_FCU', if_true: files('mac_fcu.c'))
+ system_ss.add(when: 'CONFIG_MAC_PULSAR', if_true: files('mac_pulsar.c'))
++system_ss.add(when: 'CONFIG_U3', if_true: files('u3.c'))
+ system_ss.add(when: 'CONFIG_U3_VSP', if_true: files('u3_vsp.c'))
+ system_ss.add(when: 'CONFIG_MOS6522', if_true: files('mos6522.c'))
+ stub_ss.add(files('mos6522-stub.c'))
+diff --git a/hw/misc/u3.c b/hw/misc/u3.c
+new file mode 100644
+index 00000000..d865b465
+--- /dev/null
++++ b/hw/misc/u3.c
+@@ -0,0 +1,152 @@
++/*
++ * Registers of Apple's U3, the host bridge of the Power Mac G5
++ *
++ * Only the ones that software takes the machine to sleep and back with are
++ * here; see AppleU3::uniNSetPowerState() in Apple's AppleMacRISC4PE. The
++ * offsets are named in UniN.h and U3.h there. What the bits do is not modeled:
++ * the interrupt controller and the links work without them.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "hw/misc/u3.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define U3_SIZE             0x1000
++
++#define U3_VERSION          0x000
++#define U3_VSP_SOFT_RESET   0x010
++#define U3_HWINIT_STATE     0x070
++#define U3_TOGGLE           0x0e0
++#define U3_CLOCK_CONTROL    0xf00
++
++/* "device-rev" of /u3 in the device tree of a PowerMac7,3 */
++#define U3_VERSION_VALUE    0x35
++
++OBJECT_DECLARE_SIMPLE_TYPE(U3State, U3)
++
++struct U3State {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem;
++
++    uint32_t vsp_soft_reset;
++    uint32_t hwinit_state;
++    uint32_t toggle;
++    uint32_t clock_control;
++};
++
++static uint32_t *u3_reg(U3State *s, hwaddr addr)
++{
++    switch (addr) {
++    case U3_VSP_SOFT_RESET:
++        return &s->vsp_soft_reset;
++    case U3_HWINIT_STATE:
++        return &s->hwinit_state;
++    case U3_TOGGLE:
++        return &s->toggle;
++    case U3_CLOCK_CONTROL:
++        return &s->clock_control;
++    default:
++        return NULL;
++    }
++}
++
++static uint64_t u3_read(void *opaque, hwaddr addr, unsigned size)
++{
++    uint32_t *reg = u3_reg(opaque, addr);
++
++    if (addr == U3_VERSION) {
++        return U3_VERSION_VALUE;
++    }
++    if (!reg) {
++        qemu_log_mask(LOG_UNIMP, "u3: unimplemented read of 0x%"
++                      HWADDR_PRIx "\n", addr);
++        return 0;
++    }
++    return *reg;
++}
++
++static void u3_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    uint32_t *reg = u3_reg(opaque, addr);
++
++    if (!reg) {
++        qemu_log_mask(LOG_UNIMP, "u3: unimplemented write of 0x%" PRIx64
++                      " to 0x%" HWADDR_PRIx "\n", val, addr);
++        return;
++    }
++    *reg = val;
++}
++
++static const MemoryRegionOps u3_ops = {
++    .read = u3_read,
++    .write = u3_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++/*
++ * U3 has the memory controller, so part of it is powered during sleep. The
++ * firmware tells a wakeup from a cold start by the state that was left there.
++ */
++static void u3_reset_hold(Object *obj, ResetType type)
++{
++    U3State *s = U3(obj);
++
++    if (type != RESET_TYPE_WAKEUP) {
++        s->hwinit_state = 0;
++    }
++    s->vsp_soft_reset = 0;
++    s->toggle = 0;
++    s->clock_control = 0;
++}
++
++static void u3_init(Object *obj)
++{
++    U3State *s = U3(obj);
++
++    memory_region_init_io(&s->mem, obj, &u3_ops, s, "u3", U3_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mem);
++}
++
++static const VMStateDescription vmstate_u3 = {
++    .name = TYPE_U3,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(vsp_soft_reset, U3State),
++        VMSTATE_UINT32(hwinit_state, U3State),
++        VMSTATE_UINT32(toggle, U3State),
++        VMSTATE_UINT32(clock_control, U3State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void u3_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "Apple U3";
++    dc->vmsd = &vmstate_u3;
++    RESETTABLE_CLASS(klass)->phases.hold = u3_reset_hold;
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++}
++
++static const TypeInfo u3_types[] = {
++    {
++        .name = TYPE_U3,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(U3State),
++        .instance_init = u3_init,
++        .class_init = u3_class_init,
++    },
++};
++
++DEFINE_TYPES(u3_types)
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index fa67a10b..7f1f6bf9 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -170,6 +170,7 @@ config POWERMAC7_3
+     select TAS3004
+     select TMP105
+     select UNIN_PCI
++    select U3
+     select U3_DART
+     select U3_HT
+     select U3_VSP
+diff --git a/hw/ppc/powermac7_3.c b/hw/ppc/powermac7_3.c
+index fa449301..95e5b42d 100644
+--- a/hw/ppc/powermac7_3.c
++++ b/hw/ppc/powermac7_3.c
+@@ -28,6 +28,7 @@
+ #include "hw/intc/g5_mpic.h"
+ #include "hw/misc/mac_pulsar.h"
+ #include "hw/misc/macio/k2_macio.h"
++#include "hw/misc/u3.h"
+ #include "hw/misc/u3_vsp.h"
+ #include "hw/nvram/eeprom_at24c.h"
+ #include "hw/nvram/fw_cfg.h"
+@@ -788,7 +789,7 @@ static void g5_init_u3(MachineState *machine, PowerPCCPU **cpus,
+     KeywestI2CState *i2c;
+     int i;
+ 
+-    sbd = SYS_BUS_DEVICE(qdev_new(TYPE_UNI_NORTH));
++    sbd = SYS_BUS_DEVICE(qdev_new(TYPE_U3));
+     sysbus_realize_and_unref(sbd, &error_fatal);
+     sysbus_mmio_map(sbd, 0, G5_U3_BASE);
+ 
+diff --git a/include/hw/misc/u3.h b/include/hw/misc/u3.h
+new file mode 100644
+index 00000000..b39239f7
+--- /dev/null
++++ b/include/hw/misc/u3.h
+@@ -0,0 +1,13 @@
++/*
++ * Registers of Apple's U3, the host bridge of the Power Mac G5
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_U3_H
++#define HW_MISC_U3_H
++
++/* Sysbus MMIO region 0 is all it has */
++#define TYPE_U3 "u3"
++
++#endif

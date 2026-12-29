@@ -1,0 +1,383 @@
+From 84fe11e93f9f83564b6083f3d6dc1eda2a844c0f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 18:46:17 +0900
+Subject: [PATCH] radeonfb: set up all of the chip again after a resume
+
+When the chip loses its power it also forgets where in its address
+space the video memory is, and which CRTC drives which output.  Both
+were set up when the driver attached and never again, so the screen came
+back but the drawing engine wrote to where there is no memory.
+
+Move what attach writes only once into functions, and call these when
+resuming too.  Map the registers for that if the X server has them.
+---
+ sys/dev/pci/radeonfb.c | 292 +++++++++++++++++++++++------------------
+ 1 file changed, 162 insertions(+), 130 deletions(-)
+
+diff --git a/sys/dev/pci/radeonfb.c b/sys/dev/pci/radeonfb.c
+index 7f20c5e1..c8087eaa 100644
+--- a/sys/dev/pci/radeonfb.c
++++ b/sys/dev/pci/radeonfb.c
+@@ -135,6 +135,8 @@ static bool radeonfb_resume(device_t, const pmf_qual_t *);
+ static void radeonfb_modeswitch(struct radeonfb_display *);
+ static void radeonfb_setcrtc(struct radeonfb_display *, int);
+ static void radeonfb_init_misc(struct radeonfb_softc *);
++static void radeonfb_init_tmds(struct radeonfb_softc *);
++static void radeonfb_init_outputs(struct radeonfb_softc *);
+ static void radeonfb_set_fbloc(struct radeonfb_softc *);
+ static void radeonfb_init_palette(struct radeonfb_display *);
+ static void radeonfb_r300cg_workaround(struct radeonfb_softc *);
+@@ -463,7 +465,6 @@ radeonfb_attach(device_t parent, device_t dev, void *aux)
+ 	bus_size_t		bsz;
+ 	pcireg_t		screg;
+ 	int			i, j, fg, bg, ul, flags;
+-	uint32_t		v;
+ 	char			memstr[16] = "";
+ 
+ 	sc->sc_dev = dev;
+@@ -612,31 +613,12 @@ radeonfb_attach(device_t parent, device_t dev, void *aux)
+ 	}
+ #endif
+ 
+-/*
+- * XXX
+- * This was if (IS_RV100()), which is set for all pre-R3xx chips.
+- * I suspect this only makes sense on Sun XVR-100 with firmware that doesn't
+- * support DVI, so for now let's restrict it to only actual RV100
+- */
+-	if (sc->sc_family == RADEON_RV100)
+-		PUT32(sc, RADEON_TMDS_PLL_CNTL, 0xa27);
+-
+-	/* XXX
+-	 * according to xf86-video-radeon R3xx has this bit backwards
+-	 *
++	/*
+ 	 * this must happen after radeonfb_bios_init(): the BIOS init
+ 	 * tables rewrite TMDS_TRANSMITTER_CNTL and would disable the
+ 	 * transmitter PLL again
+ 	 */
+-	if (IS_R300(sc)) {
+-		PATCH32(sc, RADEON_TMDS_TRANSMITTER_CNTL,
+-		    0,
+-		    ~(RADEON_TMDS_TRANSMITTER_PLLEN | RADEON_TMDS_TRANSMITTER_PLLRST));
+-	} else {
+-		PATCH32(sc, RADEON_TMDS_TRANSMITTER_CNTL,
+-		    RADEON_TMDS_TRANSMITTER_PLLEN,
+-		    ~(RADEON_TMDS_TRANSMITTER_PLLEN | RADEON_TMDS_TRANSMITTER_PLLRST));
+-	}
++	radeonfb_init_tmds(sc);
+ 
+ 	if (radeonfb_getclocks(sc)) {
+ 		aprint_error("%s: Unable to get reference clocks from BIOS\n",
+@@ -658,6 +640,7 @@ radeonfb_attach(device_t parent, device_t dev, void *aux)
+ 	radeonfb_getconnectors(sc);
+ 
+ 	radeonfb_set_fbloc(sc);
++	sc->sc_memsz = GET32(sc, RADEON_CONFIG_APER_SIZE);
+ 
+ 	/* 64 MB should be enough -- more just wastes map entries */
+ 	if (sc->sc_memsz > (64 << 20)) {
+@@ -688,113 +671,7 @@ radeonfb_attach(device_t parent, device_t dev, void *aux)
+ 
+ 	radeonfb_init_misc(sc);
+ 
+-	/* program the DAC wirings */
+-	for (i = 0; i < (HAS_CRTC2(sc) ? 2 : 1); i++) {
+-		switch (sc->sc_ports[i].rp_dac_type) {
+-		case RADEON_DAC_PRIMARY:
+-			PATCH32(sc, RADEON_DAC_CNTL2,
+-			    i ? RADEON_DAC2_DAC_CLK_SEL : 0,
+-			    ~RADEON_DAC2_DAC_CLK_SEL);
+-			break;
+-		case RADEON_DAC_TVDAC:
+-			/* we always use the TVDAC to drive a secondary analog
+-			 * CRT for now.  if we ever support TV-out this will
+-			 * have to change.
+-			 */
+-			SET32(sc, RADEON_DAC_CNTL2,
+-			    RADEON_DAC2_DAC2_CLK_SEL);
+-			PATCH32(sc, RADEON_DISP_HW_DEBUG,
+-			    i ? 0 : RADEON_CRT2_DISP1_SEL,
+-			    ~RADEON_CRT2_DISP1_SEL);
+-			/* we're using CRTC2 for the 2nd port */
+-			if (sc->sc_ports[i].rp_number == 1) {
+-				PATCH32(sc, RADEON_DISP_OUTPUT_CNTL,
+-				    RADEON_DISP_DAC2_SOURCE_CRTC2,
+-				    ~RADEON_DISP_DAC2_SOURCE_MASK);
+-			}
+-			break;
+-		}
+-		DPRINTF(("%s: port %d tmds type %d\n", __func__, i,
+-		    sc->sc_ports[i].rp_tmds_type));
+-		switch (sc->sc_ports[i].rp_tmds_type) {
+-		case RADEON_TMDS_INT:
+-			/* point FP0 at the CRTC this port uses */
+-			DPRINTF(("%s: plugging internal TMDS into CRTC %d\n",
+-			    __func__, sc->sc_ports[i].rp_number));
+-			if (IS_R300(sc)) {
+-				PATCH32(sc, RADEON_FP_GEN_CNTL,
+-				    sc->sc_ports[i].rp_number ?
+-				      R200_FP_SOURCE_SEL_CRTC2 :
+-				      R200_FP_SOURCE_SEL_CRTC1,
+-				    ~R200_FP_SOURCE_SEL_MASK);
+-			} else {
+-				PATCH32(sc, RADEON_FP_GEN_CNTL,
+-				    sc->sc_ports[i].rp_number ?
+-				      RADEON_FP_SEL_CRTC2 :
+-				      RADEON_FP_SEL_CRTC1,
+-				    ~RADEON_FP_SEL_MASK);
+-			}
+-			break;
+-		case RADEON_TMDS_EXT:
+-			/* point FP2 at the CRTC this port uses */
+-			DPRINTF(("%s: plugging external TMDS into CRTC %d\n",
+-			    __func__, sc->sc_ports[i].rp_number));
+-			if (IS_R300(sc)) {
+-				PATCH32(sc, RADEON_FP2_GEN_CNTL,
+-				    sc->sc_ports[i].rp_number ?
+-				      R200_FP2_SOURCE_SEL_CRTC2 :
+-				      R200_FP2_SOURCE_SEL_CRTC1,
+-				    ~R200_FP2_SOURCE_SEL_CRTC2);
+-			} else {
+-				PATCH32(sc, RADEON_FP2_GEN_CNTL,
+-				    sc->sc_ports[i].rp_number ?
+-				      RADEON_FP2_SRC_SEL_CRTC2 :
+-				      RADEON_FP2_SRC_SEL_CRTC1,
+-				    ~RADEON_FP2_SRC_SEL_CRTC2);
+-			}
+-			break;
+-		}
+-	}
+-	PRINTREG(RADEON_DAC_CNTL2);
+-	PRINTREG(RADEON_DISP_HW_DEBUG);
+-
+-	PRINTREG(RADEON_DAC_CNTL);
+-	/* other DAC programming */
+-	v = GET32(sc, RADEON_DAC_CNTL);
+-	v &= (RADEON_DAC_RANGE_CNTL_MASK | RADEON_DAC_BLANKING);
+-	v |= RADEON_DAC_MASK_ALL | RADEON_DAC_8BIT_EN;
+-	PUT32(sc, RADEON_DAC_CNTL, v);
+-	PRINTREG(RADEON_DAC_CNTL);
+-
+-	/* XXX: this may need more investigation */
+-	PUT32(sc, RADEON_TV_DAC_CNTL, 0x00280203);
+-	PRINTREG(RADEON_TV_DAC_CNTL);
+-
+-	/* enable TMDS */
+-	SET32(sc, RADEON_FP_GEN_CNTL,
+-	    RADEON_FP_TMDS_EN |
+-		RADEON_FP_CRTC_DONT_SHADOW_VPAR |
+-		RADEON_FP_CRTC_DONT_SHADOW_HEND);
+-	/*
+-	 * XXX
+-	 * no idea why this is necessary - if I do not clear this bit on my
+-	 * iBook G4 the screen remains black, even though it's already clear.
+-	 * It needs to be set on my Sun XVR-100 for the DVI port to work
+-	 * TODO:
+-	 * see if this is still necessary now that CRTCs, DACs and outputs are
+-	 * getting wired up in a halfway sane way
+-	 *
+-	 * Only do this when we have no BIOS connector table to go by (Mac
+-	 * and Sun firmware-initialized cards). On cards never POSTed by
+-	 * firmware sc_fp_gen_cntl holds meaningless reset defaults, duh.
+-	 */
+-	if (sc->sc_biossz == 0) {
+-		if (sc->sc_fp_gen_cntl & RADEON_FP_SEL_CRTC2) {
+-			SET32(sc, RADEON_FP_GEN_CNTL, RADEON_FP_SEL_CRTC2);
+-		} else {
+-			CLR32(sc, RADEON_FP_GEN_CNTL, RADEON_FP_SEL_CRTC2);
+-		}
+-	}
++	radeonfb_init_outputs(sc);
+ 
+ 	/*
+ 	 * we use bus_space_map instead of pci_mapreg, because we don't
+@@ -2881,7 +2758,6 @@ radeonfb_set_fbloc(struct radeonfb_softc *sc)
+ 	    ((aperbase + (apersize - 1)) & 0xffff0000);
+ 
+ 	sc->sc_aperbase = (mcfbloc & 0xffff) << 16;
+-	sc->sc_memsz = apersize;
+ 	DPRINTF(("aperbase = %08x\n", aperbase));
+ 
+ 	if (((agploc & 0xffff) << 16) !=
+@@ -2959,6 +2835,150 @@ radeonfb_init_misc(struct radeonfb_softc *sc)
+ 	PUT32(sc, RADEON_GEN_INT_STATUS, GET32(sc, RADEON_GEN_INT_STATUS));
+ }
+ 
++static void
++radeonfb_init_tmds(struct radeonfb_softc *sc)
++{
++
++	/*
++	 * XXX
++	 * This was if (IS_RV100()), which is set for all pre-R3xx chips.
++	 * I suspect this only makes sense on Sun XVR-100 with firmware that
++	 * doesn't support DVI, so for now let's restrict it to only actual
++	 * RV100
++	 */
++	if (sc->sc_family == RADEON_RV100)
++		PUT32(sc, RADEON_TMDS_PLL_CNTL, 0xa27);
++
++	/* XXX
++	 * according to xf86-video-radeon R3xx has this bit backwards
++	 */
++	if (IS_R300(sc)) {
++		PATCH32(sc, RADEON_TMDS_TRANSMITTER_CNTL,
++		    0,
++		    ~(RADEON_TMDS_TRANSMITTER_PLLEN | RADEON_TMDS_TRANSMITTER_PLLRST));
++	} else {
++		PATCH32(sc, RADEON_TMDS_TRANSMITTER_CNTL,
++		    RADEON_TMDS_TRANSMITTER_PLLEN,
++		    ~(RADEON_TMDS_TRANSMITTER_PLLEN | RADEON_TMDS_TRANSMITTER_PLLRST));
++	}
++}
++
++/* Wire the CRTCs up to the outputs */
++static void
++radeonfb_init_outputs(struct radeonfb_softc *sc)
++{
++	uint32_t	v;
++	int		i;
++
++	/* program the DAC wirings */
++	for (i = 0; i < (HAS_CRTC2(sc) ? 2 : 1); i++) {
++		switch (sc->sc_ports[i].rp_dac_type) {
++		case RADEON_DAC_PRIMARY:
++			PATCH32(sc, RADEON_DAC_CNTL2,
++			    i ? RADEON_DAC2_DAC_CLK_SEL : 0,
++			    ~RADEON_DAC2_DAC_CLK_SEL);
++			break;
++		case RADEON_DAC_TVDAC:
++			/* we always use the TVDAC to drive a secondary analog
++			 * CRT for now.  if we ever support TV-out this will
++			 * have to change.
++			 */
++			SET32(sc, RADEON_DAC_CNTL2,
++			    RADEON_DAC2_DAC2_CLK_SEL);
++			PATCH32(sc, RADEON_DISP_HW_DEBUG,
++			    i ? 0 : RADEON_CRT2_DISP1_SEL,
++			    ~RADEON_CRT2_DISP1_SEL);
++			/* we're using CRTC2 for the 2nd port */
++			if (sc->sc_ports[i].rp_number == 1) {
++				PATCH32(sc, RADEON_DISP_OUTPUT_CNTL,
++				    RADEON_DISP_DAC2_SOURCE_CRTC2,
++				    ~RADEON_DISP_DAC2_SOURCE_MASK);
++			}
++			break;
++		}
++		DPRINTF(("%s: port %d tmds type %d\n", __func__, i,
++		    sc->sc_ports[i].rp_tmds_type));
++		switch (sc->sc_ports[i].rp_tmds_type) {
++		case RADEON_TMDS_INT:
++			/* point FP0 at the CRTC this port uses */
++			DPRINTF(("%s: plugging internal TMDS into CRTC %d\n",
++			    __func__, sc->sc_ports[i].rp_number));
++			if (IS_R300(sc)) {
++				PATCH32(sc, RADEON_FP_GEN_CNTL,
++				    sc->sc_ports[i].rp_number ?
++				      R200_FP_SOURCE_SEL_CRTC2 :
++				      R200_FP_SOURCE_SEL_CRTC1,
++				    ~R200_FP_SOURCE_SEL_MASK);
++			} else {
++				PATCH32(sc, RADEON_FP_GEN_CNTL,
++				    sc->sc_ports[i].rp_number ?
++				      RADEON_FP_SEL_CRTC2 :
++				      RADEON_FP_SEL_CRTC1,
++				    ~RADEON_FP_SEL_MASK);
++			}
++			break;
++		case RADEON_TMDS_EXT:
++			/* point FP2 at the CRTC this port uses */
++			DPRINTF(("%s: plugging external TMDS into CRTC %d\n",
++			    __func__, sc->sc_ports[i].rp_number));
++			if (IS_R300(sc)) {
++				PATCH32(sc, RADEON_FP2_GEN_CNTL,
++				    sc->sc_ports[i].rp_number ?
++				      R200_FP2_SOURCE_SEL_CRTC2 :
++				      R200_FP2_SOURCE_SEL_CRTC1,
++				    ~R200_FP2_SOURCE_SEL_CRTC2);
++			} else {
++				PATCH32(sc, RADEON_FP2_GEN_CNTL,
++				    sc->sc_ports[i].rp_number ?
++				      RADEON_FP2_SRC_SEL_CRTC2 :
++				      RADEON_FP2_SRC_SEL_CRTC1,
++				    ~RADEON_FP2_SRC_SEL_CRTC2);
++			}
++			break;
++		}
++	}
++	PRINTREG(RADEON_DAC_CNTL2);
++	PRINTREG(RADEON_DISP_HW_DEBUG);
++
++	PRINTREG(RADEON_DAC_CNTL);
++	/* other DAC programming */
++	v = GET32(sc, RADEON_DAC_CNTL);
++	v &= (RADEON_DAC_RANGE_CNTL_MASK | RADEON_DAC_BLANKING);
++	v |= RADEON_DAC_MASK_ALL | RADEON_DAC_8BIT_EN;
++	PUT32(sc, RADEON_DAC_CNTL, v);
++	PRINTREG(RADEON_DAC_CNTL);
++
++	/* XXX: this may need more investigation */
++	PUT32(sc, RADEON_TV_DAC_CNTL, 0x00280203);
++	PRINTREG(RADEON_TV_DAC_CNTL);
++
++	/* enable TMDS */
++	SET32(sc, RADEON_FP_GEN_CNTL,
++	    RADEON_FP_TMDS_EN |
++		RADEON_FP_CRTC_DONT_SHADOW_VPAR |
++		RADEON_FP_CRTC_DONT_SHADOW_HEND);
++	/*
++	 * XXX
++	 * no idea why this is necessary - if I do not clear this bit on my
++	 * iBook G4 the screen remains black, even though it's already clear.
++	 * It needs to be set on my Sun XVR-100 for the DVI port to work
++	 * TODO:
++	 * see if this is still necessary now that CRTCs, DACs and outputs are
++	 * getting wired up in a halfway sane way
++	 *
++	 * Only do this when we have no BIOS connector table to go by (Mac
++	 * and Sun firmware-initialized cards). On cards never POSTed by
++	 * firmware sc_fp_gen_cntl holds meaningless reset defaults, duh.
++	 */
++	if (sc->sc_biossz == 0) {
++		if (sc->sc_fp_gen_cntl & RADEON_FP_SEL_CRTC2) {
++			SET32(sc, RADEON_FP_GEN_CNTL, RADEON_FP_SEL_CRTC2);
++		} else {
++			CLR32(sc, RADEON_FP_GEN_CNTL, RADEON_FP_SEL_CRTC2);
++		}
++	}
++}
++
+ static void
+ radeonfb_putpal(struct radeonfb_display *dp, int idx, int r, int g, int b)
+ {
+@@ -4850,8 +4870,18 @@ radeonfb_resume(device_t dev, const pmf_qual_t *qual)
+ {
+ 	struct radeonfb_softc *sc = device_private(dev);
+ 	struct radeonfb_display *dp;
++	const bool mapped = sc->sc_mapped;
+ 	int i;
+ 
++	radeonfb_map(sc);
++	if (!sc->sc_mapped)
++		return false;
++
++	radeonfb_set_fbloc(sc);
++	radeonfb_init_tmds(sc);
++	radeonfb_init_misc(sc);
++	radeonfb_init_outputs(sc);
++
+ 	for (i = 0; i < sc->sc_ndisplays; i++) {
+ 		dp = &sc->sc_displays[i];
+ 
+@@ -4867,5 +4897,7 @@ radeonfb_resume(device_t dev, const pmf_qual_t *qual)
+ 		}
+ 		radeonfb_blank(dp, 0);
+ 	}
++	if (!mapped)
++		radeonfb_unmap(sc);
+ 	return true;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

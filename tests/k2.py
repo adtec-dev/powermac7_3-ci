@@ -75,6 +75,32 @@ def check_macio(q):
     return ok & check("legacy ESCC port A", q.rd8(ESCC_LEGACY_A), 0x55)
 
 
+def check_pmu(q):
+    """Ask the PMU for its version, a byte at a time over the VIA"""
+    via = MACIO + 0x16000
+    port_b, dir_b, shift, control = via, via + 0x400, via + 0x1400, via + 0x1600
+
+    def handshake():
+        q.wr8(port_b, 0)            # TREQ is low when it is asserted
+        q.wr8(port_b, 0x10)
+
+    q.wr8(dir_b, 0x10)
+    q.wr8(control, 0x1C)            # shift out
+    q.wr8(shift, 0xEA)
+    handshake()
+    q.wr8(control, 0x0C)            # and in
+    handshake()
+    return check("version of the PMU", q.rd8(shift), 1)
+
+
+def check_u3(q):
+    """It has the byte order of the CPU"""
+    ok = check("version of U3", int(q.cmd("readl 0xf8000000")[1], 0), 0x35)
+    q.cmd("writel 0xf8000070 2")
+    return ok & check("U3 keeps the state of the firmware",
+                      int(q.cmd("readl 0xf8000070")[1], 0), 2)
+
+
 def check_i2c(q):
     ok = check("TAS3004 volume", write(q, 0, 0x6A, [4, 1, 2, 3, 4, 5, 6]),
                True)
@@ -136,6 +162,8 @@ def main():
     ok &= check("ID of the GMAC", q.rd32(gmac), 0x004C106B)
     ok &= check("revision of the GMAC", q.rd32(gmac + 8) & 0xFF, 0)
     ok &= check_macio(q)
+    ok &= check_pmu(q)
+    ok &= check_u3(q)
     ok &= check_i2c(q)
     ok &= check_phy(q)
     ok &= check_gmac_loop(q)

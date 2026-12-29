@@ -1,0 +1,45 @@
+From c4d1a9ecf6fa601fccb7598250ba35f4a80140ee Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 16:30:39 +0900
+Subject: [PATCH] ppc: go on where the OS wants to when a Power Mac G5 wakes up
+
+The memory stays powered during sleep, so nothing may be written to it
+before.  The OS leaves a mark in U3 and the address in the memory.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ arch/ppc/qemu/start.S | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/ppc/qemu/start.S b/arch/ppc/qemu/start.S
+index ce5f63d..44265da 100644
+--- a/arch/ppc/qemu/start.S
++++ b/arch/ppc/qemu/start.S
+@@ -409,6 +409,27 @@ no_64bit:
+ 	mtmsr	r0
+ 
+ real_entry:
++	/*
++	 * A Power Mac G5 comes here from sleep as well, with the memory as the
++	 * OS left it.  AppleU3::uniNSetPowerState() of Apple's AppleMacRISC4PE
++	 * puts 1 into the HWInit state register of U3 before, and
++	 * MacRISC4CPU::quiesceCPU() the address to go on at into the word at
++	 * 0x80.  A mac99 reads zero from that register.
++	 */
++	mfpvr	r3
++	srwi	r3,r3,16
++	cmplwi	r3,0x3c				/* 970FX */
++	bne	cold_start
++	lis	r3,0xf800
++	lwz	r4,0x70(r3)
++	cmpwi	r4,1
++	bne	cold_start
++	li	r3,0
++	lwz	r4,0x80(r3)
++	mtctr	r4
++	bctr
++
++cold_start:
+ #endif
+ 
+ 	/* copy exception vectors */
