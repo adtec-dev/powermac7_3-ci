@@ -1,7 +1,7 @@
 From 3cce421ea55ac34da2da89c829d2fe2a8a1c58c0 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 30 Dec 2026 08:25:24 +0900
-Subject: [PATCH 37/39] macppc: give up on a PMU that does not answer
+Subject: [PATCH 37/40] macppc: give up on a PMU that does not answer
 
 pmu_send() waited for the handshake without a limit, and with interrupts
 blocked, so a PMU that missed a byte hung the machine. Return -1 after a

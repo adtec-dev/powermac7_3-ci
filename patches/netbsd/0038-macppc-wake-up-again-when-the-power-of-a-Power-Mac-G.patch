@@ -1,7 +1,7 @@
 From fb94b2acd787ed4e14e978e4ea70a41f03e9de07 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 30 Dec 2026 08:25:24 +0900
-Subject: [PATCH 38/39] macppc: wake up again when the power of a Power Mac G5
+Subject: [PATCH 38/40] macppc: wake up again when the power of a Power Mac G5
  does not go
 
 The first CPU napped until the firmware started it, and when the PMU took

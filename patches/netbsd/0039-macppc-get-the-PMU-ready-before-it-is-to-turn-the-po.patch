@@ -1,0 +1,122 @@
+From 629ea43a3e2f5ef91db2be6a12113cc9d9b75c6d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:27:49 +0900
+Subject: [PATCH 39/40] macppc: get the PMU ready before it is to turn the
+ power off
+
+It was only sent the command, still with its interrupts enabled and without
+an idea of what to wake up for, and whatever it answered was taken for a
+yes. On a Power Mac G5 the power stayed on then.
+
+Do what Apple's driver does. Mask its interrupts and take the pending ones
+when the device is suspended. Then have it wake up for the power button and
+at no particular time, and repeat the command until it is acknowledged.
+---
+ sys/arch/macppc/dev/pmu.c    | 41 ++++++++++++++++++++++++++++++++----
+ sys/arch/macppc/dev/pmuvar.h |  3 +++
+ 2 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
+index 077d118e..383b9945 100644
+--- a/sys/arch/macppc/dev/pmu.c
++++ b/sys/arch/macppc/dev/pmu.c
+@@ -130,6 +130,7 @@ static void pmu_ack_on(struct pmu_softc *);
+ static int pmu_intr_state(struct pmu_softc *);
+ 
+ static void pmu_init(struct pmu_softc *);
++static bool pmu_suspend(device_t, const pmf_qual_t *);
+ static bool pmu_resume(device_t, const pmf_qual_t *);
+ static void pmu_thread(void *);
+ static void pmu_eject_card(struct pmu_softc *, int);
+@@ -424,7 +425,7 @@ bat_done:
+ 		aprint_error_dev(self, "unable to create event kthread\n");
+ 	}
+ 
+-	if (!pmf_device_register(self, NULL, pmu_resume))
++	if (!pmf_device_register(self, pmu_suspend, pmu_resume))
+ 		aprint_error_dev(self, "couldn't establish power handler\n");
+ 
+ 	sc->sc_lidswitch.smpsw_name = "Lid switch";
+@@ -449,6 +450,22 @@ pmu_register_callback(void *pmu_cookie, void (*cb)(void *), void *cookie)
+ 	sc->sc_cb_cookie = cookie;
+ }
+ 
++/*
++ * Have the PMU not tell about anything until pmu_resume(), and forget what it
++ * was going to.
++ */
++static bool
++pmu_suspend(device_t self, const pmf_qual_t *qual)
++{
++	struct pmu_softc *sc = device_private(self);
++	uint8_t none = 0, resp[16];
++
++	pmu_send(sc, PMU_SET_IMASK, 1, &none, 16, resp);
++	pmu_write_reg(sc, vIER, 0x10);	/* disable VIA interrupts */
++	pmu_send(sc, PMU_INT_ACK, 0, NULL, 16, resp);
++	return true;
++}
++
+ static bool
+ pmu_resume(device_t self, const pmf_qual_t *qual)
+ {
+@@ -827,16 +844,32 @@ pmu_poweroff(void)
+ /*
+  * Have the power turned off, except for what the memory needs.  It goes
+  * within 100ms.  Returns false if the PMU did not take the command.
++ *
++ * The commands, their order and the answer are those of Apple's ApplePMU,
++ * prepareForSleepSequence() and putMachineToSleep(); that asks again for as
++ * long as the answer is another one.
+  */
+ bool
+ pmu_sleep(void)
+ {
++	uint8_t clear[] = {PMU_PWR_CLR_WAKEUP_EVENTS, 0xff, 0xff};
++	uint8_t set[] = {PMU_PWR_SET_WAKEUP_EVENTS, 0, PMU_PWR_WAKEUP_KEY};
+ 	uint8_t cmd[] = {'M', 'A', 'T', 'T'};
+ 	uint8_t resp[16];
++	int i;
+ 
+-	return pmu0 != NULL &&
+-	    pmu_send(pmu0, PMU_SLEEP, sizeof(cmd), cmd, sizeof(resp),
+-	    resp) >= 0;
++	if (pmu0 == NULL)
++		return false;
++	pmu_send(pmu0, PMU_POWER_EVENTS, sizeof(clear), clear, 16, resp);
++	pmu_send(pmu0, PMU_POWER_EVENTS, sizeof(set), set, 16, resp);
++	pmu_send(pmu0, PMU_CLEAR_WAKE_TIME, 0, NULL, 16, resp);
++	for (i = 0; i < 10; i++) {
++		if (pmu_send(pmu0, PMU_SLEEP, sizeof(cmd), cmd, 16, resp) < 0)
++			return false;
++		if (resp[0] == PMU_SLEEP_ACK)
++			return true;
++	}
++	return false;
+ }
+ 
+ void
+diff --git a/sys/arch/macppc/dev/pmuvar.h b/sys/arch/macppc/dev/pmuvar.h
+index ab1c7bd4..b3ea02c4 100644
+--- a/sys/arch/macppc/dev/pmuvar.h
++++ b/sys/arch/macppc/dev/pmuvar.h
+@@ -65,6 +65,8 @@ __KERNEL_RCSID(0, "$NetBSD: pmuvar.h,v 1.11 2020/04/16 23:29:52 rin Exp $");
+ #define PMU_INT_ACK		0x78	/* Read interrupt bits */
+ #define PMU_CPU_SPEED		0x7d	/* Control CPU speed on some models */
+ #define PMU_SLEEP		0x7f	/* Put CPU to sleep */
++#define  PMU_SLEEP_ACK		0x70	/* what it answers when it does */
++#define PMU_CLEAR_WAKE_TIME	0x82	/* Do not wake up at some time */
+ #define PMU_SET_POLL_MASK	0x86	/*
+ 					 * 16bit mask enables autopolling per
+ 					 * device
+@@ -110,6 +112,7 @@ enum {
+ 	PMU_PWR_SET_WAKEUP_EVENTS       = 0x04,
+ 	PMU_PWR_CLR_WAKEUP_EVENTS       = 0x05,
+ };
++#define PMU_PWR_WAKEUP_KEY	0x01	/* Wake up on a key or the button */
+ 
+ /* PMU Power Information */
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,33 +1,32 @@
-From dc3e5170485f007a89724de8820e913956226481 Mon Sep 17 00:00:00 2001
+From 3b729c00b035b2a857b1f2a77b1543b3bcd085f0 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Wed, 30 Dec 2026 08:10:59 +0900
-Subject: [PATCH 39/39] macppc: go through the sleep of a Power Mac G5 in
+Date: Wed, 30 Dec 2026 08:27:49 +0900
+Subject: [PATCH 40/40] macppc: go through the sleep of a Power Mac G5 in
  stages
 
 For finding out where a real one stops. Not to be kept.
 ---
- sys/arch/macppc/dev/pmu.c            |  35 +++++++-
+ sys/arch/macppc/dev/pmu.c            |  12 +++
  sys/arch/macppc/macppc/g5_sleep.c    | 114 +++++++++++++++++++++++++++
  sys/arch/macppc/macppc/g5_sleepvar.h |   1 +
- sys/arch/macppc/macppc/sleep.c       |  31 +++++++-
- 4 files changed, 177 insertions(+), 4 deletions(-)
+ sys/arch/macppc/macppc/sleep.c       |  29 ++++++-
+ 4 files changed, 155 insertions(+), 1 deletion(-)
 
 diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
-index 077d118e..1796ad23 100644
+index 383b9945..13939c88 100644
 --- a/sys/arch/macppc/dev/pmu.c
 +++ b/sys/arch/macppc/dev/pmu.c
-@@ -69,6 +69,10 @@ __KERNEL_RCSID(0, "$NetBSD: pmu.c,v 1.47 2025/09/21 19:13:48 thorpej Exp $");
+@@ -69,6 +69,9 @@ __KERNEL_RCSID(0, "$NetBSD: pmu.c,v 1.47 2025/09/21 19:13:48 thorpej Exp $");
  
  #define PMU_TIMEOUT_US	1000000	/* any; it takes far less when it works */
  
-+bool pmu_sleep_quiet;
-+int pmu_trace_bytes, pmu_trace_result;
++int pmu_trace_bytes, pmu_trace_tries;
 +uint8_t pmu_trace_answer, pmu_trace_port[2], pmu_trace_ifr;
 +
  static void pmu_attach(device_t, device_t, void *);
  static int pmu_match(device_t, cfdata_t, void *);
  static void pmu_autopoll(void *, int);
-@@ -522,6 +526,7 @@ pmu_send_byte(struct pmu_softc *sc, uint8_t data)
+@@ -539,6 +542,7 @@ pmu_send_byte(struct pmu_softc *sc, uint8_t data)
  		return -1;
  	pmu_ack_on(sc);
  	DPRINTF(" %02x>", data);
@@ -35,7 +34,7 @@ index 077d118e..1796ad23 100644
  	return 0;
  }
  
-@@ -543,6 +548,7 @@ pmu_read_byte(struct pmu_softc *sc, uint8_t *data)
+@@ -560,6 +564,7 @@ pmu_read_byte(struct pmu_softc *sc, uint8_t *data)
  		return -1;
  	*data = pmu_read_reg(sc, vSR);
  	DPRINTF(" <%02x", *data);
@@ -43,43 +42,23 @@ index 077d118e..1796ad23 100644
  	return 0;
  }
  
-@@ -833,10 +839,33 @@ pmu_sleep(void)
- {
- 	uint8_t cmd[] = {'M', 'A', 'T', 'T'};
- 	uint8_t resp[16];
-+	struct pmu_softc *sc = pmu0;
-+
-+	if (sc == NULL)
-+		return false;
-+	if (pmu_sleep_quiet) {
-+		uint8_t none = 0, clr[] = {5, 0xff, 0xff};
-+		int i;
- 
--	return pmu0 != NULL &&
--	    pmu_send(pmu0, PMU_SLEEP, sizeof(cmd), cmd, sizeof(resp),
--	    resp) >= 0;
-+		pmu_send(sc, PMU_ADB_POLL_OFF, 0, NULL, 16, resp);
-+		pmu_send(sc, PMU_SET_IMASK, 1, &none, 16, resp);
-+		pmu_send(sc, PMU_POWER_EVENTS, 3, clr, 16, resp);
-+		for (i = 0; i < 8; i++) {
-+			if (pmu_send(sc, PMU_INT_ACK, 0, NULL, 16, resp) < 2 ||
-+			    resp[1] == 0)
-+				break;
-+		}
-+		pmu_write_reg(sc, vIFR, 0x90);
-+	}
-+	pmu_trace_port[0] = pmu_read_reg(sc, vBufB);
-+	pmu_trace_ifr = pmu_read_reg(sc, vIFR);
+@@ -863,9 +868,16 @@ pmu_sleep(void)
+ 	pmu_send(pmu0, PMU_POWER_EVENTS, sizeof(clear), clear, 16, resp);
+ 	pmu_send(pmu0, PMU_POWER_EVENTS, sizeof(set), set, 16, resp);
+ 	pmu_send(pmu0, PMU_CLEAR_WAKE_TIME, 0, NULL, 16, resp);
++	pmu_trace_port[0] = pmu_read_reg(pmu0, vBufB);
++	pmu_trace_ifr = pmu_read_reg(pmu0, vIFR);
 +	pmu_trace_bytes = 0;
-+	resp[0] = 0;
-+	pmu_trace_result = pmu_send(sc, PMU_SLEEP, sizeof(cmd), cmd,
-+	    sizeof(resp), resp);
-+	pmu_trace_answer = resp[0];
-+	pmu_trace_port[1] = pmu_read_reg(sc, vBufB);
-+	return pmu_trace_result >= 0;
- }
- 
- void
+ 	for (i = 0; i < 10; i++) {
++		pmu_trace_tries = i + 1;
++		pmu_trace_answer = 0;
+ 		if (pmu_send(pmu0, PMU_SLEEP, sizeof(cmd), cmd, 16, resp) < 0)
+ 			return false;
++		pmu_trace_answer = resp[0];
++		pmu_trace_port[1] = pmu_read_reg(pmu0, vBufB);
+ 		if (resp[0] == PMU_SLEEP_ACK)
+ 			return true;
+ 	}
 diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
 index b1998dd8..05d1e894 100644
 --- a/sys/arch/macppc/macppc/g5_sleep.c
@@ -229,7 +208,7 @@ index 8efb58ce..bda4700f 100644
  /* sleep.c */
  void	sleep_k2_attached(void);
 diff --git a/sys/arch/macppc/macppc/sleep.c b/sys/arch/macppc/macppc/sleep.c
-index dcb3ce0e..8e802ae4 100644
+index dcb3ce0e..51e6e921 100644
 --- a/sys/arch/macppc/macppc/sleep.c
 +++ b/sys/arch/macppc/macppc/sleep.c
 @@ -54,13 +54,15 @@ __KERNEL_RCSID(0, "$NetBSD$");
@@ -249,19 +228,18 @@ index dcb3ce0e..8e802ae4 100644
  	kthread_exit(0);
  }
  
-@@ -102,6 +104,11 @@ sleep_machine_init(void)
+@@ -102,6 +104,10 @@ sleep_machine_init(void)
  
  static int sleep_machine_error = ENODEV;
  
 +/* pmu.c */
-+extern bool pmu_sleep_quiet;
-+extern int pmu_trace_bytes, pmu_trace_result;
++extern int pmu_trace_bytes, pmu_trace_tries;
 +extern uint8_t pmu_trace_answer, pmu_trace_port[2], pmu_trace_ifr;
 +
  /*
   * Get ready for SLEEP_MEMORY.  This asks Open Firmware for things, and with
   * the machine running that can hang a Power Mac G5, so it is not left until
-@@ -121,6 +128,28 @@ sleep_enter(int state)
+@@ -121,6 +127,27 @@ sleep_enter(int state)
  
  	if (state == SLEEP_NONE)
  		return 0;
@@ -277,13 +255,12 @@ index dcb3ce0e..8e802ae4 100644
 +			error = EIO;
 +		return error;
 +	}
-+	if (state == 16 || state == 17) {
-+		/* SLEEP_MEMORY, and tell; 17 with nothing pending in the PMU */
-+		pmu_sleep_quiet = state == 17;
++	if (state == 16) {
++		/* SLEEP_MEMORY, and tell */
 +		error = sleep_enter(SLEEP_MEMORY);
-+		printf("stage %d: error %d, PMU: %d bytes, result %d, "
++		printf("stage %d: error %d, PMU: %d bytes, %d tries, "
 +		    "answer %02x, port %02x/%02x, flags %02x\n", state, error,
-+		    pmu_trace_bytes, pmu_trace_result, pmu_trace_answer,
++		    pmu_trace_bytes, pmu_trace_tries, pmu_trace_answer,
 +		    pmu_trace_port[0], pmu_trace_port[1], pmu_trace_ifr);
 +		return error;
 +	}
