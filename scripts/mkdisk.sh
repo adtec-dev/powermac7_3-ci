@@ -69,7 +69,15 @@ for i in 1 2 3; do
 done
 # QEMU answers for the gateway
 lan() {
-	ping -c 1 -w 10 10.0.2.2 > /dev/null && echo "LAN ok" || echo "LAN bad"
+	# the address is of use when nobody else turns out to have it
+	ifconfig -w 20
+	ping -o -c 10 -w 15 10.0.2.2 > /var/tmp/ping 2>&1 && echo "LAN ok" || {
+		echo "LAN bad"
+		cat /var/tmp/ping
+		ifconfig gem0
+		netstat -in
+		vmstat -i
+	}
 }
 ifconfig gem0 inet 10.0.2.15 netmask 255.255.255.0 up
 lan
