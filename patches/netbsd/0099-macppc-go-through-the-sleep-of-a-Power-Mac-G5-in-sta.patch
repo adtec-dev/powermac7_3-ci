@@ -1,4 +1,4 @@
-From 3b729c00b035b2a857b1f2a77b1543b3bcd085f0 Mon Sep 17 00:00:00 2001
+From 2cd6181204f465e83e95fada98997a101e37c3bf Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 30 Dec 2026 08:27:49 +0900
 Subject: [PATCH 40/40] macppc: go through the sleep of a Power Mac G5 in
