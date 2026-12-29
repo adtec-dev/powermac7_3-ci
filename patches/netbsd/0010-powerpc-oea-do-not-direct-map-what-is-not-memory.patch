@@ -1,0 +1,37 @@
+From 0f7f7de1a1bd92ea271ecb641422c389594cb17d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 11:39:42 +0900
+Subject: [PATCH 10/10] powerpc/oea: do not direct map what is not memory
+
+pmap_setup_segment0_map() mapped everything up to the highest memory
+address, cached.  A Power Mac G5 with more than 2GB has its devices in
+between.  Map only what the firmware lists as memory.
+---
+ sys/arch/powerpc/oea/pmap.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
+index 393dcf1..b2ecdf4 100644
+--- a/sys/arch/powerpc/oea/pmap.c
++++ b/sys/arch/powerpc/oea/pmap.c
+@@ -4786,6 +4786,17 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+ 	}
+ 
+ 	for (va = SEGMENT_LENGTH; va < top; va += 1UL << ADDR_LPIDX_SHFT) {
++		/*
++		 * These are cached, so leave out what is not memory: a G5
++		 * has its devices from 2GB to 4GB and more memory above.
++		 */
++		for (i = 0; i < mem_cnt; i++)
++			if (va >= mem[i].start &&
++			    va - mem[i].start < mem[i].size)
++				break;
++		if (i == mem_cnt)
++			continue;
++
+ 		ptegidx = va_to_pteg_large(pmap_kernel(), PMAP_DMAP_BASE + va);
+ 		pmap_pte_create_large(&pte, pmap_kernel(),
+ 		    PMAP_DMAP_BASE + va, va | pte_lo);
+-- 
+2.54.0 (Apple Git-157)
+

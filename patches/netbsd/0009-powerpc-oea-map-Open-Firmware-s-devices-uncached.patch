@@ -1,0 +1,69 @@
+From 4f71aea641db4443314be7a5aac58743279994b5 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 11:39:42 +0900
+Subject: [PATCH 09/10] powerpc/oea: map Open Firmware's devices uncached
+
+restore_ofmap() ignored the mode of a translation.  pmap_enter() maps what
+is not memory guarded, but caches it unless told not to, so the firmware
+reached its devices through the cache.  A 32-bit kernel did not notice, as
+its BATs cover them.
+---
+ sys/arch/powerpc/oea/ofwoea_machdep.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/sys/arch/powerpc/oea/ofwoea_machdep.c b/sys/arch/powerpc/oea/ofwoea_machdep.c
+index 5306bd1..42e059a 100644
+--- a/sys/arch/powerpc/oea/ofwoea_machdep.c
++++ b/sys/arch/powerpc/oea/ofwoea_machdep.c
+@@ -67,6 +67,7 @@ __KERNEL_RCSID(0, "$NetBSD: ofwoea_machdep.c,v 1.64 2024/05/28 11:06:07 macallan
+ #include <powerpc/oea/bat.h>
+ #include <powerpc/oea/ofw_rasconsvar.h>
+ #include <powerpc/oea/cpufeat.h>
++#include <powerpc/oea/pte.h>
+ #include <powerpc/include/oea/spr.h>
+ #include <powerpc/ofw_cons.h>
+ #include <powerpc/ofw_machdep.h>
+@@ -539,6 +540,7 @@ restore_ofmap(void)
+ {
+ 	vaddr_t va, size;
+ 	paddr_t pa;
++	u_int flags;
+ 	int i;
+ 
+ 	pmap_pinit(&ofw_pmap);
+@@ -559,13 +561,21 @@ restore_ofmap(void)
+ 		va = ofw_translations[i].virt;
+ 		size = ofw_translations[i].size;
+ 		pa = ofw_translations[i].phys;
+-		/* XXX mode */
+ 
+ 		if (size == 0) {
+ 			/* No more, all done! */
+ 			break;
+ 		}
+ 
++		/*
++		 * The mode is the WIMG bits of the PTE (PowerPC Processor
++		 * Binding 2.1, 5.1.7).  pmap_enter() does not inhibit
++		 * caching on its own, not even outside of memory.
++		 */
++		flags = VM_PROT_ALL | PMAP_WIRED;
++		if (ofw_translations[i].mode & PTE_I)
++			flags |= PMAP_NOCACHE;
++
+ 		/*
+ 		 * Every translation, not only those at or above 0xf0000000:
+ 		 * a client that takes over the MMU and still calls Open
+@@ -590,8 +600,7 @@ restore_ofmap(void)
+ 			size = 0x3ff000;
+ 
+ 		while (size > 0) {
+-			pmap_enter(&ofw_pmap, va, pa, VM_PROT_ALL,
+-			    VM_PROT_ALL|PMAP_WIRED);
++			pmap_enter(&ofw_pmap, va, pa, VM_PROT_ALL, flags);
+ 			pa += PAGE_SIZE;
+ 			va += PAGE_SIZE;
+ 			size -= PAGE_SIZE;
+-- 
+2.54.0 (Apple Git-157)
+
