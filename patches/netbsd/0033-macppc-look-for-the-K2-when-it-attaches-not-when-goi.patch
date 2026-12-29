@@ -1,0 +1,116 @@
+From f6bf984ffbbdacb4f0562ce68357c92962f16b91 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 29 Dec 2026 23:53:57 +0900
+Subject: [PATCH] macppc: look for the K2 when it attaches, not when going to
+ sleep
+
+A real Power Mac G5 refused to sleep: its mac-io is /ht/pci@3/mac-io, and
+its Open Firmware does not find that as /ht/pci/mac-io, as that is the first
+of several. obio(4) knows that there is a K2.
+
+It is also late for a question to Open Firmware. Once the machine is running,
+asking for that path hung it. Get everything ready while the devices attach.
+---
+ sys/arch/macppc/dev/obio.c           |  3 +++
+ sys/arch/macppc/macppc/g5_sleep.c    |  7 ++++---
+ sys/arch/macppc/macppc/g5_sleepvar.h |  3 +++
+ sys/arch/macppc/macppc/sleep.c       | 18 ++++++++++++++++--
+ 4 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/sys/arch/macppc/dev/obio.c b/sys/arch/macppc/dev/obio.c
+index 730dcd8c..2c721b80 100644
+--- a/sys/arch/macppc/dev/obio.c
++++ b/sys/arch/macppc/dev/obio.c
+@@ -56,6 +56,7 @@ __KERNEL_RCSID(0, "$NetBSD: obio.c,v 1.56 2026/05/11 10:35:03 macallan Exp $");
+ #include <sys/cpufreq.h>
+ #include <dev/led.h>
+ #include <macppc/dev/fancontrolvar.h>
++#include <arch/macppc/macppc/g5_sleepvar.h>
+ 
+ #include "opt_obio.h"
+ 
+@@ -364,6 +365,8 @@ obio_attach(device_t parent, device_t self, void *aux)
+ 
+ 	if (!pmf_device_register(self, NULL, NULL))
+ 		aprint_error_dev(self, "couldn't establish power handler\n");
++	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_APPLE_K2)
++		sleep_k2_attached();
+ }
+ 
+ static const char * const skiplist[] = {
+diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
+index f39af8b4..1685c021 100644
+--- a/sys/arch/macppc/macppc/g5_sleep.c
++++ b/sys/arch/macppc/macppc/g5_sleep.c
+@@ -463,14 +463,15 @@ g5_start_cpu(struct g5_cpu *gc)
+ }
+ #endif
+ 
++/*
++ * Called when a K2 attaches, after the CPUs.
++ */
+ int
+ g5_sleep_init(void)
+ {
+ 
+-	if (u3_base != 0)
+-		return 0;
+ 	if ((mfpvr() >> 16) != IBM970FX || OF_finddevice("/u3") == -1 ||
+-	    OF_finddevice("/ht/pci/mac-io") == -1 || openpic_base == NULL)
++	    openpic_base == NULL)
+ 		return ENODEV;
+ #ifdef MULTIPROCESSOR
+ 	if (ncpu > G5_MAXCPU)
+diff --git a/sys/arch/macppc/macppc/g5_sleepvar.h b/sys/arch/macppc/macppc/g5_sleepvar.h
+index cd831df8..353e4fda 100644
+--- a/sys/arch/macppc/macppc/g5_sleepvar.h
++++ b/sys/arch/macppc/macppc/g5_sleepvar.h
+@@ -75,6 +75,9 @@ void	g5_cpu_wakeup(void);
+ int	g5_sleep_init(void);
+ int	g5_sleep(void);
+ 
++/* sleep.c */
++void	sleep_k2_attached(void);
++
+ /* cpu.c */
+ uintptr_t md_soft_reset_gpio(struct cpu_info *);
+ void	md_set_reset_vector(void (*)(void));
+diff --git a/sys/arch/macppc/macppc/sleep.c b/sys/arch/macppc/macppc/sleep.c
+index 27b6c33a..dcb3ce0e 100644
+--- a/sys/arch/macppc/macppc/sleep.c
++++ b/sys/arch/macppc/macppc/sleep.c
+@@ -100,6 +100,20 @@ sleep_machine_init(void)
+ }
+ #endif
+ 
++static int sleep_machine_error = ENODEV;
++
++/*
++ * Get ready for SLEEP_MEMORY.  This asks Open Firmware for things, and with
++ * the machine running that can hang a Power Mac G5, so it is not left until
++ * somebody wants to sleep.
++ */
++void
++sleep_k2_attached(void)
++{
++
++	sleep_machine_error = sleep_machine_init();
++}
++
+ static int
+ sleep_enter(int state)
+ {
+@@ -109,8 +123,8 @@ sleep_enter(int state)
+ 		return 0;
+ 	if (state != SLEEP_DEVICES && state != SLEEP_MEMORY)
+ 		return EINVAL;
+-	if (state == SLEEP_MEMORY && (error = sleep_machine_init()) != 0)
+-		return error;
++	if (state == SLEEP_MEMORY && sleep_machine_error != 0)
++		return sleep_machine_error;
+ 
+ 	if (!pmf_system_suspend(PMF_Q_NONE))
+ 		return EBUSY;
+-- 
+2.54.0 (Apple Git-157)
+
