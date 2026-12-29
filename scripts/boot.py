@@ -54,8 +54,8 @@ def boot(args, limit):
                     time.sleep(0.15)
                 break
         if re.search(END, buf):
-            break
-    time.sleep(1)
+            # the message and the trace of a panic come after the word
+            limit = min(limit, time.time() - start + 8)
     done, status = os.waitpid(pid, os.WNOHANG)
     if done:
         print('\n== QEMU went away by itself, wait status 0x%x' % status)
@@ -90,6 +90,8 @@ def main():
         ('disk DMA', buf.count('DMA ok') == 3),
         ('all of the memory', total and int(total.group(1)) == int(mem)),
         ('elliptic curves', buf.count('CURVE ok') == 5),
+        ('the CPUs agree on the time',
+         'went backwards' not in buf and 'gone backwards' not in buf),
         ('nothing dumped core', 'core dumped' not in buf),
     ]
     for name, ok in checks:
