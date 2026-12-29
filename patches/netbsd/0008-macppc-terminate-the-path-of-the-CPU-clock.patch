@@ -1,4 +1,4 @@
-From 36ac6f03d9a500be26804c854eb4ff7fb76c4278 Mon Sep 17 00:00:00 2001
+From a27d4cc03e8b953829e6a3c8214dd1fea2068078 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 10:40:23 +0900
 Subject: [PATCH] macppc: terminate the path of the CPU clock
