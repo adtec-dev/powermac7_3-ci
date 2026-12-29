@@ -1,0 +1,40 @@
+From 1c1d476998c5cc3fd07d80c845e00e2e117d12d7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:05:48 +0900
+Subject: [PATCH] powerpc: count the last segment in _bus_dmamap_load_raw()
+
+Only running out of segments to load counted it. When the size to load was
+used up inside one of them, the map came out one segment short, and a
+transfer of one segment had none at all.
+---
+ sys/arch/powerpc/powerpc/bus_dma.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/sys/arch/powerpc/powerpc/bus_dma.c b/sys/arch/powerpc/powerpc/bus_dma.c
+index 285b8090..b23eae7d 100644
+--- a/sys/arch/powerpc/powerpc/bus_dma.c
++++ b/sys/arch/powerpc/powerpc/bus_dma.c
+@@ -505,10 +505,8 @@ _bus_dmamap_load_raw(bus_dma_tag_t t, bus_dmamap_t map,
+ 		busaddr += sgsize;
+ 		size -= sgsize;
+ 		if ((isgsize -= sgsize) == 0) {
+-			if (++iseg == nsegs) {
+-				++seg;
++			if (++iseg == nsegs)
+ 				break;
+-			}
+ 			KASSERT(iseg < nsegs);
+ 			busaddr = segs[iseg].ds_addr;
+ 			isgsize = segs[iseg].ds_len;
+@@ -521,7 +519,7 @@ _bus_dmamap_load_raw(bus_dma_tag_t t, bus_dmamap_t map,
+ 		return EFBIG;
+ 	}
+ 
+-	map->dm_nsegs = seg;
++	map->dm_nsegs = seg + 1;
+ 	map->dm_mapsize = size0;
+ 
+ 	return 0;
+-- 
+2.54.0 (Apple Git-157)
+

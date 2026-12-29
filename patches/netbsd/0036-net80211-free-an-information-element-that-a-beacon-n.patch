@@ -1,0 +1,35 @@
+From b0e6a78c7eb9944b550fc6a8717f428841c520e7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:05:48 +0900
+Subject: [PATCH] net80211: free an information element that a beacon no longer
+ has
+
+The pointer in the node was just cleared, and the copy of the element from
+an earlier beacon was lost.
+---
+ sys/net80211/ieee80211_node.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/sys/net80211/ieee80211_node.c b/sys/net80211/ieee80211_node.c
+index 62f6d70b..1a88810b 100644
+--- a/sys/net80211/ieee80211_node.c
++++ b/sys/net80211/ieee80211_node.c
+@@ -1272,10 +1272,12 @@ static void
+ saveie(u_int8_t **iep, const u_int8_t *ie)
+ {
+ 
+-	if (ie == NULL)
+-		*iep = NULL;
+-	else
++	if (ie != NULL)
+ 		ieee80211_saveie(iep, ie);
++	else if (*iep != NULL) {
++		free(*iep, M_DEVBUF);
++		*iep = NULL;
++	}
+ }
+ 
+ /*
+-- 
+2.54.0 (Apple Git-157)
+
