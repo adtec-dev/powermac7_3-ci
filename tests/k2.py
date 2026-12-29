@@ -90,7 +90,7 @@ def check_pmu(q):
     handshake()
     q.wr8(control, 0x0C)            # and in
     handshake()
-    return check("version of the PMU", q.rd8(shift), 1)
+    return check("version of the PMU", q.rd8(shift), 12)
 
 
 def check_u3(q):

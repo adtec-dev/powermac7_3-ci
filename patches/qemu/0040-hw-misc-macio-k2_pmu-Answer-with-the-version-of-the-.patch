@@ -1,0 +1,57 @@
+From 9803e52badb4aac890492c1e1a2858159b896c85 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 30 Dec 2026 08:01:29 +0900
+Subject: [PATCH] hw/misc/macio/k2_pmu: Answer with the version of the real PMU
+
+The PMU of a PowerMac7,3 is version 12, not 1.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ hw/misc/macio/k2_pmu.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/macio/k2_pmu.c b/hw/misc/macio/k2_pmu.c
+index cbc4f570..4e731426 100644
+--- a/hw/misc/macio/k2_pmu.c
++++ b/hw/misc/macio/k2_pmu.c
+@@ -20,6 +20,9 @@
+  */
+ #define K2_PMU_POWER_OFF_MS 100
+ 
++/* The last byte of "pmu-version" in the device tree of a PowerMac7,3 */
++#define K2_PMU_VERSION 0x0c
++
+ static void k2_pmu_power_off(void *opaque)
+ {
+     qemu_system_suspend_request();
+@@ -48,18 +51,26 @@ static uint64_t k2_pmu_read(void *opaque, hwaddr addr, unsigned size)
+     return mos6522_read(MOS6522(&pmu->mos6522_pmu), (addr >> 9) & 0xf, size);
+ }
+ 
+-/* The last byte of a command is what ends pmu_state_cmd */
++/*
++ * The last byte of a command is what ends pmu_state_cmd. The parent has the
++ * answer ready when it gets to pmu_state_rsp.
++ */
+ static void k2_pmu_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+ {
+     PMUState *pmu = VIA_PMU(opaque);
+     bool receiving = pmu->cmd_state == pmu_state_cmd;
++    bool answering = pmu->cmd_state == pmu_state_rsp;
+ 
+     mos6522_write(MOS6522(&pmu->mos6522_pmu), (addr >> 9) & 0xf, val, size);
+     if (receiving && pmu->cmd_state != pmu_state_cmd &&
+         pmu->cmd == PMU_SLEEP) {
+         k2_pmu_sleep(K2_PMU(opaque));
+     }
++    if (!answering && pmu->cmd_state == pmu_state_rsp &&
++        pmu->cmd == PMU_GET_VERSION) {
++        pmu->cmd_rsp[0] = K2_PMU_VERSION;
++    }
+ }
+ 
+ static const MemoryRegionOps k2_pmu_ops = {
+-- 
+2.54.0 (Apple Git-157)
+
