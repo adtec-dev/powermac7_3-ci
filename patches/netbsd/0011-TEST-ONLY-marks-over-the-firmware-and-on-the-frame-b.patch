@@ -1,4 +1,4 @@
-From 3d5c741291d3a232f827cd69fcdd24c27758fb59 Mon Sep 17 00:00:00 2001
+From 6d79812d26f6aa9474c2f2ec12ac4a60bdbd6f17 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 29 Dec 2026 11:40:02 +0900
 Subject: [PATCH] TEST ONLY: marks over the firmware and on the frame buffer
@@ -7,10 +7,10 @@ Subject: [PATCH] TEST ONLY: marks over the firmware and on the frame buffer
  sys/arch/powerpc/oea/oea_machdep.c     |  7 +++
  sys/arch/powerpc/oea/ofw_rascons.c     | 60 ++++++++++++++++++++++++++
  sys/arch/powerpc/oea/ofwoea_machdep.c  | 18 +++++++-
- sys/arch/powerpc/oea/pmap.c            | 17 ++++++++
+ sys/arch/powerpc/oea/pmap.c            | 16 +++++++
  sys/arch/powerpc/powerpc/ofw_machdep.c | 12 ++++++
  sys/arch/powerpc/powerpc/trap.c        | 14 ++++++
- 6 files changed, 126 insertions(+), 2 deletions(-)
+ 6 files changed, 125 insertions(+), 2 deletions(-)
 
 diff --git a/sys/arch/powerpc/oea/oea_machdep.c b/sys/arch/powerpc/oea/oea_machdep.c
 index 87bbe3f..50a87aa 100644
@@ -210,10 +210,18 @@ index 42e059a..450302e 100644
  	init_decrementer();
  
 diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
-index b2ecdf4..44037b7 100644
+index b2ecdf4..accbf55 100644
 --- a/sys/arch/powerpc/oea/pmap.c
 +++ b/sys/arch/powerpc/oea/pmap.c
-@@ -4771,6 +4771,7 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+@@ -567,6 +567,7 @@ static void pvo_set_exec(struct pvo_entry *);
+ static void pvo_clear_exec(struct pvo_entry *);
+ 
+ static void tlbia(void);
++void dbg_mark(const char *, register_t);
+ 
+ static void pmap_release(pmap_t);
+ static paddr_t pmap_boot_find_memory(psize_t, psize_t, int);
+@@ -4771,6 +4772,7 @@ pmap_setup_segment0_map(int use_large_pages, ...)
  	 * 5-1; 970MP User's Manual v2.3, 5.1), so nothing is mapped at or
  	 * past 2^42 whatever the firmware's memory list says.
  	 */
@@ -221,7 +229,7 @@ index b2ecdf4..44037b7 100644
  	pmap_slb_cpu_hid();
  
  	if (top > pmap_slb_real_limit()) {
-@@ -4785,6 +4786,7 @@ pmap_setup_segment0_map(int use_large_pages, ...)
+@@ -4785,6 +4787,7 @@ pmap_setup_segment0_map(int use_large_pages, ...)
  		top = (vaddr_t)USER_ADDR - PMAP_DMAP_BASE;
  	}
  
@@ -229,16 +237,7 @@ index b2ecdf4..44037b7 100644
  	for (va = SEGMENT_LENGTH; va < top; va += 1UL << ADDR_LPIDX_SHFT) {
  		/*
  		 * These are cached, so leave out what is not memory: a G5
-@@ -4842,6 +4844,8 @@ pmap_setup_segment0_map(int use_large_pages, ...)
- }
- #endif /* PMAP_OEA64_BRIDGE || PMAP_OEA64_SLB */
- 
-+void dbg_mark(const char *, register_t);
-+
- /*
-  * Set up the bottom level of the data structures necessary for the kernel
-  * to manage memory.  MMU hardware is programmed in pmap_bootstrap2().
-@@ -5056,6 +5060,8 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+@@ -5056,6 +5059,8 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
  		    pmap_pteg_table, size);
  #endif
  
@@ -247,7 +246,7 @@ index b2ecdf4..44037b7 100644
  	memset(__UNVOLATILE(pmap_pteg_table), 0,
  		pmap_pteg_cnt * sizeof(struct pteg));
  	pmap_pteg_mask = pmap_pteg_cnt - 1;
-@@ -5112,6 +5118,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+@@ -5112,6 +5117,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
  		    pmap_pvo_table, size);
  #endif
  
@@ -255,7 +254,7 @@ index b2ecdf4..44037b7 100644
  	for (i = 0; i < pmap_pteg_cnt; i++)
  		TAILQ_INIT(&pmap_pvo_table[i]);
  
-@@ -5122,9 +5129,12 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+@@ -5122,9 +5128,12 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
  	msgbuf_paddr = pmap_boot_find_memory(MSGBUFSIZE, PAGE_SIZE, 1);
  #endif
  
@@ -268,7 +267,7 @@ index b2ecdf4..44037b7 100644
  		if (mp->size == 0)
  			continue;
  		if (mp->start + mp->size <= PMAP_DIRECT_MAPPED_LEN) {
-@@ -5153,6 +5163,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+@@ -5153,6 +5162,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
  		|= 1 << (PHYSMAP_VSIDBITS % VSID_NBPW);
  	pmap_vsid_bitmap[0] |= 1;
  
@@ -276,7 +275,7 @@ index b2ecdf4..44037b7 100644
  	/*
  	 * Initialize kernel pmap.
  	 */
-@@ -5208,6 +5219,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+@@ -5208,6 +5218,7 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
  	}
  #endif
  
@@ -284,7 +283,7 @@ index b2ecdf4..44037b7 100644
  	pool_init(&pmap_pvo_pool, sizeof(struct pvo_entry),
  	    PMAP_PVO_ENTRY_ALIGN, 0, 0, "pmap_pvopl",
  	    &pmap_pool_allocator, IPL_VM);
-@@ -5473,9 +5485,11 @@ pmap_bootstrap2(void)
+@@ -5473,9 +5484,11 @@ pmap_bootstrap2(void)
  	 * and DR 0 (Figure 28) and reaches everything by real address,
  	 * so it can fault on nothing.
  	 */
@@ -296,7 +295,7 @@ index b2ecdf4..44037b7 100644
  	tlbia();
  
  #if defined(PMAPDEBUG)
-@@ -5492,6 +5506,9 @@ pmap_bootstrap2(void)
+@@ -5492,6 +5505,9 @@ pmap_bootstrap2(void)
  void
  pmap_bootstrap(paddr_t kernelstart, paddr_t kernelend)
  {
