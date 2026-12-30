@@ -1,16 +1,17 @@
-From 777c0a7c5fcc61815a08236ced1ce9a4bbe557c5 Mon Sep 17 00:00:00 2001
+From cb060812a08c432d77af79a32aef68cb34dd7ac5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 30 Dec 2026 08:27:49 +0900
 Subject: [PATCH] macppc: go through the sleep of a Power Mac G5 in stages
 
 For finding out where a real one stops. Not to be kept.
 ---
- sys/arch/macppc/dev/pmu.c            |  24 ++++++
- sys/arch/macppc/macppc/g5_sleep.c    | 124 +++++++++++++++++++++++++++
- sys/arch/macppc/macppc/g5_sleepvar.h |   1 +
- sys/arch/macppc/macppc/sleep.c       |  49 ++++++++++-
- sys/kern/kern_pmf.c                  |   5 ++
- 5 files changed, 201 insertions(+), 2 deletions(-)
+ sys/arch/macppc/dev/pmu.c              |  24 +++++
+ sys/arch/macppc/macppc/g5_sleep.c      | 128 +++++++++++++++++++++++++
+ sys/arch/macppc/macppc/g5_sleep_subr.S |  97 +++++++++++++++++++
+ sys/arch/macppc/macppc/g5_sleepvar.h   |   1 +
+ sys/arch/macppc/macppc/sleep.c         |  49 +++++++++-
+ sys/kern/kern_pmf.c                    |   5 +
+ 6 files changed, 302 insertions(+), 2 deletions(-)
 
 diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
 index 383b9945..881875a0 100644
@@ -79,7 +80,7 @@ index 383b9945..881875a0 100644
  			return true;
  	}
 diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
-index b1998dd8..11dc8f5e 100644
+index b1998dd8..e5dab31f 100644
 --- a/sys/arch/macppc/macppc/g5_sleep.c
 +++ b/sys/arch/macppc/macppc/g5_sleep.c
 @@ -170,6 +170,10 @@ static uintptr_t u3_base, k2_base;
@@ -104,27 +105,30 @@ index b1998dd8..11dc8f5e 100644
  	}
  #endif
  	k2_base = (uintptr_t)mapiodev(K2_ADDR, K2_SIZE, false);
-@@ -498,6 +506,8 @@ g5_sleep_init(void)
+@@ -498,6 +506,9 @@ g5_sleep_init(void)
   * Sleep, and return after waking up.  This runs on the first CPU, as that is
   * the one the firmware starts.
   */
 +void pmu_crumb(int);
++extern uint32_t g5_crumb_off;
 +
  int
  g5_sleep(void)
  {
-@@ -518,6 +528,7 @@ g5_sleep(void)
+@@ -518,6 +529,8 @@ g5_sleep(void)
  	msr = mfmsr();
  	mtmsr(msr & ~PSL_EE);
  
 +	pmu_crumb(1);
++	g5_crumb_off = 0;
  	ibmcpc_save();
  	mpic_save();
  	u3_save();
-@@ -536,10 +547,15 @@ g5_sleep(void)
+@@ -536,21 +549,136 @@ g5_sleep(void)
  		if (gc->gc_late)
  			error = EIO;
  
++		g5_crumb_off = 1;
 +		pmu_crumb(2);
  		u3_wakeup();
 +		pmu_crumb(3);
@@ -137,7 +141,9 @@ index b1998dd8..11dc8f5e 100644
  	} else {
  		u3_wakeup();
  		ibmcpc_restore();
-@@ -548,9 +564,117 @@ g5_sleep(void)
+ 		error = EIO;
+ 	}
++	g5_crumb_off = 1;
  #ifdef MULTIPROCESSOR
  	g5_start_cpu(&g5_cpus[1]);
  #endif
@@ -255,6 +261,137 @@ index b1998dd8..11dc8f5e 100644
 +	return 0;
 +}
 +#endif
+diff --git a/sys/arch/macppc/macppc/g5_sleep_subr.S b/sys/arch/macppc/macppc/g5_sleep_subr.S
+index 2b46e9ab..7db70ce4 100644
+--- a/sys/arch/macppc/macppc/g5_sleep_subr.S
++++ b/sys/arch/macppc/macppc/g5_sleep_subr.S
+@@ -79,6 +79,9 @@
+ 
+ 	.data
+ 	.align	3
++GLOBAL(g5_crumb_off)
++	.long	1			/* debug */
++	.long	0
+ GLOBAL(g5_waking)
+ 	.quad	0			/* whose power comes back */
+ 
+@@ -297,6 +300,97 @@ ENTRY_NOPROFILE(g5_cpu_sleep)
+ 	stw	%r0,G5C_LATE(%r31)
+ 	b	g5_cpu_wakeup
+ 
++/*
++ * Debug: set the clock of the PMU to r3, from real mode.  Changes r0, r3 to
++ * r12, CTR and the SLB.
++ */
++#define	CRUMB(day)							\
++	lis	%r3,(2082844800+(day)*86400)@h;				\
++	ori	%r3,%r3,(2082844800+(day)*86400)@l;			\
++	bl	g5_crumb
++
++	.align	5
++g5_crumb:
++	lis	%r4,g5_crumb_off@ha
++	lwz	%r4,g5_crumb_off@l(%r4)
++	cmpwi	%r4,0
++	bnelr
++	mfspr	%r12,SPR_HID4
++	mr	%r11,%r12
++	li	%r0,1
++	rldimi	%r11,%r0,63-23,23	/* rm_ci */
++	SET_HID4(%r11)
++	slbia
++	isync
++
++	lis	%r10,0x8001		/* the VIA in the K2 */
++	ori	%r10,%r10,0x6000
++	clrldi	%r10,%r10,32
++	li	%r0,0x10
++	stb	%r0,0x1c00(%r10)
++	eieio
++	lbz	%r0,0x400(%r10)
++	ori	%r0,%r0,0x18
++	xori	%r0,%r0,0x08
++	stb	%r0,0x400(%r10)
++	eieio
++
++	li	%r5,0x30		/* PMU_SET_RTC, and 4 bytes */
++	sldi	%r5,%r5,32
++	clrldi	%r3,%r3,32
++	or	%r5,%r5,%r3
++	li	%r6,32
++	li	%r0,5
++	mtctr	%r0
++1:	lis	%r8,0x10		/* wait until it is idle */
++2:	addic.	%r8,%r8,-1
++	beq	8f
++	lbz	%r0,0(%r10)
++	eieio
++	andi.	%r0,%r0,0x08
++	beq	2b
++
++	srd	%r7,%r5,%r6
++	addi	%r6,%r6,-8
++	lbz	%r0,0x1600(%r10)
++	ori	%r0,%r0,0x1c
++	stb	%r0,0x1600(%r10)
++	eieio
++	stb	%r7,0x1400(%r10)
++	eieio
++	lbz	%r0,0(%r10)
++	andi.	%r0,%r0,0xef
++	stb	%r0,0(%r10)
++	eieio
++	lis	%r8,0x10		/* until it has the byte */
++3:	addic.	%r8,%r8,-1
++	beq	8f
++	lbz	%r0,0(%r10)
++	eieio
++	andi.	%r0,%r0,0x08
++	bne	3b
++	lbz	%r0,0(%r10)
++	ori	%r0,%r0,0x10
++	stb	%r0,0(%r10)
++	eieio
++	bdnz	1b
++
++8:	lbz	%r0,0(%r10)
++	ori	%r0,%r0,0x10
++	stb	%r0,0(%r10)
++	eieio
++	lis	%r8,0x10
++9:	addic.	%r8,%r8,-1
++	beq	10f
++	lbz	%r0,0(%r10)
++	eieio
++	andi.	%r0,%r0,0x08
++	beq	9b
++10:	SET_HID4(%r12)
++	slbia
++	isync
++	blr
++
+ /*
+  * What the system reset vector leads to.  Everything about the CPU is as the
+  * firmware left it.
+@@ -315,8 +409,10 @@ ENTRY_NOPROFILE(g5_cpu_wakeup)
+ 	slbia
+ 	SET_HID4(%r0)
+ 
++	CRUMB(10)
+ 	lis	%r31,g5_waking@ha
+ 	ld	%r31,g5_waking@l(%r31)
++	CRUMB(11)
+ 
+ 	ld	%r3,G5C_HID0(%r31)
+ 	SET_HID0(%r3, %r0)
+@@ -349,6 +445,7 @@ ENTRY_NOPROFILE(g5_cpu_wakeup)
+ 	std	%r0,0(%r1)
+ 	ld	%r2,G5C_R2(%r31)
+ 	ld	%r13,G5C_R13+0(%r31)
++	CRUMB(12)
+ 	CALL(pmap_slb_cpu_resume)
+ 
+ 	lis	%r0,0x7fff
 diff --git a/sys/arch/macppc/macppc/g5_sleepvar.h b/sys/arch/macppc/macppc/g5_sleepvar.h
 index 8efb58ce..bda4700f 100644
 --- a/sys/arch/macppc/macppc/g5_sleepvar.h
