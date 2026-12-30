@@ -16,7 +16,7 @@ permissions:
 env:
   W: /home/runner/w
   BASE: fd44197b78be102281c027e8808aa9539bb33174
-  TIP: df42a00d299fa771121fc239cbaa59b70d35d367
+  TIP: 528a7264fc530ee45db3dc7bfd2d967d80e19a46
 
 jobs:
   g5:
@@ -81,7 +81,7 @@ jobs:
           git config remote.origin.promisor true
           git config remote.origin.partialclonefilter blob:none
           git sparse-checkout set --no-cone /sys /common /share/mk \
-              /tools/Makefile.inc /build.sh /external/bsd /external/gpl2 \
+              /tools /build.sh /usr.bin/make /usr.bin/config /external/bsd /external/gpl2 \
               /external/mit /external/cddl /lib/libkern
           git fetch -q --depth=1 --filter=blob:none origin $ref
           git checkout -q FETCH_HEAD
