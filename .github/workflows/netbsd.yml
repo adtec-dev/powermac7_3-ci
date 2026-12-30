@@ -1,52 +1,33 @@
-name: netbsd
+# The wireless fixes on the net80211 of today: a kernel for the G5 without and
+# with them, and a build of plain trunk with more warnings.
+name: wifi
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - patches/netbsd/**
-      - scripts/getsrc.sh
-      - scripts/POWERMAC_G5.local
-      - .github/workflows/netbsd.yml
+    branches: [p-wifi]
 
 concurrency:
-  group: netbsd-${{ github.ref }}
+  group: wifi
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  SRC: 9f59715848f64b5507dbffe45e3bfc4cf608b5d5
   W: /home/runner/w
+  BASE: fd44197b78be102281c027e8808aa9539bb33174
+  TIP: df42a00d299fa771121fc239cbaa59b70d35d367
 
 jobs:
-  tools:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        id: tools
-        with:
-          path: /home/runner/w/tools
-          key: tools-9f5971584-1
-      - name: build the tools
-        if: steps.tools.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy zlib1g-dev
-          sh scripts/getsrc.sh $W/src
-          cd $W/src
-          ./build.sh -m ofppc64 -j4 -U -O $W/obj -T $W/tools \
-              -V MKDEBUG=no tools > $W/tools.log 2>&1 ||
-              { grep -n -B5 '\*\*\*' $W/tools.log | head -40; tail -20 $W/tools.log; exit 1; }
-
-  kernel:
-    needs: tools
+  g5:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [control, fixed]
+    env:
+      SRC: 9f59715848f64b5507dbffe45e3bfc4cf608b5d5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
@@ -59,79 +40,73 @@ jobs:
           sh scripts/getsrc.sh $W/src
           cd $W/src
           git am -q $GITHUB_WORKSPACE/patches/netbsd/*.patch
+          [ ${{ matrix.what }} = control ] && ref=$BASE || ref=$TIP
+          git fetch -q --depth=1 --filter=blob:none \
+              https://github.com/zakinko/NetBSD-src $ref
+          git rm -rq --sparse sys/net80211
+          git checkout FETCH_HEAD -- sys/net80211
+          git diff --cached --stat | tail -20
       - name: kernel
         run: |
           cd $W/src
-          # white on black, and green for the kernel
-          cp $GITHUB_WORKSPACE/scripts/POWERMAC_G5.local \
-              sys/arch/macppc/conf/
-          # -k: show all of the errors at once
+          cp $GITHUB_WORKSPACE/scripts/POWERMAC_G5.local sys/arch/macppc/conf/
           MAKEFLAGS=-k ./build.sh -m macppc64 -j4 -U -u -O $W/obj \
               -T $W/tools kernel=GENERIC64.SLB > $W/kernel.log 2>&1 ||
               { grep -E 'error:|undefined ref' $W/kernel.log; tail -40 $W/kernel.log; exit 1; }
           mkdir $W/out
           cp $W/obj/sys/arch/macppc/compile/GENERIC64.SLB/netbsd $W/out/
-      - name: ofwboot
-        run: |
-          cd $W/src/sys/arch/macppc/stand/ofwboot
-          # the tools were built for ofppc64, which has no use for this one
-          mkdir $W/inc
-          : > $W/inc/nbtool_config.h
-          cc -w -DHAVE_NBTOOL_CONFIG_H=1 -I$W/inc \
-              -include stdint.h -include endian.h \
-              -include err.h -include string.h \
-              '-Dgetprogname()="fixcoff"' -o $W/tools/bin/nbmacppc-fixcoff \
-              ../fixcoff/fixcoff.c
-          { $W/tools/bin/nbmake-macppc64 obj && \
-            $W/tools/bin/nbmake-macppc64 dependall; } > $W/stand.log 2>&1 ||
-              { tail -40 $W/stand.log; exit 1; }
-          cp $(find $W/obj -name ofwboot.xcf) $W/out/
-          ls -l $W/out
       - uses: actions/upload-artifact@v4
         with:
-          name: kernel
+          name: kernel-${{ matrix.what }}
           path: /home/runner/w/out
 
-  userland:
-    needs: tools
+  trunk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [control, fixed]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        id: user
-        with:
-          path: /home/runner/w/userland.tar.zst
-          # 2: with patches/netbsd
-          key: userland-9f5971584-2-${{ hashFiles('patches/netbsd/*libc*') }}
       - uses: actions/cache/restore@v4
-        if: steps.user.outputs.cache-hit != 'true'
         with:
           path: /home/runner/w/tools
           key: tools-9f5971584-1
           fail-on-cache-miss: true
-      - name: build the userland
-        if: steps.user.outputs.cache-hit != 'true'
+      - name: source
         run: |
-          sh scripts/getsrc.sh $W/src
+          [ ${{ matrix.what }} = control ] && ref=$BASE || ref=$TIP
+          mkdir -p $W/src && cd $W/src && git init -q
+          git remote add origin https://github.com/zakinko/NetBSD-src
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git sparse-checkout set --no-cone /sys /common /share/mk \
+              /tools/Makefile.inc /build.sh /external/bsd /external/gpl2 \
+              /external/mit /external/cddl /lib/libkern
+          git fetch -q --depth=1 --filter=blob:none origin $ref
+          git checkout -q FETCH_HEAD
+          git log -1 --format=%H
+          cat > sys/arch/ofppc/conf/WIFI <<EOF
+          include "arch/ofppc/conf/GENERIC"
+          no options WERROR
+          bwi* at pci? dev ? function ?
+          EOF
+      - name: kernel with more warnings
+        run: |
           cd $W/src
-          git am -q $GITHUB_WORKSPACE/patches/netbsd/*.patch
-          ./build.sh -m ofppc64 -j4 -U -u -O $W/obj -T $W/tools -D $W/destdir \
-              -V MKDEBUG=no -V MKATF=no -V MKMAN=no -V MKINFO=no -V MKHTML=no \
-              -V MKDOC=no -V MKNLS=no -V MKLINT=no -V MKPROFILE=no \
-              -V MKGCCCMDS=no -V MKGDB=no -V MKBINUTILS=no -V MKGROFF=no \
-              distribution > $W/user.log 2>&1 ||
-              { grep -n -B12 '\*\*\*' $W/user.log | head -80; tail -20 $W/user.log; exit 1; }
-          (cd distrib/sets && $W/tools/bin/nbmake-ofppc64 sanitise_METALOG)
-          ls -l $W/destdir/METALOG*
-          mkdir $W/etc
-          cp etc/group etc/master.passwd $W/etc/
-          cd $W
-          tar -c --zstd -f userland.tar.zst destdir etc \
-              tools/bin/nbmakefs tools/bin/nbmknod
-          ls -l userland.tar.zst
+          MAKEFLAGS=-k ./build.sh -m ofppc -a powerpc64 -j4 -U -u -O $W/obj \
+              -T $W/tools kernel=WIFI > $W/kernel.log 2>&1 ||
+              { grep -E 'error|rror:|undefined ref' $W/kernel.log | head -30; tail -30 $W/kernel.log; exit 1; }
+          cd $W/obj/sys/arch/ofppc/compile/WIFI
+          rm -f ieee80211*.o bwi.o if_bwi_pci.o
+          $W/tools/bin/nbmake-ofppc64 -k NOGCCERROR=1 \
+              COPTS="-O2 -Wextra -Wshadow -Wconversion -Wsign-compare -Wcast-qual -Wno-error" \
+              ieee80211_ioctl.o ieee80211_node.o ieee80211_input.o bwi.o \
+              if_bwi_pci.o > $W/warn.log 2>&1 || tail -30 $W/warn.log
+          ls -l ieee80211_ioctl.o ieee80211_node.o ieee80211_input.o bwi.o if_bwi_pci.o
+          grep -c warning: $W/warn.log
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: userland
-          path: /home/runner/w/userland.tar.zst
-          compression-level: 0
+          name: warn-${{ matrix.what }}
+          path: /home/runner/w/*.log
