@@ -16,7 +16,7 @@ permissions:
 env:
   W: /home/runner/w
   BASE: fd44197b78be102281c027e8808aa9539bb33174
-  TIP: 528a7264fc530ee45db3dc7bfd2d967d80e19a46
+  TIP: e90c9650d3f9540a04363f525333cf751c0f2e31
 
 jobs:
   g5:
@@ -44,7 +44,8 @@ jobs:
           git fetch -q --depth=1 --filter=blob:none \
               https://github.com/zakinko/NetBSD-src $ref
           git rm -rq --sparse sys/net80211
-          git checkout FETCH_HEAD -- sys/net80211
+          git checkout FETCH_HEAD -- sys/net80211 sys/dev/ic/bwi.c \
+              sys/dev/pci/if_bwi_pci.c
           git diff --cached --stat | tail -20
       - name: kernel
         run: |
@@ -88,16 +89,18 @@ jobs:
           git log -1 --format=%H
           cat > sys/arch/ofppc/conf/WIFI <<EOF
           include "arch/ofppc/conf/GENERIC"
-          no options WERROR
           bwi* at pci? dev ? function ?
           EOF
       - name: kernel with more warnings
         run: |
           cd $W/src
+          # cpu_subr.c does not compile for ofppc on trunk; -k makes the rest
           MAKEFLAGS=-k ./build.sh -m ofppc -a powerpc64 -j4 -U -u -O $W/obj \
-              -T $W/tools kernel=WIFI > $W/kernel.log 2>&1 ||
-              { grep -E 'error|rror:|undefined ref' $W/kernel.log | head -30; tail -30 $W/kernel.log; exit 1; }
+              -T $W/tools kernel=WIFI > $W/kernel.log 2>&1 || true
+          grep -E 'error:|Failed target' $W/kernel.log || true
           cd $W/obj/sys/arch/ofppc/compile/WIFI
+          # these were made with the warnings and -Werror of the tree
+          ls -l ieee80211_ioctl.o ieee80211_node.o ieee80211_input.o bwi.o if_bwi_pci.o
           rm -f ieee80211*.o bwi.o if_bwi_pci.o
           $W/tools/bin/nbmake-ofppc64 -k NOGCCERROR=1 \
               COPTS="-O2 -Wextra -Wshadow -Wconversion -Wsign-compare -Wcast-qual -Wno-error" \
