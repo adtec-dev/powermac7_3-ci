@@ -1,19 +1,19 @@
-From 2cd6181204f465e83e95fada98997a101e37c3bf Mon Sep 17 00:00:00 2001
+From 777c0a7c5fcc61815a08236ced1ce9a4bbe557c5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 30 Dec 2026 08:27:49 +0900
-Subject: [PATCH 40/40] macppc: go through the sleep of a Power Mac G5 in
- stages
+Subject: [PATCH] macppc: go through the sleep of a Power Mac G5 in stages
 
 For finding out where a real one stops. Not to be kept.
 ---
- sys/arch/macppc/dev/pmu.c            |  12 +++
- sys/arch/macppc/macppc/g5_sleep.c    | 114 +++++++++++++++++++++++++++
+ sys/arch/macppc/dev/pmu.c            |  24 ++++++
+ sys/arch/macppc/macppc/g5_sleep.c    | 124 +++++++++++++++++++++++++++
  sys/arch/macppc/macppc/g5_sleepvar.h |   1 +
- sys/arch/macppc/macppc/sleep.c       |  29 ++++++-
- 4 files changed, 155 insertions(+), 1 deletion(-)
+ sys/arch/macppc/macppc/sleep.c       |  49 ++++++++++-
+ sys/kern/kern_pmf.c                  |   5 ++
+ 5 files changed, 201 insertions(+), 2 deletions(-)
 
 diff --git a/sys/arch/macppc/dev/pmu.c b/sys/arch/macppc/dev/pmu.c
-index 383b9945..13939c88 100644
+index 383b9945..881875a0 100644
 --- a/sys/arch/macppc/dev/pmu.c
 +++ b/sys/arch/macppc/dev/pmu.c
 @@ -69,6 +69,9 @@ __KERNEL_RCSID(0, "$NetBSD: pmu.c,v 1.47 2025/09/21 19:13:48 thorpej Exp $");
@@ -42,7 +42,26 @@ index 383b9945..13939c88 100644
  	return 0;
  }
  
-@@ -863,9 +868,16 @@ pmu_sleep(void)
+@@ -784,6 +789,18 @@ done:
+ 
+ #define DIFF19041970 2082844800
+ 
++/* Debug: leave a trace in the clock, which outlives the power */
++void pmu_crumb(int);
++void
++pmu_crumb(int day)
++{
++	uint32_t sec = DIFF19041970 + day * 86400;
++	uint8_t resp[16];
++
++	if (pmu0 != NULL)
++		pmu_send(pmu0, PMU_SET_RTC, 4, (uint8_t *)&sec, 16, resp);
++}
++
+ static int
+ pmu_todr_get(todr_chip_handle_t tch, struct timeval *tvp)
+ {
+@@ -863,9 +880,16 @@ pmu_sleep(void)
  	pmu_send(pmu0, PMU_POWER_EVENTS, sizeof(clear), clear, 16, resp);
  	pmu_send(pmu0, PMU_POWER_EVENTS, sizeof(set), set, 16, resp);
  	pmu_send(pmu0, PMU_CLEAR_WAKE_TIME, 0, NULL, 16, resp);
@@ -60,7 +79,7 @@ index 383b9945..13939c88 100644
  			return true;
  	}
 diff --git a/sys/arch/macppc/macppc/g5_sleep.c b/sys/arch/macppc/macppc/g5_sleep.c
-index b1998dd8..05d1e894 100644
+index b1998dd8..11dc8f5e 100644
 --- a/sys/arch/macppc/macppc/g5_sleep.c
 +++ b/sys/arch/macppc/macppc/g5_sleep.c
 @@ -170,6 +170,10 @@ static uintptr_t u3_base, k2_base;
@@ -85,8 +104,49 @@ index b1998dd8..05d1e894 100644
  	}
  #endif
  	k2_base = (uintptr_t)mapiodev(K2_ADDR, K2_SIZE, false);
-@@ -554,3 +562,109 @@ g5_sleep(void)
+@@ -498,6 +506,8 @@ g5_sleep_init(void)
+  * Sleep, and return after waking up.  This runs on the first CPU, as that is
+  * the one the firmware starts.
+  */
++void pmu_crumb(int);
++
+ int
+ g5_sleep(void)
+ {
+@@ -518,6 +528,7 @@ g5_sleep(void)
+ 	msr = mfmsr();
+ 	mtmsr(msr & ~PSL_EE);
+ 
++	pmu_crumb(1);
+ 	ibmcpc_save();
+ 	mpic_save();
+ 	u3_save();
+@@ -536,10 +547,15 @@ g5_sleep(void)
+ 		if (gc->gc_late)
+ 			error = EIO;
+ 
++		pmu_crumb(2);
+ 		u3_wakeup();
++		pmu_crumb(3);
+ 		ibmcpc_restore();
++		pmu_crumb(4);
+ 		mpic_restore();
++		pmu_crumb(5);
+ 		k2_restore();
++		pmu_crumb(6);
+ 	} else {
+ 		u3_wakeup();
+ 		ibmcpc_restore();
+@@ -548,9 +564,117 @@ g5_sleep(void)
+ #ifdef MULTIPROCESSOR
+ 	g5_start_cpu(&g5_cpus[1]);
+ #endif
++	pmu_crumb(7);
+ 
+ 	g5_start_decrementer();
+ 	mtmsr(msr);
  	splx(s);
++	pmu_crumb(8);
  	return error;
  }
 +
@@ -208,7 +268,7 @@ index 8efb58ce..bda4700f 100644
  /* sleep.c */
  void	sleep_k2_attached(void);
 diff --git a/sys/arch/macppc/macppc/sleep.c b/sys/arch/macppc/macppc/sleep.c
-index dcb3ce0e..51e6e921 100644
+index dcb3ce0e..ef08851f 100644
 --- a/sys/arch/macppc/macppc/sleep.c
 +++ b/sys/arch/macppc/macppc/sleep.c
 @@ -54,13 +54,15 @@ __KERNEL_RCSID(0, "$NetBSD$");
@@ -228,18 +288,30 @@ index dcb3ce0e..51e6e921 100644
  	kthread_exit(0);
  }
  
-@@ -102,6 +104,10 @@ sleep_machine_init(void)
+@@ -102,6 +104,22 @@ sleep_machine_init(void)
  
  static int sleep_machine_error = ENODEV;
  
 +/* pmu.c */
++void pmu_crumb(int);
++extern void (*pmf_resume_trace)(int, device_t);
++
++/* Device n is about to resume on day 20 + n */
++static void
++sleep_resume_trace(int n, device_t dev)
++{
++
++	pmu_crumb(20 + n);
++	printf("resume %d %s\n", 20 + n, device_xname(dev));
++}
++
 +extern int pmu_trace_bytes, pmu_trace_tries;
 +extern uint8_t pmu_trace_answer, pmu_trace_port[2], pmu_trace_ifr;
 +
  /*
   * Get ready for SLEEP_MEMORY.  This asks Open Firmware for things, and with
   * the machine running that can hang a Power Mac G5, so it is not left until
-@@ -121,6 +127,27 @@ sleep_enter(int state)
+@@ -121,6 +139,27 @@ sleep_enter(int state)
  
  	if (state == SLEEP_NONE)
  		return 0;
@@ -267,6 +339,52 @@ index dcb3ce0e..51e6e921 100644
  	if (state != SLEEP_DEVICES && state != SLEEP_MEMORY)
  		return EINVAL;
  	if (state == SLEEP_MEMORY && sleep_machine_error != 0)
+@@ -128,10 +167,16 @@ sleep_enter(int state)
+ 
+ 	if (!pmf_system_suspend(PMF_Q_NONE))
+ 		return EBUSY;
+-	if (state == SLEEP_MEMORY)
++	if (state == SLEEP_MEMORY) {
+ 		error = sleep_machine();
++		pmf_resume_trace = sleep_resume_trace;
++	}
+ 	if (!pmf_system_resume(PMF_Q_NONE))
+ 		error = EIO;
++	if (pmf_resume_trace != NULL) {
++		pmf_resume_trace = NULL;
++		pmu_crumb(200);
++	}
+ 	if (state == SLEEP_MEMORY)
+ 		inittodr(time_second);
+ 	return error;
+diff --git a/sys/kern/kern_pmf.c b/sys/kern/kern_pmf.c
+index 5f6e69ba..cbb684a9 100644
+--- a/sys/kern/kern_pmf.c
++++ b/sys/kern/kern_pmf.c
+@@ -256,11 +256,14 @@ pmf_system_bus_resume(const pmf_qual_t *qual)
+ 	return rv;
+ }
+ 
++void (*pmf_resume_trace)(int, device_t);	/* debug */
++
+ bool
+ pmf_system_resume(const pmf_qual_t *qual)
+ {
+ 	bool rv;
+ 	device_t curdev, parent;
++	int n = 0;
+ 	deviter_t di;
+ 
+ 	if (!pmf_check_system_drivers())
+@@ -280,6 +283,8 @@ pmf_system_resume(const pmf_qual_t *qual)
+ 			continue;
+ 
+ 		aprint_debug(" %s", device_xname(curdev));
++		if (pmf_resume_trace != NULL)
++			(*pmf_resume_trace)(n++, curdev);
+ 
+ 		if (!pmf_device_resume(curdev, qual)) {
+ 			rv = false;
 -- 
 2.54.0 (Apple Git-157)
 
